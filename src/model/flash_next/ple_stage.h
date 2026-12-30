@@ -68,9 +68,19 @@ class Q4PleStage {
   // The staging rows [rows][16][dim] in host memory on `ctx` (every card of the context reads them); dim the
   // descriptor's PLE head width (160 on Flash-Next).
   static size_t row_bytes(const model::Qwen4ExpDesc& d) { return size_t(kHeads) * d.ple_dim; }
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::chrono::seconds kLimit{2};
+  // The waits: a step's rows have `limit` to land, and a drive predicted slower than `slow_s` for a chunk makes hand()
+  // wait for it first. A test may pass a longer Timing to scale its wall-clock checks under load.
+  struct Timing {
+    std::chrono::seconds limit{kLimit};
+    double slow_s{1.0};
+  };
   Q4PleStage(l0::Context& ctx, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows);
+  Q4PleStage(l0::Context& ctx, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows, Timing timing);
   // ... in the caller's memory, `rows` rows of row_bytes(d)
   Q4PleStage(uint8_t* at, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows);
+  Q4PleStage(uint8_t* at, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows, Timing timing);
   ~Q4PleStage();
   Q4PleStage(const Q4PleStage&) = delete("owns card memory and Level Zero objects; pass it by reference");
   Q4PleStage& operator=(const Q4PleStage&) = delete("owns card memory and Level Zero objects; pass it by reference");
@@ -91,13 +101,12 @@ class Q4PleStage {
   // `parent`: the rows are a draft tree's (mqb/draft_tree/rows.h), each at its depth behind the row it follows; the history
   // then takes the first alone, and the kept ones by note().
   void begin(uint32_t pos, const uint32_t* toks, uint32_t n, std::span<const uint8_t> parent = {});
-  // finish waits until `until` at most, kLimit after the submit: the driver takes a card whose work waits for 5 s for
-  // hung and resets it. The rows still out then fail the step like a read's error: the caller signals the event, the
-  // list runs over what the staging holds, its result is dropped and the engine's state_lost() says so, so the request is
-  // computed again. Their reads end before the staging is used again.
-  using Clock = std::chrono::steady_clock;
-  static constexpr std::chrono::seconds kLimit{2};
-  void finish(Clock::time_point until = Clock::now() + kLimit);
+  // finish waits until `until` at most, the Timing's limit (kLimit by default) after the submit: the driver takes a
+  // card whose work waits for 5 s for hung and resets it. The rows still out then fail the step like a read's error:
+  // the caller signals the event, the list runs over what the staging holds, its result is dropped and the engine's
+  // state_lost() says so, so the request is computed again. Their reads end before the staging is used again.
+  void finish() { finish(Clock::now() + timing_.limit); }
+  void finish(Clock::time_point until);
   // A prompt chunk: positions [pos, pos + C) of the prompt `ids` (ids[0] at position `base`) into `dst`
   // ([C][16][160]); returns the reader's ticket. A row the reader's cache holds is copied here, on the calling thread
   // (about 90 ns a row, 16 rows a position): a prompt's chunks go through Q4PleChunks instead. Reads the history only.
@@ -114,6 +123,7 @@ class Q4PleStage {
   // The last stage()'s ids of row m (u64 [16]) - the check against the card's ids_out.
   const uint64_t* staged_ids(uint32_t m) const { return &last_[size_t(m) * kHeads]; }
   Q4PleReader& reader() const { return rd_; }
+  Timing timing() const { return timing_; }
 
  private:
   struct Ahead {
@@ -130,6 +140,7 @@ class Q4PleStage {
   l0::Mem mem_;   // empty over the caller's memory
   uint8_t* at_;
   Q4PleReader& rd_;
+  Timing timing_;
   uint32_t rows_, dim_;
   Q4PleIds ids_;
   std::array<uint32_t, kRing> ring_{};
@@ -147,9 +158,9 @@ class Q4PleStage {
 // and read: one looks the chunks up in the order they were started (Q4PleStage::chunk), the other waits for each one's
 // reads in that order and signals its event, which the chunk's gather waits for on the device (Q4PleRows::ready). The
 // event is signalled when a read failed too, so no list waits forever: the chunk then runs over what its slot holds, and
-// wait() throws the read's error. Where the drive would take longer than kSlowS for a chunk (Q4PleReader::expected_s)
-// the host waits, before the chunk's lists are submitted (hand()), and no card does. Lives inside one prefill call; the
-// destructor waits for everything started.
+// wait() throws the read's error. Where the drive would take longer than slow_s for a chunk (Q4PleReader::expected_s,
+// Q4PleStage::Timing) the host waits, before the chunk's lists are submitted (hand()), and no card does. Lives inside
+// one prefill call; the destructor waits for everything started.
 class Q4PleChunks {
  public:
   Q4PleChunks() = default;
@@ -163,15 +174,14 @@ class Q4PleChunks {
   // ... `signal` called where the event would be signalled.
   size_t start(Q4PleStage& stage, uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst,
                std::function<void()> signal);
-  // Right before chunk `k`'s first list is submitted. From then the chunk's rows have Q4PleStage::kLimit to land: past it
-  // the event is signalled and wait() throws, as for a failed read. On a slow drive it returns once they have landed or
-  // four times what they should take and kLimit have passed: no list waits for them yet.
+  // Right before chunk `k`'s first list is submitted. From then the chunk's rows have the stage's Timing::limit to
+  // land: past it the event is signalled and wait() throws, as for a failed read. On a slow drive it returns once they
+  // have landed or four times what they should take and the limit have passed: no list waits for them yet.
   void hand(size_t k);
   // Until chunk `k`'s event is signalled; throws the error its reads ended with.
   void wait(size_t k);
 
  private:
-  static constexpr double kSlowS = 1.0;
   using Clock = Q4PleStage::Clock;
   struct Job {
     Q4PleStage* stage;

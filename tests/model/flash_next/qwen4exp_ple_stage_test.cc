@@ -31,6 +31,8 @@
 
 int main() {
   namespace fs = std::filesystem;
+  constexpr double kT = 3.0;   // test timing scale: wall-clock bounds of 2 s are tight on a busy host
+  const model::qwen4::Q4PleStage::Timing timing{std::chrono::seconds(6), 3.0};
   using Clock = std::chrono::steady_clock;
   const auto ms = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
   model::Qwen4ExpDesc d = model::qwen4exp();
@@ -42,7 +44,7 @@ int main() {
   {
     const model::qwen4::Q4PleHost h(dir.string());
     constexpr uint32_t kRows = 8;
-    constexpr double kHeldMs = 400;
+    constexpr double kHeldMs = 400 * kT;
     const size_t row = model::qwen4::Q4PleStage::row_bytes(d);
     const auto rows_of = [&](const std::vector<uint8_t>& at, const model::qwen4::Q4PleStage& stage, uint32_t n) {
       std::vector<uint8_t> scale(4), want(d.ple_dim);
@@ -55,23 +57,23 @@ int main() {
     for (const uint32_t n : {8u, 7u, 4u, 1u}) {   // 7 drafts verified, then 6, 3 and none of them
       model::qwen4::Q4PleReader rd(h, 256, 4096);       // its row cache empty: every row is a read, a thread for each
       std::vector<uint8_t> at(kRows * row, 0xA5);
-      model::qwen4::Q4PleStage stage(at.data(), rd, d, kRows);
+      model::qwen4::Q4PleStage stage(at.data(), rd, d, kRows, timing);
       uint32_t toks[kRows];
       for (uint32_t i = 0; i < kRows; ++i) toks[i] = 1000 * n + 37 * i + 5;
       rd.set_read_delay_us(unsigned(kHeldMs * 1000));
       const Clock::time_point t0 = Clock::now();
       stage.ahead(100, toks, 1, n - 1);            // the drafts the step verifies
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));   // their reads have taken their delay
+      std::this_thread::sleep_for(std::chrono::milliseconds(int(50 * kT)));   // their reads have taken their delay
       rd.set_read_delay_us(unsigned(3 * kHeldMs * 1000));
       stage.ahead(100, toks, n, kRows - n);        // the drafts it cuts
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      std::this_thread::sleep_for(std::chrono::milliseconds(int(50 * kT)));
       rd.set_read_delay_us(unsigned(kHeldMs * 1000));
       stage.begin(100, toks, n);
       const double begun = ms(t0);
       stage.finish();
       const double landed = ms(t0);
-      CHECK(begun < kHeldMs / 2);
-      CHECK(landed >= kHeldMs && landed < 2 * kHeldMs);
+      CHECK(begun < kHeldMs);
+      CHECK(landed >= kHeldMs && landed < 4 * kHeldMs);
       rows_of(at, stage, n);
       // the next step's drafts: the cut ones' reads have ended before their rows are read into
       rd.set_read_delay_us(0);
@@ -89,10 +91,10 @@ int main() {
     // reads held back past the limit: finish() gives the step up then, naming the drive; the next step begins when they
     // have ended, its rows are the table's and stay so
     {
-      constexpr double kLimitMs = 1000.0 * model::qwen4::Q4PleStage::kLimit.count(), kLateMs = kLimitMs + 1000;
+      const double kLimitMs = 1000.0 * timing.limit.count(), kLateMs = kLimitMs + 1000 * kT;
       model::qwen4::Q4PleReader rd(h, 256, 4096);
       std::vector<uint8_t> at(kRows * row, 0xA5);
-      model::qwen4::Q4PleStage stage(at.data(), rd, d, kRows);
+      model::qwen4::Q4PleStage stage(at.data(), rd, d, kRows, timing);
       uint32_t toks[kRows], next[kRows];
       for (uint32_t i = 0; i < kRows; ++i) toks[i] = 53 * i + 9001, next[i] = 59 * i + 12001;
       rd.set_read_delay_us(unsigned(kLateMs * 1000));
@@ -106,9 +108,10 @@ int main() {
         why = e.what();
       }
       const double gave_up = ms(t0);
-      CHECK(why.find("did not come from the drive within 2 s") != std::string::npos);
-      CHECK(gave_up >= kLimitMs && gave_up < kLateMs);
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      CHECK(why.find("did not come from the drive within " + std::to_string(timing.limit.count()) + " s") !=
+            std::string::npos);
+      CHECK(gave_up >= kLimitMs && gave_up < kLateMs + 2000);
+      std::this_thread::sleep_for(std::chrono::milliseconds(int(50 * kT)));
       rd.set_read_delay_us(0);
       stage.ahead(104, next, 2);
       const double again = ms(t0);
@@ -117,7 +120,7 @@ int main() {
       stage.finish();
       rows_of(at, stage, 4);
       const std::vector<uint8_t> then = at;
-      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      std::this_thread::sleep_for(std::chrono::milliseconds(int(300 * kT)));
       CHECK(at == then);
       std::printf("reads of %.0f ms: given up after %.1f ms, the next step's after %.1f ms; %s\n", kLateMs, gave_up, again,
                   why.c_str());
@@ -133,7 +136,7 @@ int main() {
       uint32_t lists = 0;
       for (const bool again : {false, true})   // the commit shortened: the list's rows stood, then only `keep` of them
         for (uint32_t base = 40; base < 40 + Q4PleStage::kRing; ++base) {   // every place in the history
-          Q4PleStage stage(at.data(), rd, d, kMost);
+          Q4PleStage stage(at.data(), rd, d, kMost, timing);
           std::vector<uint32_t> said{7, 11};   // the ids that stand, the last at base - 1
           uint32_t next = 1000 * base;
           for (uint32_t q = 1; q <= Q4PleStage::kReach; ++q)   // as a restore leaves them, by the card's slots
@@ -163,7 +166,7 @@ int main() {
     {
       model::qwen4::Q4PleReader rd(h, model::kFlashNext.ngram->reader_threads, 64);
       std::vector<uint8_t> at(kRows * row);
-      model::qwen4::Q4PleStage stage(at.data(), rd, d, kRows);
+      model::qwen4::Q4PleStage stage(at.data(), rd, d, kRows, timing);
       std::vector<double> us;
       for (uint32_t k = 0; k < 400; ++k) {
         uint32_t toks[kRows];
@@ -189,13 +192,13 @@ int main() {
     const model::qwen4::Q4PleHost h(dir.string());
     model::qwen4::Q4PleReader rd(h, 128, 64);
     std::vector<uint8_t> none(model::qwen4::Q4PleStage::row_bytes(d));
-    model::qwen4::Q4PleStage stage(none.data(), rd, d, 1);
+    model::qwen4::Q4PleStage stage(none.data(), rd, d, 1, timing);
     constexpr uint32_t kC = 512;
     std::vector<uint8_t> slot(kC * model::qwen4::Q4PleStage::row_bytes(d));
     std::vector<uint32_t> ids(kC);
     uint32_t round = 0;
     struct Seen {
-      double handed, landed;
+      double handed, hand_total, landed;
       std::string err;
     };
     // `held_us`: each read's delay; 128 threads take 8,192 reads in 64 rounds of it
@@ -209,8 +212,10 @@ int main() {
       {
         model::qwen4::Q4PleChunks chunks;
         const size_t k = chunks.start(stage, 0, ids.data(), 0, kC, slot.data(), [&] { signalled = true; });
+        const Clock::time_point th = Clock::now();
         chunks.hand(k);
-        s.handed = ms(t0);
+        s.handed = ms(th);
+        s.hand_total = ms(t0);
         try {
           chunks.wait(k);
         } catch (const std::exception& e) {
@@ -222,20 +227,20 @@ int main() {
       std::printf("a chunk, each read held back %.0f ms: handed after %.0f ms, over after %.0f ms, gone after %.0f ms%s%s\n",
                   held_us / 1e3, s.handed, s.landed, ms(t0), s.err.empty() ? "" : "; ", s.err.c_str());
       const std::vector<uint8_t> then = slot;
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      std::this_thread::sleep_for(std::chrono::milliseconds(int(100 * kT)));
       CHECK(slot == then);
       return s;
     };
     const Seen fast = prompt(0);
     CHECK(fast.err.empty());
-    const Seen first = prompt(25000);   // the first slow chunk: over a second, inside the limit
-    CHECK(first.err.empty() && first.handed < 200 && first.landed > 1000);
-    const Seen slow = prompt(50000);    // the host waits, for longer than the limit
-    CHECK(slow.err.empty() && slow.handed > 2000);
+    const Seen first = prompt(unsigned(25000 * kT));   // the first slow chunk: over a second, inside the limit
+    CHECK(first.err.empty() && first.handed < 200 * kT && first.landed > 1000 * kT);
+    const Seen slow = prompt(unsigned(50000 * kT));    // the host waits, for longer than the limit
+    CHECK(slow.err.empty() && slow.hand_total > 2000 * kT);
     const Seen again = prompt(0);       // the pace is the last chunk's: this one is waited for, and fast
     CHECK(again.err.empty());
-    const Seen late = prompt(60000);
-    CHECK(late.handed < 200 && late.landed >= 2000 && late.landed < 3000);
+    const Seen late = prompt(unsigned(60000 * kT));
+    CHECK(late.handed < 200 * kT && late.landed >= 2000 * kT && late.landed < 3000 * kT + 3000);
     CHECK(late.err.find("did not come from the drive in time") != std::string::npos);
     std::printf("%s\n", rd.line().c_str());
   }

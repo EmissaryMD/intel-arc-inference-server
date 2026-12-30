@@ -18,7 +18,11 @@ Q4PleIds::Q4PleIds(const model::Qwen4ExpDesc& d)
       sizes(q4_ple_primes(d.ple_base, d.ple_heads, 0)), offsets(q4_ple_offsets(sizes)) {}
 
 Q4PleStage::Q4PleStage(l0::Context& ctx, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows)
-    : Q4PleStage(nullptr, rd, d, rows) {
+    : Q4PleStage(ctx, rd, d, rows, Timing{}) {}
+
+Q4PleStage::Q4PleStage(l0::Context& ctx, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows,
+                       Timing timing)
+    : Q4PleStage(nullptr, rd, d, rows, timing) {
   l0::Mem m(ctx, l0::MemKind::Host, size_t(rows) * row_bytes(d));
   mem_.swap(m);
   at_ = static_cast<uint8_t*>(mem_.ptr());
@@ -26,8 +30,13 @@ Q4PleStage::Q4PleStage(l0::Context& ctx, Q4PleReader& rd, const model::Qwen4ExpD
 }
 
 Q4PleStage::Q4PleStage(uint8_t* at, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows)
+    : Q4PleStage(at, rd, d, rows, Timing{}) {}
+
+Q4PleStage::Q4PleStage(uint8_t* at, Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows,
+                       Timing timing)
     : at_(at),
       rd_(rd),
+      timing_(timing),
       rows_(rows),
       dim_(d.ple_dim),
       ids_(d),
@@ -138,7 +147,7 @@ void Q4PleStage::finish(Clock::time_point until) {
       if (!rd_.ended(t, until)) {
         late_.push_back(t);
         throw std::runtime_error("the n-gram table: a step's rows did not come from the drive within " +
-                                 std::to_string(kLimit.count()) + " s: it is slow or busy");
+                                 std::to_string(timing_.limit.count()) + " s: it is slow or busy");
       }
       rd_.collect(t);
       return true;
@@ -205,13 +214,14 @@ size_t Q4PleChunks::start(Q4PleStage& stage, uint32_t base, const uint32_t* ids,
 void Q4PleChunks::hand(size_t k) {
   std::unique_lock l(mu_);
   Job& j = jobs_.at(k);
-  if (const double s = j.stage->reader().expected_s(size_t(j.C) * Q4PleStage::kHeads); s > kSlowS) {
+  const Q4PleStage::Timing t = j.stage->timing();
+  if (const double s = j.stage->reader().expected_s(size_t(j.C) * Q4PleStage::kHeads); s > t.slow_s) {
     if (!j.until)
-      j.until = Clock::now() + Q4PleStage::kLimit +
+      j.until = Clock::now() + t.limit +
                 std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(4 * s));
     cv_.wait(l, [&] { return j.landed; });
   } else if (!j.until) {
-    j.until = Clock::now() + Q4PleStage::kLimit;
+    j.until = Clock::now() + t.limit;
   }
 }
 
