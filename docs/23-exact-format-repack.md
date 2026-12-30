@@ -67,6 +67,33 @@ b70-inspect --gguf FILE [--json]
 Prints version, counts, alignment/data offset, architecture, metadata summary, tensors by type, route counts and
 each tensor's dimensions/type/byte size/route. `--json` emits the same summary with per-tensor entries.
 
+## Exact reference decoders (first types)
+
+`src/mqb/loader/gguf_decode.h/.cc` decodes the first common GGUF types from raw blocks into canonical fp32 values
+with the source block arithmetic, without changing or requantizing weights:
+
+| id | type | block | bytes | arithmetic |
+|---:|---|---:|---:|---|
+| 0 | F32 | 1 | 4 | little-endian fp32 |
+| 1 | F16 | 1 | 2 | IEEE half to fp32 (including subnormals) |
+| 30 | BF16 | 1 | 2 | bf16 high 16 bits of fp32 |
+| 8 | Q8_0 | 32 | 34 | half `d`, 32 signed int8 → `d * q` |
+| 2 | Q4_0 | 32 | 18 | half `d`, 16 packed nibbles → low 16 then high 16, `d * (q - 8)` |
+| 3 | Q4_1 | 32 | 20 | half `d`, half `m`, packed nibbles → `d * q + m` |
+| 6 | Q5_0 | 32 | 22 | half `d`, 32 qh bits (5th bit), packed nibbles → `d * (q - 16)` |
+| 7 | Q5_1 | 32 | 24 | half `d`, half `m`, 32 qh bits, packed nibbles → `d * q + m` |
+
+API:
+- `decode_gguf_blocks_f32(type_id, data, size, elements)` — raw blocks → fp32;
+- `decode_gguf_tensor_f32(header, file_bytes, file_size, tensor)` — validates header/tensor bounds and decodes;
+- `gguf_reference_decoder_supported(type_id)` / `gguf_decode_type_name(type_id)`.
+
+Errors are explicit: unsupported type ids (e.g. K-quants `Q4_K` etc. still have no decoder), element counts not
+a multiple of the block size, and truncated data throw; no fallback conversion is attempted.
+
+`gguf_decode_test` covers each type with hand-built blocks (including f16 subnormals, Q4/Q5 high-bit handling,
+bounds and malformed cases).
+
 ## Tests
 
 - `gguf_test`: type table/route classification, parsed metadata arrays/scalars, tensor bytes/elements/route,
@@ -79,8 +106,8 @@ each tensor's dimensions/type/byte size/route. `--json` emits the same summary w
 ## Not yet implemented (next steps for item 4)
 
 - GGUF metadata/tensor-name → descriptor role mapping and tokenizer/architecture bridge;
-- exact decode/repack descriptors and kernels for priority block types (plain, Q8_0/Q4_0/Q4_1/Q5_* first; then
-  Q4_K/Q5_K/Q6_K with exact scale/min metadata);
+- exact device/kernel paths and prepacked layouts for the decoded types (plain, Q8_0/Q4_0/Q4_1/Q5_0/Q5_1);
+  Q4_K/Q5_K/Q6_K reference decoders and exact scale/min metadata descriptors next;
 - AWQ zero-point/order adapter, compressed-tensors groups, AutoGPTQ `desc_act` graph-level permutation;
 - loader table/line integration, exactness manifest, streaming repack, weights-cache key and sampled readback;
 - explicit opt-in lossy requantization path, separate from exact routes.
