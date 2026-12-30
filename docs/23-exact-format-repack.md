@@ -69,10 +69,10 @@ each tensor's dimensions/type/byte size/route. `--json` emits the same summary w
 
 ## Exact reference decoders (first types)
 
-`src/mqb/loader/gguf_decode.h/.cc` decodes the first common GGUF types from raw blocks into canonical fp32 values
-with the source block arithmetic, without changing or requantizing weights:
+`src/mqb/loader/gguf_decode.h/.cc` decodes common GGUF types from raw blocks into canonical fp32 values with the
+source block arithmetic, without changing or requantizing weights:
 
-| id | type | block | bytes | arithmetic |
+| id | type | block | bytes | arithmetic / block layout |
 |---:|---|---:|---:|---|
 | 0 | F32 | 1 | 4 | little-endian fp32 |
 | 1 | F16 | 1 | 2 | IEEE half to fp32 (including subnormals) |
@@ -82,6 +82,12 @@ with the source block arithmetic, without changing or requantizing weights:
 | 3 | Q4_1 | 32 | 20 | half `d`, half `m`, packed nibbles → `d * q + m` |
 | 6 | Q5_0 | 32 | 22 | half `d`, 32 qh bits (5th bit), packed nibbles → `d * (q - 16)` |
 | 7 | Q5_1 | 32 | 24 | half `d`, half `m`, 32 qh bits, packed nibbles → `d * q + m` |
+| 10 | Q2_K | 256 | 84 | `scales[16]`, `qs[64]`, half `d`, half `dmin`; 4-bit scale/min per 16 inputs, 2-bit quants → `d*sc*q - dmin*m` |
+| 11 | Q3_K | 256 | 110 | `hmask[32]`, `qs[64]`, `scales[12]`, half `d`; 6-bit scales unpacked into 16 signed bytes (minus 32), 2-bit quants plus hmask high bit → `d*sc*q` |
+| 12 | Q4_K | 256 | 144 | half `d`, half `dmin`, `scales[12]`, `qs[128]`; 6-bit scale/min per 32 inputs (packed `get_scale_min_k4`), 4-bit quants → `d*sc*q - dmin*m` |
+| 13 | Q5_K | 256 | 176 | `d`/`dmin`/`scales` as Q4_K, `qh[32]` high-bit mask, `qs[128]`; 5-bit quants → `d*sc*q - dmin*m` |
+| 14 | Q6_K | 256 | 210 | `ql[128]`, `qh[64]` (2 high bits), `scales[16]` signed, half `d`; 6-bit quants → `d*sc*(q-32)` |
+| 15 | Q8_K | 256 | 292 | float `d`, int8 `qs[256]`, int16 `bsums[16]` → `d*q` (bsums ignored for dequant) |
 
 API:
 - `decode_gguf_blocks_f32(type_id, data, size, elements)` — raw blocks → fp32;
@@ -92,7 +98,8 @@ Errors are explicit: unsupported type ids (e.g. K-quants `Q4_K` etc. still have 
 a multiple of the block size, and truncated data throw; no fallback conversion is attempted.
 
 `gguf_decode_test` covers each type with hand-built blocks (including f16 subnormals, Q4/Q5 high-bit handling,
-bounds and malformed cases).
+Q2_K/Q3_K signed scale unpacking, Q4_K/Q5_K packed scale/min indices, Q6_K high-bit/scales layout, Q8_K float
+delta, bounds and malformed cases).
 
 ## Tests
 
@@ -106,8 +113,8 @@ bounds and malformed cases).
 ## Not yet implemented (next steps for item 4)
 
 - GGUF metadata/tensor-name → descriptor role mapping and tokenizer/architecture bridge;
-- exact device/kernel paths and prepacked layouts for the decoded types (plain, Q8_0/Q4_0/Q4_1/Q5_0/Q5_1);
-  Q4_K/Q5_K/Q6_K reference decoders and exact scale/min metadata descriptors next;
+- exact device/kernel paths and prepacked layouts for the decoded types (plain, Q4/Q5/Q8_0, Q2_K..Q8_K);
+  IQ/other GGUF types next (IQ2/IQ3/IQ4/IQ1 families);
 - AWQ zero-point/order adapter, compressed-tensors groups, AutoGPTQ `desc_act` graph-level permutation;
 - loader table/line integration, exactness manifest, streaming repack, weights-cache key and sampled readback;
 - explicit opt-in lossy requantization path, separate from exact routes.

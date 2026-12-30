@@ -124,13 +124,99 @@ void test_q5_0_q5_1() {
   }
 }
 
+void test_k_quants() {
+  const auto set16 = [](std::vector<uint8_t>& b, size_t off, uint16_t h) {
+    b[off] = uint8_t(h);
+    b[off + 1] = uint8_t(h >> 8);
+  };
+  const auto set32 = [](std::vector<uint8_t>& b, size_t off, uint32_t x) {
+    for (int i = 0; i < 4; ++i) b[off + i] = uint8_t(x >> (8 * i));
+  };
+  {
+    // Q2_K: scales=0x11 (scale 1, min 1), d=0.5, dmin=0.25, zero quants -> -0.25 everywhere.
+    std::vector<uint8_t> b(84, 0);
+    for (int i = 0; i < 16; ++i) b[i] = 0x11;
+    set16(b, 80, 0x3800);
+    set16(b, 82, 0x3400);
+    const auto y = decode_gguf_blocks_f32(10, b.data(), b.size(), 256);
+    CHECK_EQ(y.size(), size_t(256));
+    for (int i = 0; i < 256; ++i) CHECK_NEAR(y[i], -0.25, 1e-6);
+  }
+  {
+    // Q3_K: zero hmask/qs/scales/d=1: scale=-32, q-4 -> 128 everywhere.
+    std::vector<uint8_t> b(110, 0);
+    set16(b, 108, 0x3c00);
+    const auto y = decode_gguf_blocks_f32(11, b.data(), b.size(), 256);
+    CHECK_EQ(y.size(), size_t(256));
+    for (int i = 0; i < 256; ++i) CHECK_NEAR(y[i], 128.0, 1e-6);
+  }
+  {
+    // Q4_K: uniform sc=1,m=0 across all 8 sub-blocks; d=0.5, q first low=1, high=2, rest 0.
+    std::vector<uint8_t> b(144, 0);
+    set16(b, 0, 0x3800);
+    set16(b, 2, 0x3400);
+    for (int j = 0; j < 4; ++j) b[4 + j] = 1;
+    for (int j = 8; j < 12; ++j) b[4 + j] = 1;
+    b[16] = 0x21;
+    const auto y = decode_gguf_blocks_f32(12, b.data(), b.size(), 256);
+    CHECK_EQ(y.size(), size_t(256));
+    CHECK_NEAR(y[0], 0.5f * 1, 1e-6);
+    CHECK_NEAR(y[1], 0.0, 1e-6);
+    CHECK_NEAR(y[32], 0.5f * 2, 1e-6);
+    CHECK_NEAR(y[64], 0.0, 1e-6);
+  }
+  {
+    // Q5_K: same uniform scales; high bit qh[0]=1 adds 16 to first low value (u1=1, u2=2).
+    std::vector<uint8_t> b(176, 0);
+    set16(b, 0, 0x3800);
+    set16(b, 2, 0x3400);
+    for (int j = 0; j < 4; ++j) b[4 + j] = 1;
+    for (int j = 8; j < 12; ++j) b[4 + j] = 1;
+    b[16] = 0x01;   // qh[0]: bit0 for chunk0 low
+    b[48] = 0x21;   // qs[0]: low1, high2
+    const auto y = decode_gguf_blocks_f32(13, b.data(), b.size(), 256);
+    CHECK_EQ(y.size(), size_t(256));
+    CHECK_NEAR(y[0], 0.5f * 17, 1e-6);
+    CHECK_NEAR(y[1], 0.0, 1e-6);
+    CHECK_NEAR(y[32], 0.5f * 2, 1e-6);
+  }
+  {
+    // Q6_K: scales=1, d=0.5, ql[0]=0x01, ql[32]=0x02 => -31,-30,-32,-32 quarter positions.
+    std::vector<uint8_t> b(210, 0);
+    for (int j = 0; j < 16; ++j) b[192 + j] = 1;
+    b[0] = 0x01;
+    b[32] = 0x02;
+    set16(b, 208, 0x3800);
+    const auto y = decode_gguf_blocks_f32(14, b.data(), b.size(), 256);
+    CHECK_EQ(y.size(), size_t(256));
+    CHECK_NEAR(y[0], -15.5, 1e-6);
+    CHECK_NEAR(y[32], -15.0, 1e-6);
+    CHECK_NEAR(y[64], -16.0, 1e-6);
+    CHECK_NEAR(y[96], -16.0, 1e-6);
+    CHECK_NEAR(y[1], -16.0, 1e-6);
+  }
+  {
+    // Q8_K: float d=0.5, qs[0]=1, qs[1]=-1.
+    std::vector<uint8_t> b(292, 0);
+    set32(b, 0, 0x3f000000);
+    b[4] = 1;
+    b[5] = 0xff;
+    const auto y = decode_gguf_blocks_f32(15, b.data(), b.size(), 256);
+    CHECK_EQ(y.size(), size_t(256));
+    CHECK_NEAR(y[0], 0.5, 1e-6);
+    CHECK_NEAR(y[1], -0.5, 1e-6);
+    CHECK_NEAR(y[2], 0.0, 1e-6);
+  }
+}
+
 void test_tensor_bounds_and_errors() {
   CHECK(gguf_reference_decoder_supported(8));
-  CHECK(!gguf_reference_decoder_supported(12));   // Q4_K has no reference decoder yet
+  CHECK(gguf_reference_decoder_supported(12));
+  CHECK(!gguf_reference_decoder_supported(16));   // IQ2_XXS has no reference decoder yet
 
   expect_throw("no exact reference decoder", [] {
-    std::vector<uint8_t> b(144, 0);
-    (void)decode_gguf_blocks_f32(12, b.data(), b.size(), 256);
+    std::vector<uint8_t> b(256, 0);
+    (void)decode_gguf_blocks_f32(16, b.data(), b.size(), 256);
   });
   expect_throw("not a multiple of block size", [] {
     std::vector<uint8_t> b(34, 0);
@@ -164,6 +250,7 @@ int main() {
   test_q8_0();
   test_q4_0_q4_1();
   test_q5_0_q5_1();
+  test_k_quants();
   test_tensor_bounds_and_errors();
   std::printf("gguf_decode_test: OK\n");
   return 0;
