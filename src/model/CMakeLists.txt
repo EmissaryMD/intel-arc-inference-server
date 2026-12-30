@@ -40,6 +40,14 @@ endforeach()
 add_library(b70_lfm3_model STATIC ${CMAKE_SOURCE_DIR}/src/model/d1/lfm3.cc)
 target_include_directories(b70_lfm3_model PUBLIC ${CMAKE_SOURCE_DIR}/src)
 
+
+# Declarative model descriptors and checkpoint-header inspection (the more-models plan, item 2).
+# Host-only; links the loader only for its snapshot/header readers, never opens a card or reads a weight payload.
+add_library(b70_model_descriptor STATIC descriptor/schema.cc descriptor/mapping.cc descriptor/inspect.cc)
+target_include_directories(b70_model_descriptor PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_model_descriptor PUBLIC b70_mqb_loader)
+target_compile_options(b70_model_descriptor PRIVATE -freflection)
+
 # The models a build holds, each behind the one interface a model plugs into (model_family.h): the programs and the
 # components find a model here by its checkpoint.
 add_library(b70_model_registry STATIC registry.cc)
