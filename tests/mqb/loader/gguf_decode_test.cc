@@ -209,9 +209,40 @@ void test_k_quants() {
   }
 }
 
+void test_iq4() {
+  {
+    // IQ4_NL: d=1.0, qs[0]=0x01 -> low kvalues[1]=-104, high kvalues[0]=-127.
+    std::vector<uint8_t> b(18, 0);
+    b[0] = 0x00; b[1] = 0x3c;   // f16 1.0
+    b[2] = 0x01;
+    const auto y = decode_gguf_blocks_f32(20, b.data(), b.size(), 32);
+    CHECK_EQ(y.size(), size_t(32));
+    CHECK_NEAR(y[0], -104.0, 1e-6);
+    CHECK_NEAR(y[16], -127.0, 1e-6);
+    CHECK_NEAR(y[1], -127.0, 1e-6);
+  }
+  {
+    // IQ4_XS: d=0.5, scales_h=0x0A (top two bits of 6-bit scale = 2 for each sub-block),
+    // scales_l=0x11 (low nibble 1, high nibble 1) -> ls=33, dl=d*(33-32)=0.5.
+    std::vector<uint8_t> b(136, 0);
+    b[0] = 0x00; b[1] = 0x38;   // f16 0.5
+    b[2] = 0x0a; b[3] = 0x00;   // scales_h
+    for (int i = 0; i < 4; ++i) b[4 + i] = 0x11;   // scales_l[4]
+    b[8] = 0x01;   // qs[0]: low kvalues[1]=-104, high kvalues[0]=-127 -> *0.5
+    const auto y = decode_gguf_blocks_f32(23, b.data(), b.size(), 256);
+    CHECK_EQ(y.size(), size_t(256));
+    CHECK_NEAR(y[0], -52.0, 1e-6);
+    CHECK_NEAR(y[16], -63.5, 1e-6);
+    CHECK_NEAR(y[1], -63.5, 1e-6);
+    CHECK_NEAR(y[32], -63.5, 1e-6);
+  }
+}
+
 void test_tensor_bounds_and_errors() {
   CHECK(gguf_reference_decoder_supported(8));
   CHECK(gguf_reference_decoder_supported(12));
+  CHECK(gguf_reference_decoder_supported(20));
+  CHECK(gguf_reference_decoder_supported(23));
   CHECK(!gguf_reference_decoder_supported(16));   // IQ2_XXS has no reference decoder yet
 
   expect_throw("no exact reference decoder", [] {
@@ -251,6 +282,7 @@ int main() {
   test_q4_0_q4_1();
   test_q5_0_q5_1();
   test_k_quants();
+  test_iq4();
   test_tensor_bounds_and_errors();
   std::printf("gguf_decode_test: OK\n");
   return 0;

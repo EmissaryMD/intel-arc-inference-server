@@ -65,6 +65,35 @@ std::vector<float> decode_plain(uint32_t type, const uint8_t* data, size_t size,
   return out;
 }
 
+constexpr signed char kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                    1, 13, 25, 38, 53, 69, 89, 113};
+
+void decode_iq4_nl(const uint8_t* p, float* y) {
+  const float d = f16_to_f32(read_u16(p + 0));
+  const uint8_t* qs = p + 2;
+  for (int j = 0; j < 16; ++j) {
+    y[j + 0] = d * float(kIq4Nl[qs[j] & 0xF]);
+    y[j + 16] = d * float(kIq4Nl[qs[j] >> 4]);
+  }
+}
+
+void decode_iq4_xs(const uint8_t* p, float* y) {
+  const float d = f16_to_f32(read_u16(p + 0));
+  const uint16_t scales_h = read_u16(p + 2);
+  const uint8_t* scales_l = p + 4;
+  const uint8_t* qs = p + 8;
+  for (int ib = 0; ib < 8; ++ib) {
+    const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4);
+    const float dl = d * float(ls - 32);
+    for (int j = 0; j < 16; ++j) {
+      y[j + 0] = dl * float(kIq4Nl[qs[j] & 0xF]);
+      y[j + 16] = dl * float(kIq4Nl[qs[j] >> 4]);
+    }
+    y += 32;
+    qs += 16;
+  }
+}
+
 signed char signed8(uint8_t b) { return b < 128 ? static_cast<signed char>(b) : static_cast<signed char>(int(b) - 256); }
 
 void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -223,7 +252,7 @@ void decode_q8_k(const uint8_t* p, float* y) {
 
 bool gguf_reference_decoder_supported(uint32_t type_id) {
   return type_id == 0 || type_id == 1 || type_id == 30 || type_id == 2 || type_id == 3 || type_id == 6 ||
-         type_id == 7 || type_id == 8 || (type_id >= 10 && type_id <= 15);
+         type_id == 7 || type_id == 8 || (type_id >= 10 && type_id <= 15) || type_id == 20 || type_id == 23;
 }
 
 std::string_view gguf_decode_type_name(uint32_t type_id) {
@@ -310,6 +339,8 @@ std::vector<float> decode_gguf_blocks_f32(uint32_t type_id, const uint8_t* data,
       case 13: decode_q5_k(p, out.data() + at); at += 256; break;
       case 14: decode_q6_k(p, out.data() + at); at += 256; break;
       case 15: decode_q8_k(p, out.data() + at); at += 256; break;
+      case 20: decode_iq4_nl(p, out.data() + at); at += 32; break;
+      case 23: decode_iq4_xs(p, out.data() + at); at += 256; break;
       default: throw std::runtime_error("gguf decode: unreachable type");
     }
   }

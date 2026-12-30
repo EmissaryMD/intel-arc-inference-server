@@ -93,14 +93,16 @@ source block arithmetic, without changing or requantizing weights:
 | 13 | Q5_K | 256 | 176 | `d`/`dmin`/`scales` as Q4_K, `qh[32]` high-bit mask, `qs[128]`; 5-bit quants → `d*sc*q - dmin*m` |
 | 14 | Q6_K | 256 | 210 | `ql[128]`, `qh[64]` (2 high bits), `scales[16]` signed, half `d`; 6-bit quants → `d*sc*(q-32)` |
 | 15 | Q8_K | 256 | 292 | float `d`, int8 `qs[256]`, int16 `bsums[16]` → `d*q` (bsums ignored for dequant) |
+| 20 | IQ4_NL | 32 | 18 | half `d`, 16 packed nibble codes → `d * kvalues_iq4nl[code]` (low 16 values then high 16) |
+| 23 | IQ4_XS | 256 | 136 | half `d`, `scales_h` u16, `scales_l[4]`, `qs[128]`; 6-bit signed scale per 32 inputs (minus 32), 4-bit non-linear codes via `kvalues_iq4nl` |
 
 API:
 - `decode_gguf_blocks_f32(type_id, data, size, elements)` — raw blocks → fp32;
 - `decode_gguf_tensor_f32(header, file_bytes, file_size, tensor)` — validates header/tensor bounds and decodes;
 - `gguf_reference_decoder_supported(type_id)` / `gguf_decode_type_name(type_id)`.
 
-Errors are explicit: unsupported type ids (e.g. K-quants `Q4_K` etc. still have no decoder), element counts not
-a multiple of the block size, and truncated data throw; no fallback conversion is attempted.
+Errors are explicit: unsupported type ids (e.g. IQ2/IQ3/IQ1 families which need their lookup tables), element
+counts not a multiple of the block size, and truncated data throw; no fallback conversion is attempted.
 
 `gguf_decode_test` covers each type with hand-built blocks (including f16 subnormals, Q4/Q5 high-bit handling,
 Q2_K/Q3_K signed scale unpacking, Q4_K/Q5_K packed scale/min indices, Q6_K high-bit/scales layout, Q8_K float
@@ -118,8 +120,8 @@ delta, bounds and malformed cases).
 ## Not yet implemented (next steps for item 4)
 
 - GGUF metadata/tensor-name → descriptor role mapping and tokenizer/architecture bridge;
-- exact device/kernel paths and prepacked layouts for the decoded types (plain, Q4/Q5/Q8_0, Q2_K..Q8_K);
-  IQ/other GGUF types next (IQ2/IQ3/IQ4/IQ1 families);
+- exact device/kernel paths and prepacked layouts for the decoded types (plain, Q4/Q5/Q8_0, Q2_K..Q8_K, IQ4_NL/IQ4_XS);
+  IQ2/IQ3/IQ1 families (lookup-table grids) next;
 - AWQ zero-point/order adapter, compressed-tensors groups, AutoGPTQ `desc_act` graph-level permutation;
 - loader table/line integration, exactness manifest, streaming repack, weights-cache key and sampled readback;
 - explicit opt-in lossy requantization path, separate from exact routes.
