@@ -2275,6 +2275,9 @@ Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const
     throw std::runtime_error(fin.error);
   }
   if (!run->error.empty()) throw std::runtime_error(run->error);
+  // an answer the server's own stop cuts is no finished one: its client is told, also behind the text it has
+  if (outcome.cancelled && stopping())
+    throw Busy(std::format("the server is stopping: the answer ends unfinished behind {:d} tokens", outcome.out_ids.size()));
   run->out.slot = fin.slot;
   return std::move(run->out);
 }
@@ -2324,7 +2327,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       log_guard(reply->id, outcome);
       response.set_content(reply->body(outcome, t_start), "application/json");
     } catch (const std::exception& error) {
-      meter_failed(parsed, t_start, false, error.what());
+      meter_failed(parsed, t_start, stopping(), error.what());
       refuse_failed(response, messages, error);
     }
     return;
@@ -2369,7 +2372,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
             log_request(parsed, body, t_start, outcome);
             record_session(outcome);
           } catch (const std::exception& error) {
-            meter_failed(parsed, t_start, false, error.what());
+            meter_failed(parsed, t_start, stopping(), error.what());
             (void)write(failed_frame(messages, error));
           }
         }

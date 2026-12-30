@@ -162,12 +162,14 @@ runs on the first pair. `--parallel tp` over four cards is refused.
   experts, which are then read from host memory until the pages go back: one request can use the model's whole context
   where the cards and host memory hold it. On Muse Glimmer 1.5 with `--prefill-backend l0` it
   grows into the memory that holds bf16 copies of weights, and prompts are read a little slower until the pages go back.
-  When the pool is at its most, the newest request pauses: its state and KV rows wait in the prefix cache's host memory
-  and it goes on when pages free (the log says `kv pool full with no idle session - ... paused`). Its answer is the one it
-  gives without a pause. Where `--prefix-cache-gb` has no room for it, the prompt is read again and the answer so far
-  goes through the decode step, an id at a time, which takes as long as writing it did. If the newest request's prompt
-  is still being read, that request waits at the head of the queue and reads on from the last snapshot the prefix cache
-  has of it. Without the prefix cache a request that needs one more page finishes with `length`.
+  When the pool is at its most, the newest request pauses, whether it writes or its prompt is still being read; where it
+  is the only one that writes, a prompt pauses first. The paused one's state and KV rows wait in the prefix cache's host
+  memory and it goes on when pages free (the log says `kv pool full with no idle session - ... paused`). Its answer is
+  the one it gives without a pause. Where `--prefix-cache-gb` has no room for it, a prompt still being read goes on from
+  its last snapshot, which the prefix cache holds until then; a request that writes has its prompt read again, and the
+  answer so far goes through the decode step, an id at a time, which takes as long as writing it did. A request that is
+  alone on the cards and finds no further page ends with a 503, in a stream with an error event; `finish_reason` `length`
+  is only said of a request that reached its own limit.
 - **Prompts beside decoding.** A long prompt is read in short calls between the decode steps of the running requests, so
   it slows them and does not stop them. A call is planned to take 200 ms beyond the decode step it shares, and longer
   where a call that short would read the prompt at less than six tenths of the model's best rate. Beside a prompt of
@@ -245,7 +247,8 @@ latest release in the background and prints one line when a newer one is out; of
 
 **Stopping.** A request stops when its client hangs up, at its next decode step or at the next chunk end of its prompt
 pass; the chunk is stored in the prefix cache, so a retry of the same prompt resumes there. Ctrl-C or `SIGTERM` stops
-every request the same way; a second Ctrl-C ends the server at once.
+every request the same way; a second Ctrl-C ends the server at once. The clients of answers it cuts get a 503, in a
+stream an error event, that says the server is stopping.
 
 ### Health, readiness and limits
 

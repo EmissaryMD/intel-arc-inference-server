@@ -310,11 +310,13 @@ pages of its context. Each request has its own recurrent state and drafter memor
 - **Idle conversations** keep their pages until a new request needs them. The one idle longest leaves the card first, and
   its next turn is restored from the prefix cache.
 - **A full pool.** A running request that needs a page takes it from an idle conversation first, then from memory the
-  model can lend. With none left, the newest running request pauses: its state and KV rows are copied to the prefix
-  cache's host memory as they are, and put back when pages free. Its next id goes through the decode step, so the pause
-  does not change its answer. Where the newest one's prompt is still being read, it goes back to the queue and reads on
-  from its last snapshot, which the prefix cache holds until then. Without the prefix cache, or when it is the only
-  request, a request that needs a page ends with `finish_reason` `length`
+  model can lend. With none left, the newest request pauses, whether it writes or its prompt is still being read. Where
+  that is the only one that writes, a prompt that came before it gives way once; after that the answer waits for it. The
+  state and KV rows of the paused request are copied to the prefix cache's host memory as they are, and put back when
+  pages free: a prompt is read on where it stood, and an answer's next id goes through the decode step, so the pause does
+  not change it. Without room there a prompt is read on from its last snapshot, which the prefix cache holds until then.
+  A request that is alone on the cards and gets no page ends with an error that names the full pool; `finish_reason`
+  `length` always means the request's own limit
 - **Shared starts.** Requests that begin with the same text share those pages, read-only, on every model. A request
   that writes into a shared page gets its own first.
 - **Turns of prompts.** Beside a writing request, prompts that do not fit one call together are read in turn, the

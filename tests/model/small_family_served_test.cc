@@ -10,7 +10,7 @@
 //   - a request that samples: the same ids alone and beside others, with drafts and without; over many of them each id
 //     comes as often as its whole row gives it
 //   - a failed call: the requests it took are computed again, and what they sent stands
-//   - a pool too small for every answer: the newest pauses and goes on, or its prompt goes back to the queue
+//   - a pool too small for every answer: the newest pauses and goes on, in its answer or in its prompt
 //   - the start's calls (MqbServed::warm) before all of it: the copy behind them is a fresh one
 //   - of three prompts read in one call beside four answers, one makes the call fail, before it touches a request or
 //     half way: it alone ends with an error
@@ -652,11 +652,14 @@ void grown_or_paused(std::span<l0::Context* const> all, uint32_t cards, bool len
   s.right(*b, q, n);
 }
 
-// The store of a server that says where each grant's prompt starts and how far the last one was read.
+// The store of a server that says where each grant's prompt starts and how far the last one was read. `full`: it has no room
+// for the rows of a request that pauses.
 struct Starts final : mqb::mnemosyne::PrefixSlots {
   using PrefixSlots::PrefixSlots;
   std::vector<uint32_t> at;
   uint32_t read = 0;
+  bool full = false;
+  uint64_t park(uint32_t slot) override { return full ? 0 : PrefixSlots::park(slot); }
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt, bool whole, bool beside) override {
     read = 0;
     return at.emplace_back(PrefixSlots::begin(slot, prompt, whole, beside));
@@ -668,9 +671,9 @@ struct Starts final : mqb::mnemosyne::PrefixSlots {
 };
 
 // An answer needs a page of a full pool while the newest request still reads its prompt: that one goes back to the
-// queue and reads on from its last snapshot once pages are free. No answer ends or pauses for it, and every request
-// writes the ids it writes alone. `tight`: the store has little more room than that snapshot takes, and a chat that
-// ends while the prompt waits stores its own.
+// queue and reads on where it stood once pages are free. No answer ends or pauses for it, and every request writes the
+// ids it writes alone. `tight`: the store has no room for its rows, and little more than its last snapshot takes: it reads
+// on from there, though a chat that ends while it waits stores its own.
 void newest_reads(std::span<l0::Context* const> all, uint32_t cards, uint32_t answers, bool tight) {
   constexpr uint32_t kPage = mqb::mnemosyne::kKvPage;
   small::lends_pages(false);
@@ -679,6 +682,7 @@ void newest_reads(std::span<l0::Context* const> all, uint32_t cards, uint32_t an
     Server s(all, cards, answers + 1 + tight, {.drafts = left % 8 == 0, .cache = false, .pages = 2 * answers + 3});
     s.sched.reset();
     auto store = std::make_unique<Starts>(*s.places, size_t(tight ? 100'000 : 64 << 20), s.heap);
+    store->full = tight;
     const Starts& seen = *store;
     s.store = std::move(store);
     using mqb::scheduler::MQBScheduler;
@@ -699,9 +703,11 @@ void newest_reads(std::span<l0::Context* const> all, uint32_t cards, uint32_t an
       ++back;
       const uint32_t stored = seen.read / kPage * kPage;
       for (const auto& w : a) CHECK_EQ(w->done, 0u);
+      CHECK_EQ(s.served[0]->pos(answers), 0u);   // the prompt left, no answer
       if (tight) c = s.ask(other, 5);
       s.run();
-      CHECK_EQ(seen.at.back(), stored);
+      if (tight) CHECK_EQ(seen.at.back(), stored);
+      else CHECK_EQ(seen.at.size(), answers + 1);   // its rows came back: it began once
     }
     s.run();
     for (uint32_t r = 0; r < answers; ++r) s.right(*a[r], p[r], n);
@@ -840,7 +846,8 @@ int main() {
   grown_or_paused(all, 2, false, true);
   grown_or_paused(all, 1, false, false);
   for (const uint32_t cards : {1u, 2u})
-    for (const bool tight : {false, true}) newest_reads(all, cards, tight ? 1 : 2, tight);
+    for (const uint32_t answers : {1u, 2u})
+      for (const bool tight : {false, true}) newest_reads(all, cards, answers, tight);
   for (const uint32_t cards : {1u, 2u}) grown_to_the_cap(all, cards);
   std::printf("small_family_served_test: OK\n");
   return 0;

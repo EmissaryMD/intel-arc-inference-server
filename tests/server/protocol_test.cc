@@ -805,6 +805,38 @@ void case_open_thinking_call() {
   }
 }
 
+// A server that stops says so to the clients whose answers it cuts, streamed or not: none ends as if it were finished.
+void case_stopped() {
+  for (const bool streamed : {false, true}) {
+    Fixture fixture;
+    std::string text;
+    for (int i = 0; i < 400; ++i) text += "word ";
+    fixture.engine.script = ids(fixture, text);
+    fixture.engine.step_us = 10 * 1000;
+    json request = chat_body();
+    request["stream"] = streamed;
+    std::string body;
+    int status = 0;
+    std::thread client([&] {
+      auto c = fixture.client();
+      if (streamed) {
+        const StreamReply reply = stream(c, "/v1/chat/completions", request);
+        status = reply.status, body = reply.body;
+      } else {
+        const auto reply = c.Post("/v1/chat/completions", request.dump(), "application/json");
+        CHECK(reply);
+        status = reply->status, body = reply->body;
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    fixture.server.stop();
+    client.join();
+    CHECK_EQ(status, streamed ? 200 : 503);
+    CHECK(body.contains("the server is stopping") && !body.contains("\"length\"") && !body.contains("\"stop\""));
+    CHECK_EQ(body.contains("word"), streamed);
+  }
+}
+
 // --log-requests writes each request with its ids.
 void case_request_log() {
   char dir_template[] = "/tmp/b70_reqlog_XXXXXX";
@@ -860,10 +892,11 @@ int main() {
   case_unknown_fields();
   case_tool_calls();
   case_open_thinking_call();
+  case_stopped();
   case_request_log();
   case_first_id_before_step();
   case_first_id_ends();
   case_first_id_sampled();
-  std::printf("protocol_test OK: 18 cases\n");
+  std::printf("protocol_test OK: 19 cases\n");
   return 0;
 }
