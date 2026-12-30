@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "mqb/loader/quant_format.h"
 #include "model/descriptor/mapping.h"
 #include "model/descriptor/schema.h"
 
@@ -17,6 +18,7 @@ struct InspectionReport {
   std::vector<std::string> config_errors;
   std::vector<std::string> config_warnings;
   MappingResult mapping;
+  mqb::loader::QuantConfig quantization;
 
   bool ok() const { return config_errors.empty() && mapping.ok(); }
   std::string render_text() const;

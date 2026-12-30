@@ -150,6 +150,25 @@ InspectionReport inspect_snapshot(const Descriptor& d, std::string_view model_ar
     headers.push_back({name, info.dtype, info.shape});
   report.tensor_count = headers.size();
   report.mapping = map_tensors(d, headers);
+  report.quantization = mqb::loader::parse_quant_config(checkpoint->config());
+  for (const auto& e : report.quantization.errors)
+    report.mapping.errors.push_back("quantization_config: " + e);
+  for (const auto& n : report.quantization.notes)
+    report.mapping.warnings.push_back("quantization_config: " + n);
+  size_t quantized_roles = 0;
+  for (RoleBinding& b : report.mapping.roles) {
+    if (b.encoding != SourceEncoding::Gptq && b.encoding != SourceEncoding::FractionalInt4) continue;
+    ++quantized_roles;
+    if (!report.quantization.exact_route) {
+      b.exact_route = false;
+      b.encoding_detail += " (quantization_config: " + report.quantization.summary() + ")";
+    }
+  }
+  if (!report.quantization.exact_route && quantized_roles != 0)
+    report.mapping.errors.push_back("quantization_config: " + report.quantization.summary() + " has no exact route for " +
+                                    std::to_string(quantized_roles) + " quantized role(s)");
+  if (report.quantization.method == mqb::loader::QuantMethod::None && quantized_roles != 0)
+    report.mapping.warnings.push_back("quantization_config absent; quantized layout inferred from tensor suffixes");
   return report;
 }
 
@@ -177,6 +196,7 @@ std::string InspectionReport::render_text() const {
            {"shared_experts", descriptor.dims.shared_experts}})
     if (value) dims += std::format(" {}={}", name, *value);
   out += "dimensions: " + dims + "\n";
+  out += "quantization: " + quantization.summary() + "\n";
 
   std::map<std::string, size_t> encodings;
   size_t mapped = 0, non_exact = 0;
@@ -241,6 +261,9 @@ std::string InspectionReport::render_json() const {
   out += ",\"ok\":" + std::string(ok() ? "true" : "false");
   out += ",\"tensors\":{\"total\":" + std::to_string(tensor_count) + ",\"skipped\":" +
          std::to_string(mapping.skipped.size()) + ",\"unknown\":" + std::to_string(mapping.unknown.size()) + "}";
+  out += ",\"quantization\":{\"method\":" + q(mqb::loader::quant_method_name(quantization.method)) +
+         ",\"raw_method\":" + q(quantization.raw_method) + ",\"exact_route\":" +
+         std::string(quantization.exact_route ? "true" : "false") + ",\"summary\":" + q(quantization.summary()) + "}";
   out += ",\"config_errors\":" + arr(config_errors);
   out += ",\"config_warnings\":" + arr(config_warnings);
   out += ",\"missing\":" + arr(mapping.missing);
