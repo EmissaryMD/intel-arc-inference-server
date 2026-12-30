@@ -2657,7 +2657,8 @@ target_include_directories(qwen4exp_ple_stage_test PRIVATE ${CMAKE_SOURCE_DIR}/s
   ${CMAKE_SOURCE_DIR}/tests/mqb/loader)
 target_link_libraries(qwen4exp_ple_stage_test PRIVATE b70_qwen4_share)
 add_test(NAME qwen4exp_ple_stage_test COMMAND qwen4exp_ple_stage_test)
-set_tests_properties(qwen4exp_ple_stage_test PROPERTIES LABELS qwen4exp)
+# RUN_SERIAL: it measures real waits, which other tests beside it would stretch
+set_tests_properties(qwen4exp_ple_stage_test PROPERTIES LABELS qwen4exp RUN_SERIAL TRUE)
 # the family through the card engine, the conductor and XMXCaesar on the driver that is not there (l0/ze_null.h).
 add_executable(qwen4_family_test model/qwen4/qwen4_family_test.cc)
 target_include_directories(qwen4_family_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
