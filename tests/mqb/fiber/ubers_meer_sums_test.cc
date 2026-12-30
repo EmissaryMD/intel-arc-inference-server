@@ -19,10 +19,12 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/cards/kernels.h"
 #include "kernels/residual/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/memory.h"
+#include "l0/null_kernels.h"
 #include "l0/ze_null.h"
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/fiber/ubers_meer_sums.h"
@@ -195,6 +197,8 @@ int main() {
   ze_null::cards(4);
   ze_null::whole(true);
   host_kernels();
+  ze_null::make_binaries({kernels::cards::pf_tp_i8_variant(2304, true, true), kernels::cards::pf_tp_i8_variant(2560),
+                          std::string(kernels::residual::kTpConvMixPrompt)});
   l0::Context first(0), second(first, 1), third(first, 2), fourth(first, 3);
   const std::array<l0::Context*, 4> all{&first, &second, &third, &fourth};
   const UbersMeerSums::Bf16Kernels plain{.binary = std::string(kernels::residual::kTpConvMixPrompt), .pack =

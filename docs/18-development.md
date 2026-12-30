@@ -105,7 +105,8 @@ into its declarations and one file of implementation, which is compiled once.
 
 `.github/workflows/host-tests.yml` runs them on every push to `main` and every pull request, in the Dockerfile's
 `toolchain` stage. The tests that decode WebP need libwebp 7 and are reported as skipped without it. A new test that needs
-no device is added to the `B70_HOST_TESTS` list at the end of `tests/CMakeLists.txt`.
+no device carries the label `host`: by the `B70_HOST_TESTS` list at the end of `tests/CMakeLists.txt`, or where it is added.
+`host_tests` then builds the programs it runs, and the configuration stops at one that is no target of the build.
 
 The components a model plugs into are tested on a small model of two layers whose kernels are host functions, on a
 stand-in for the Level Zero driver that needs no card ([21-adding-a-model.md](21-adding-a-model.md)).

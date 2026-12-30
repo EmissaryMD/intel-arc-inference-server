@@ -99,6 +99,7 @@ add_custom_target(golden
   VERBATIM)
 
 enable_testing()
+include(cmake/host_tests.cmake)
 # Every test runs through tools/test_launcher.sh: as it is, or - with B70_TRACE_DIR set (a validation run) - under
 # strace, so the validation run knows what the test read (a test whose inputs are all unchanged keeps its PASS). The launcher property needs CMake 3.29.
 if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
@@ -117,6 +118,7 @@ add_subdirectory(tools/probe)
 # every compiled device binary.
 add_subdirectory(src/cli)
 add_subdirectory(tests)
+b70_host_tests_target(b70-visiond)   # b70-serve starts it beside itself
 
 # Every binary this configuration declares, one name a line: the names tests ask this file, not the kernel directory
 # (an incremental build directory keeps the .bin of a line that was removed).
@@ -148,4 +150,5 @@ if(B70_DEVICE_KERNELS)   # a build without them makes no binary to list
     add_dependencies(kernel_list "kernel_${_name}")
   endforeach()
   add_dependencies(release_files kernel_list)
+  add_dependencies(host_tests kernel_list)   # what family_kernels_test holds a start against
 endif()

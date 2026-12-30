@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -27,6 +26,7 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/module.h"
+#include "l0/null_kernels.h"
 #include "l0/ze_null.h"
 #include "mqb/blocks/hand_weight.h"
 #include "model/qwen38/desc.h"
@@ -37,20 +37,6 @@
 #include "mqb/prefill/int8.h"
 #include "mqb/prefill/kernels.h"
 #include "model/qwen38/linear_l0.h"
-
-namespace {
-std::string folder() { return (std::filesystem::temp_directory_path() / "blocks_linear_test").string(); }
-}  // namespace
-namespace kernels {
-// In the build's place: a folder of files that hold their own names, so that a record names each binary.
-const char* compiled_kernel_dir() {
-  static const std::string dir = [] {
-    std::filesystem::create_directories(folder());
-    return folder();
-  }();
-  return dir.c_str();
-}
-}  // namespace kernels
 
 namespace {
 using mqb::blocks::Matrix;
@@ -71,8 +57,7 @@ std::vector<std::string> launches(const std::function<void()>& fn) {
       const std::string what = e.what();
       const size_t at = what.find(missing);
       if (at == std::string::npos) throw;
-      const std::string path = what.substr(at + missing.size());
-      std::ofstream(path) << std::filesystem::path(path).filename().string();
+      ze_null::make_binary(what.substr(at + missing.size()));
     }
   }
   std::vector<std::string> out;
@@ -396,7 +381,7 @@ void steps(l0::Context& ctx) {
 int main() {
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens: a machine's card lock is not asked for
   ze_null::cards(1);
-  std::ofstream(std::filesystem::path(kernels::kernel_dir()) / "support_scratch_reserve.bin") << "support_scratch_reserve";
+  ze_null::make_binaries();
   l0::Context ctx(0);
   steps(ctx);
   Prompt p(ctx);

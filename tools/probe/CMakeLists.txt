@@ -1925,3 +1925,5 @@ target_include_directories(probe_queues PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_
 target_link_libraries(probe_queues PRIVATE b70_l0)
 b70_target_kernel_dir(probe_queues)
 add_dependencies(probe_queues kernel_pq_busy)
+
+b70_note_host_programs()

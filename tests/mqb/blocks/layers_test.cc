@@ -32,6 +32,7 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/module.h"
+#include "l0/null_kernels.h"
 #include "l0/ze_null.h"
 #include "model/qwen38/desc.h"
 #include "model/qwen38/attn.h"
@@ -45,20 +46,6 @@
 #include "model/qwen38/gdn.h"
 #include "mqb/prefill/gdn.h"
 #include "mqb/prefill/kernels.h"
-
-namespace {
-std::string folder() { return (std::filesystem::temp_directory_path() / "blocks_layers_test").string(); }
-}  // namespace
-namespace kernels {
-// In the build's place: a folder of files that hold their own names, so that a record names each binary.
-const char* compiled_kernel_dir() {
-  static const std::string dir = [] {
-    std::filesystem::create_directories(folder());
-    return folder();
-  }();
-  return dir.c_str();
-}
-}  // namespace kernels
 
 namespace {
 using namespace mqb::prefill;
@@ -77,8 +64,7 @@ std::vector<std::string> launches(const std::function<void()>& fn, bool groups =
       const std::string what = e.what();
       const size_t at = what.find(missing);
       if (at == std::string::npos) throw;
-      const std::string path = what.substr(at + missing.size());
-      std::ofstream(path) << std::filesystem::path(path).filename().string();
+      ze_null::make_binary(what.substr(at + missing.size()));
     }
   }
   std::vector<std::string> out;
@@ -347,8 +333,8 @@ struct Prompt {
       const bool words = form & 1, had = form & 2, both = form >= 8, chained = form >= 4;   // both: the gate in the front's launch
       const std::string front = kernels::delta::pf_gdn_front_variant(k, v) + (!words ? "_PL" : narrow ? "_PL_PB" : "_PB");
       const std::string held = front + (both ? "_CHG_AB256" : "_CH");
-      for (const char* const tail : {"_CH", "_CHG_AB256"}) std::filesystem::remove(folder() + "/" + front + tail + ".bin");
-      if (chained) std::ofstream(folder() + "/" + held + ".bin") << held << ".bin";
+      for (const char* const tail : {"_CH", "_CHG_AB256"}) std::filesystem::remove(kernels::kernel_dir() + "/" + front + tail + ".bin");
+      if (chained) std::ofstream(kernels::kernel_dir() + "/" + held + ".bin") << held << ".bin";
       std::vector<Call> calls;
       for (uint32_t i = 0; i < 3; ++i)
         calls.push_back({.pos = i == 2 ? 5000u : 777 + i * 256,
@@ -424,7 +410,7 @@ struct Prompt {
            }),
            name + ": the recurrent layer" + (words ? ", bf16 products" : "") + (had ? ", int8 pass" : "") +
                (both ? ", the front with the gate" : chained ? ", the front that goes on behind a call" : ""));
-      std::filesystem::remove(folder() + "/" + held + ".bin");
+      std::filesystem::remove(kernels::kernel_dir() + "/" + held + ".bin");
     }
   }
 
@@ -571,7 +557,7 @@ struct Step {
 int main() {
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens: a machine's card lock is not asked for
   ze_null::cards(1);
-  std::ofstream(std::filesystem::path(kernels::kernel_dir()) / "support_scratch_reserve.bin") << "support_scratch_reserve";
+  ze_null::make_binaries();
   l0::Context ctx(0);
   Step{ctx}.all();
   {

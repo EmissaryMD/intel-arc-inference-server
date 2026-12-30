@@ -1826,6 +1826,7 @@ add_test(NAME prefill_scratch_fp32_operands_test COMMAND prefill_scratch_test ${
 # and keeps passing if the feature is deleted. The default expectation is
 # `b70-decode:`, the prefix `main`'s catch-all prints on every rejection (and
 # which `usage()`'s own "b70-decode <snapshot-or-repo>" lines do not match).
+# HF_HOME names no folder: what a refusal says never hangs on the checkpoints this machine has downloaded.
 function(b70_cli_reject name)
   cmake_parse_arguments(R "" "EXPECT" "" ${ARGN})
   if(NOT R_EXPECT)
@@ -1854,7 +1855,7 @@ then
 fi
 ]==] b70_cli_reject "${R_EXPECT}" $<TARGET_FILE:b70-decode> ${R_UNPARSED_ARGUMENTS})
   set_tests_properties(${name} PROPERTIES TIMEOUT 60
-    ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
+    ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1;HF_HOME=${CMAKE_BINARY_DIR}/no-hf-cache" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
 endfunction()
 
 # The model argument is a path that does not exist, on purpose: every case below
@@ -2318,7 +2319,7 @@ then
 fi
 ]==] b70_serve_reject "${R_EXPECT}" $<TARGET_FILE:b70-serve> ${R_UNPARSED_ARGUMENTS})
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
-      ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
+      ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1;HF_HOME=${CMAKE_BINARY_DIR}/no-hf-cache" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
   endfunction()
   # The flag parser's own refusals, and every flag accepted.
   b70_serve_reject(cli_reject_serve_flag_needs_value ${B70_NO_MODEL} --port EXPECT "--port needs a value")
@@ -4516,8 +4517,8 @@ endforeach()
 
 
 # Host tests: the tests that pass on a machine with no GPU and no B70_DATA, from a build with B70_DEVICE_KERNELS=OFF
-# (no device binary exists there). They carry the `host` label, and the `host_tests` target builds what they run:
-#   cmake -S . -B build -DB70_DEVICE_KERNELS=OFF && cmake --build build --target host_tests && ctest --test-dir build -L host
+# (no device binary exists there). They carry the `host` label, by this list or where they are added; the target
+# host_tests builds what they run (cmake/host_tests.cmake).
 set(B70_HOST_TESTS
   api_key_server_test attn_verify_ref_test batch_rows_test cli_accept_flags_bench cli_accept_flags_ids
   cli_accept_flags_profile cli_accept_ids_and_bench cli_accept_prefill_length_list cli_accept_serve_flags_draft
@@ -4721,8 +4722,8 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
   b70_serve_reject(cli_reject_serve_muse_seqs_pairs ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --port 0 --parallel replica-tp --max-num-seqs 33
     EXPECT "--max-num-seqs 33: --parallel replica-tp runs at most 32 requests of Muse Glimmer 1.5 at once")
   list(APPEND _serve_refusals cli_reject_serve_muse_seqs_pairs)
-  b70_serve_reject(cli_reject_serve_muse_spec_max ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --port 0 --spec-max 16
-    EXPECT "--spec-max 16: DFlash 2 drafts at most 15 ids")
+  b70_serve_reject(cli_reject_serve_muse_spec_max ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --port 0 --spec dflash --spec-max 16
+    --draft-model ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15-dflash2 EXPECT "--spec-max 16: DFlash 2 drafts at most 15 ids")
   list(APPEND _serve_refusals cli_reject_serve_muse_spec_max)
   b70_serve_reject(cli_reject_serve_muse_spec_max_zero ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --port 0 --spec-max 0
     EXPECT "--spec-max 0 leaves a drafter no draft: give 1 or more, or --spec off for none")
@@ -4806,7 +4807,6 @@ if(B70_LFM3)
 endif()
 add_test(NAME computed_weights_test COMMAND computed_weights_test ${CMAKE_SOURCE_DIR}/tests/model/mistral5/params.json)
 list(APPEND B70_HOST_TESTS computed_weights_test)
-set(host_targets)
 # A host test opens no card. The machine's card lock is asked for and not held, so one that would open a card fails; the
 # stand-in driver (l0/ze_null.h) needs no lock and lifts the question where a program runs on it.
 foreach(t IN LISTS B70_HOST_TESTS)
@@ -4818,18 +4818,7 @@ foreach(t IN LISTS B70_HOST_TESTS)
   endif()
   list(APPEND labels host)
   set_tests_properties(${t} PROPERTIES LABELS "${labels}")
-  if(TARGET ${t})
-    list(APPEND host_targets ${t})
-  endif()
 endforeach()
-# What the tests named otherwise run: the cli_* tests drive the shipped binaries, template_<model>_test template_test.
-list(APPEND host_targets b70-decode b70-serve b70-visiond)
-if(TARGET template_test)
-  list(APPEND host_targets template_test)
-endif()
-list(REMOVE_DUPLICATES host_targets)
-add_custom_target(host_tests)
-add_dependencies(host_tests ${host_targets} probe_fused_small)   # probe_fused_small_cli_test (tools/probe) is a host test too
 
 # Only when CI is set at configure time (GitHub Actions sets it; the workflow passes it into the container): a test that
 # opens a device on a runner with no Level Zero GPU is reported skipped, not failed or aborted. ctest reads the error the
@@ -4861,7 +4850,6 @@ if(B70_LFM3)
   target_link_libraries(lfm3_plan_test PRIVATE b70_family_d1)
   add_test(NAME lfm3_plan_test COMMAND lfm3_plan_test)
   set_tests_properties(lfm3_plan_test PROPERTIES LABELS "lfm3;host")
-  add_dependencies(host_tests lfm3_plan_test)   # defined after B70_HOST_TESTS: host_tests is made above
   # host only: the decision routes' prompts, packing and answers against d1's own host code, per model (the fixture
   # from tools/oracle/d1_decide_fixture.py; the snapshot's tokenizer and calibration files, skipped when absent)
   add_executable(d1_decide_test model/d1/d1_decide_test.cc)
@@ -4878,7 +4866,6 @@ if(B70_LFM3)
              COMMAND d1_decide_test ${CMAKE_CURRENT_SOURCE_DIR}/model/d1/d1_decide_${_name}.json ${_snapshot})
     set_tests_properties(d1_decide_test_${_name} PROPERTIES LABELS "lfm3;host" SKIP_RETURN_CODE 77)
   endforeach()
-  add_dependencies(host_tests d1_decide_test)
   # card: d1-Omni-2B's audio encoder - its chunks, a clip's rows whatever came before, and the CPU reference's taps
   # (tools/oracle/d1_ref.py audio) under oracle-out/d1-omni-2b/audio when present; SKIP 77 without the snapshot
   add_executable(d1_audio_encoder_test model/d1/d1_audio_encoder_test.cc)
@@ -4918,7 +4905,6 @@ target_include_directories(vision_kernel_shapes_test PRIVATE ${CMAKE_SOURCE_DIR}
 target_link_libraries(vision_kernel_shapes_test PRIVATE b70_qwen_vision b70_l0)
 add_test(NAME vision_kernel_shapes_test COMMAND vision_kernel_shapes_test ${CMAKE_SOURCE_DIR}/src/kernels)
 set_tests_properties(vision_kernel_shapes_test PROPERTIES LABELS "vision;host")
-add_dependencies(host_tests vision_kernel_shapes_test)   # defined after B70_HOST_TESTS: host_tests is made above
 
 # ==== the Qwen vision tower of Qwen3.8-27B and Qwen3.8-Flash-Next (label vision) ==== (begin) ====
 # qwen4_vision_test on the two other checkpoints that ship the tower (merger widths 5,120 and 2,560, read from their
@@ -4995,7 +4981,6 @@ add_test(NAME wait_rounds_test COMMAND wait_rounds_test)
 set_tests_properties(wait_rounds_test PROPERTIES LABELS tp SKIP_RETURN_CODE 77 TIMEOUT 600)
 add_test(NAME wait_rounds_names_test COMMAND wait_rounds_test --names)
 set_tests_properties(wait_rounds_names_test PROPERTIES LABELS "tp;host")
-add_dependencies(host_tests wait_rounds_test)
 
 # The tests of any model (golden/family_*_test.cc) on the checkpoints of the registry: a model is a row here. Its two
 # prompts, a short one and one of thousands of ids, and its references, an ids file and `fp32[,bf16[,second fp32]]` each: _2 where two
@@ -5319,7 +5304,6 @@ foreach(_f ${_kernels_models})
     endforeach()
   endforeach()
 endforeach()
-if(B70_DEVICE_KERNELS)   # the host tests' build makes the walk, and the list it asks for
-  add_dependencies(host_tests family_kernels_test kernel_list)
-endif()
 # ==== every binary a model asks for is in the build ==== (end) ====
+
+b70_note_host_programs()
