@@ -69,7 +69,8 @@ Descriptor dense_descriptor() {
     {"role": "layer.{layer}.self_attn.q_proj", "pattern": "model.layers.{layer}.self_attn.q_proj"},
     {"role": "layer.{layer}.self_attn.k_proj", "pattern": "model.layers.{layer}.self_attn.k_proj"},
     {"role": "lm_head", "pattern": "lm_head", "shape": ["vocab_size", "hidden_size"]},
-    {"role": "optional_probe", "pattern": "probe", "required": false}
+    {"role": "optional_probe", "pattern": "probe", "required": false},
+    {"role": "metadata_probe", "pattern": "metadata", "required": false}
   ],
   "skip": [
     {"pattern": "mtp", "reason": "MTP head is not used by this checkpoint test"},
@@ -136,7 +137,7 @@ void test_schema() {
   CHECK_EQ(d.layer_stack[0].count, uint32_t(1));
   CHECK(d.attention.has_value());
   CHECK_EQ(d.attention->rope.dim, uint32_t(2));
-  CHECK_EQ(d.roles.size(), size_t(6));
+  CHECK_EQ(d.roles.size(), size_t(7));
 
   // Comments inside strings are preserved, and block comments keep line breaks.
   const std::string stripped = strip_comments("{\"a\":\"http://x/*y*/\", // gone\n \"b\":1 /* gone\n too */}");
@@ -267,6 +268,14 @@ void test_mapping() {
   CHECK(!unsupported.ok());
   const RoleBinding* bad = find_role(unsupported, "embedding");
   CHECK(bad && bad->encoding == SourceEncoding::Unsupported && !bad->exact_route);
+
+  // Integer metadata tables are plain exact-byte roles, not unsupported floating weights.
+  tensors = dense_tensors();
+  tensors.push_back({"metadata", "I64", {4}});
+  MappingResult meta = map_tensors(d, tensors);
+  CHECK(meta.ok());
+  const RoleBinding* m = find_role(meta, "metadata_probe");
+  CHECK(m && m->encoding == SourceEncoding::Plain && m->exact_route && m->dtype == "I64");
 }
 
 void test_inspect() {

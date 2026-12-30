@@ -94,8 +94,13 @@ Precision source_precision_of(const model::descriptor::RoleBinding& b) {
     return Precision::Unknown;
   }
   if (b.encoding == model::descriptor::SourceEncoding::Gptq ||
-      b.encoding == model::descriptor::SourceEncoding::FractionalInt4)
-    return Precision::Int4;   // refined by the quantization contract when its bits are known
+      b.encoding == model::descriptor::SourceEncoding::FractionalInt4) {
+    switch (b.source_bits) {
+      case 3: return Precision::Int3;
+      case 8: return Precision::Int8;
+      default: return Precision::Int4;
+    }
+  }
   return Precision::Unknown;
 }
 

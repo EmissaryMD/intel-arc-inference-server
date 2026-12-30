@@ -35,6 +35,7 @@ struct RoleBinding {
   SourceEncoding encoding = SourceEncoding::Plain;
   std::string encoding_detail;      // "BF16", "GPTQ", "weight_packed", unsupported dtype/name, ...
   std::string dtype;                // main tensor dtype (for plain / qweight)
+  uint32_t source_bits = 0;         // quantized source bits (4 default for GPTQ/fractional; refined by contract)
   std::vector<uint64_t> shape;      // main tensor shape
   std::map<std::string, std::string> tensors;   // matched suffix ("" or ".weight", ...) -> full tensor name
   bool exact_route = true;          // false: format recognized but no exact route in the current engine

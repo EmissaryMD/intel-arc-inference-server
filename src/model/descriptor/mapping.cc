@@ -252,6 +252,7 @@ MappingResult map_tensors(const Descriptor& d, const std::vector<TensorHeader>& 
     if (main_qweight) {
       main = main_qweight;
       b.encoding = SourceEncoding::Gptq;
+      b.source_bits = 4;
       b.encoding_detail = "gptq-packed (qweight+scales)";
       const TensorHeader* scales = header(".scales");
       if (!scales) {
@@ -284,6 +285,7 @@ MappingResult map_tensors(const Descriptor& d, const std::vector<TensorHeader>& 
     } else if (main_packed) {
       main = main_packed;
       b.encoding = SourceEncoding::FractionalInt4;
+      b.source_bits = 4;
       b.encoding_detail = "fractional-int4 (weight_packed+scale+offset)";
       const TensorHeader* scale = header(".weight_scale");
       const TensorHeader* offset = header(".weight_offset");
@@ -302,7 +304,11 @@ MappingResult map_tensors(const Descriptor& d, const std::vector<TensorHeader>& 
       main = main_plain ? main_plain : main_exact;
       b.encoding = SourceEncoding::Plain;
       const std::string dtype = main->dtype;
-      if (dtype == "BF16" || dtype == "F16" || dtype == "F32") {
+      // Plain covers floating weights plus integer/aux tables (indices, offsets, scales stored as integers):
+      // exact bytes can be read without changing arithmetic; the descriptor role says what the buffer means.
+      if (dtype == "BF16" || dtype == "F16" || dtype == "F32" || dtype == "F64" || dtype == "I8" ||
+          dtype == "I16" || dtype == "I32" || dtype == "I64" || dtype == "U8" || dtype == "U16" ||
+          dtype == "U32" || dtype == "U64") {
         b.encoding_detail = dtype;
       } else {
         b.encoding = SourceEncoding::Unsupported;

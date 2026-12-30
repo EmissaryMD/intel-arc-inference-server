@@ -154,6 +154,24 @@ void test_classification() {
   CHECK(role_profile(RoleKind::Router).compute_floor == Precision::Fp32);
   CHECK(role_profile(RoleKind::Mlp).weight_floor == Precision::Int4);
   CHECK(role_profile(RoleKind::Mlp).compute_floor == Precision::Int8);
+
+  // Quantized source bits refine the source precision: an int8 GPTQ source is not assumed int4.
+  RoleBinding int8 = role("layer.0.self_attn.o_proj", SourceEncoding::Gptq, "I32");
+  int8.source_bits = 8;
+  MappingResult one;
+  one.roles.push_back(int8);
+  const PrecisionResolution rr = resolve_precision(default_policy(), one);
+  CHECK(rr.ok());
+  CHECK(rr.roles[0].source_precision == Precision::Int8);
+  CHECK(rr.roles[0].resolved_weight == Precision::Int8);
+  RoleBinding int3 = role("layer.0.mlp.experts.down_proj", SourceEncoding::Gptq, "I32");
+  int3.source_bits = 3;
+  MappingResult two;
+  two.roles.push_back(int3);
+  const PrecisionResolution r3 = resolve_precision(default_policy(), two);
+  CHECK(r3.ok());
+  CHECK(r3.roles[0].source_precision == Precision::Int3);
+  CHECK(r3.roles[0].kind == RoleKind::RoutedExpert);
 }
 
 void test_auto_preserve() {

@@ -103,7 +103,7 @@ Companion tensors are grouped under their role's base pattern:
 |---|---|---|
 | `.qweight` | `gptq` | `.scales` required; `.qweight` I32; `.scales` F16 (F32 warns); `.qzeros`/`.g_idx` I32 when present; `.bias` allowed |
 | `.weight_packed` | `fractional_int4` | `.weight_scale` and `.weight_offset` required; `.bias` allowed |
-| `.weight` (or exact tensor name) | `plain` | BF16, F16 or F32; `.bias` allowed; other dtypes reported as unsupported with no exact route |
+| `.weight` (or exact tensor name) | `plain` | BF16, F16, F32, F64, I8/16/32/64, U8/16/32/64; `.bias` allowed; other dtypes (e.g. FP8) reported as unsupported with no exact route |
 | only `.bias` | `plain` | bias-only parameter |
 | no main tensor, or mixed main tensors | `unsupported` | reported as an error |
 

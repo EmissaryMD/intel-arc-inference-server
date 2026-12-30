@@ -159,6 +159,8 @@ InspectionReport inspect_snapshot(const Descriptor& d, std::string_view model_ar
   for (RoleBinding& b : report.mapping.roles) {
     if (b.encoding != SourceEncoding::Gptq && b.encoding != SourceEncoding::FractionalInt4) continue;
     ++quantized_roles;
+    if (b.encoding == SourceEncoding::Gptq && report.quantization.bits)
+      b.source_bits = *report.quantization.bits;
     if (!report.quantization.exact_route) {
       b.exact_route = false;
       b.encoding_detail += " (quantization_config: " + report.quantization.summary() + ")";

@@ -68,8 +68,9 @@ plain-float work weights at load and mark those roles `quantized_from_plain` + `
 
 `resolve_precision(policy, mapping)` resolves each role in mapping order:
 
-1. Classify role → kind → source precision from the binding (plain BF16/F16/F32, GPTQ/fractional assumed int4
-   until the quantization contract supplies its bits, unsupported → unknown).
+1. Classify role → kind → source precision from the binding (plain BF16/F16/F32; GPTQ/fractional carry
+   `source_bits`, default 4 and refined by `inspect_snapshot` from the quantization contract `bits` (int3/int4/
+   int8); unsupported → unknown).
 2. Apply mode defaults.
 3. Apply every matching override in file order (later matching overrides win; selection source becomes `override`
    and the reason is recorded).
@@ -119,7 +120,6 @@ combined JSON with precision block.
 
 - Wire resolution into descriptor/runtime planning and `model::ModelFamily` / memory plan; add per-role tags to
   live buffers and startup/status output.
-- Use actual quantization-contract bits for GPTQ/fractional source precision instead of assuming int4.
 - Compute/accumulation precision enforcement in kernels (rounding contracts, fp32 accumulators, strict mode).
 - KV cache/state policy execution and prefix-cache keys; state must remain fp32; KV options validated against
   kernels.
