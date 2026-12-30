@@ -149,6 +149,13 @@ Reads `config.json` and safetensors headers and prints a commented JSONC descrip
 - the rendered draft is parsed back through the schema before being returned, so a generated draft is always
   syntactically and structurally valid.
 
+`b70-inspect --suggest --gguf FILE` builds the same draft from a GGUF header: identity from
+`general.architecture`/`general.name`, dimensions from `{arch}.block_count`, `embedding_length`, `context_length`,
+attention head counts, `feed_forward_length`, `expert_count`/`expert_used_count`, and vocab from the
+`tokenizer.ggml.tokens` array length; roles from GGUF tensor bases (`token_embd`, `output`, `output_norm`,
+`blk.{layer}.*`); auxiliary subtrees `v`, `visual`, `vision`, `mm`, `mmproj`, `audio`, `mtp` skipped. No shapes are
+checked for GGUF tensors yet.
+
 The draft is a starting point: it names every header tensor it saw (mapped or explicitly skipped) and surfaces
 ambiguity in warnings; review the comments before using it. It does not infer attention/MLP settings, chat format,
 drafters, or block-specific kernel requirements yet.

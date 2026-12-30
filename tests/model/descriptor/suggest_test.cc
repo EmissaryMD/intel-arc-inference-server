@@ -95,6 +95,69 @@ void write_snapshot(const fs::path& dir) {
   out.write(file.data(), std::streamsize(file.size()));
 }
 
+struct GgufBytes {
+  std::vector<uint8_t> b;
+  void raw(const void* p, size_t n) {
+    const auto* c = static_cast<const uint8_t*>(p);
+    b.insert(b.end(), c, c + n);
+  }
+  void u32(uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+  }
+  void u64(uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i)));
+  }
+  void str(const std::string& s) {
+    u64(s.size());
+    raw(s.data(), s.size());
+  }
+  void meta_str(const std::string& k, const std::string& v) { str(k); u32(8); str(v); }
+  void meta_u32(const std::string& k, uint32_t v) { str(k); u32(4); u32(v); }
+};
+
+void write_gguf(const fs::path& path) {
+  GgufBytes out;
+  out.raw("GGUF", 4);
+  out.u32(3);
+  out.u64(7);   // tensors
+  out.u64(9);   // metadata
+  out.meta_str("general.architecture", "llama");
+  out.meta_str("general.name", "tiny-gguf");
+  out.meta_u32("llama.block_count", 2);
+  out.meta_u32("llama.embedding_length", 4);
+  out.meta_u32("llama.context_length", 64);
+  out.meta_u32("llama.attention.head_count", 2);
+  out.meta_u32("llama.attention.head_count_kv", 1);
+  out.meta_u32("llama.feed_forward_length", 8);
+  out.str("tokenizer.ggml.tokens");
+  out.u32(9);    // ARRAY
+  out.u32(8);    // STRING
+  out.u64(32);
+  for (int i = 0; i < 32; ++i) out.str("t" + std::to_string(i));
+  struct T {
+    const char* name;
+    std::vector<uint64_t> dims;
+    uint64_t offset;
+  };
+  const std::vector<T> ts = {
+      {"token_embd.weight", {4, 32}, 0},   {"blk.0.attn_q.weight", {4, 4}, 512},
+      {"blk.0.attn_norm.weight", {4}, 576}, {"blk.1.attn_q.weight", {4, 4}, 592},
+      {"blk.1.attn_norm.weight", {4}, 656}, {"output_norm.weight", {4}, 672},
+      {"output.weight", {4, 32}, 688},
+  };
+  for (const auto& t : ts) {
+    out.str(t.name);
+    out.u32(uint32_t(t.dims.size()));
+    for (const uint64_t d : t.dims) out.u64(d);
+    out.u32(0);   // F32
+    out.u64(t.offset);
+  }
+  while (out.b.size() % 32 != 0) out.b.push_back(0);
+  out.b.resize(out.b.size() + 1200, 0);
+  std::ofstream f(path, std::ios::binary);
+  f.write(reinterpret_cast<const char*>(out.b.data()), std::streamsize(out.b.size()));
+}
+
 const RoleSpec* role_with_pattern(const Descriptor& d, const std::string& pattern) {
   for (const auto& r : d.roles)
     if (r.pattern == pattern) return &r;
@@ -171,6 +234,35 @@ int main() {
   CHECK_EQ(report.mapping.skipped.size(), size_t(2));   // model.visual.foo.weight + .bias
   CHECK(report.mapping.unknown.empty());
   CHECK(report.mapping.missing.empty());
+  // GGUF metadata + tensor-name draft inference.
+  const fs::path gguf = fs::temp_directory_path() / ("b70_suggest_test_" + std::to_string(::getpid()) + ".gguf");
+  write_gguf(gguf);
+  const DescriptorDraft gd = suggest_descriptor_from_gguf(gguf.string());
+  CHECK_EQ(gd.descriptor.identity.model_type, std::string("llama"));
+  CHECK_EQ(gd.descriptor.identity.name, std::string("tiny-gguf"));
+  CHECK_EQ(gd.descriptor.dims.hidden_size, uint32_t(4));
+  CHECK_EQ(gd.descriptor.dims.num_hidden_layers, uint32_t(2));
+  CHECK_EQ(gd.descriptor.dims.vocab_size, uint32_t(32));
+  CHECK(gd.descriptor.dims.num_key_value_heads.has_value());
+  CHECK_EQ(*gd.descriptor.dims.num_key_value_heads, uint32_t(1));
+  CHECK_EQ(gd.descriptor.layer_stack.size(), size_t(1));
+  CHECK_EQ(gd.descriptor.layer_stack[0].kind, std::string("attention"));
+  CHECK_EQ(*gd.descriptor.layer_stack[0].block, std::string("gqa"));
+  CHECK_EQ(gd.descriptor.layer_stack[0].count, uint32_t(2));
+  const RoleSpec* gq = role_with_pattern(gd.descriptor, "blk.{layer}.attn_q");
+  CHECK(gq != nullptr && gq->required && gq->role == "layer.{layer}.attn_q");
+  const RoleSpec* ge = role_with_pattern(gd.descriptor, "token_embd");
+  CHECK(ge != nullptr && ge->role == "embedding");
+  const RoleSpec* gh = role_with_pattern(gd.descriptor, "output");
+  CHECK(gh != nullptr && gh->role == "lm_head");
+  const RoleSpec* gn = role_with_pattern(gd.descriptor, "output_norm");
+  CHECK(gn != nullptr && gn->role == "final_norm");
+  const Descriptor gparsed = parse(gd.jsonc, "gguf-rendered.jsonc");
+  CHECK_EQ(gparsed.roles.size(), gd.descriptor.roles.size());
+  bool gguf_warned = false;
+  for (const auto& w : gd.warnings) gguf_warned = gguf_warned || w.find("GGUF architecture") != std::string::npos;
+  CHECK(gguf_warned);
+  fs::remove(gguf);
   fs::remove_all(dir);
   std::printf("descriptor_suggest_test: OK\n");
   return 0;

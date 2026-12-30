@@ -62,10 +62,12 @@ block arithmetic so later kernels/repack descriptors can implement or check it.
 
 ```
 b70-inspect --gguf FILE [--json]
+b70-inspect --suggest --gguf FILE
 ```
 
 Prints version, counts, alignment/data offset, architecture, metadata summary, tensors by type, route counts and
-each tensor's dimensions/type/byte size/route. `--json` emits the same summary with per-tensor entries.
+each tensor's dimensions/type/byte size/route. `--json` emits the same summary with per-tensor entries. `--suggest --gguf FILE` emits a commented descriptor
+draft inferred from GGUF metadata and tensor names (see `docs/22-model-descriptors.md`).
 
 ## Exact reference decoders (first types)
 

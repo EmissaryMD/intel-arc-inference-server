@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "mqb/loader/checkpoint.h"
+#include "mqb/loader/gguf.h"
 #include "mqb/loader/snapshot.h"
 #include "model/descriptor/mapping.h"
 
@@ -131,6 +132,73 @@ struct LayerGroup {
 };
 
 }  // namespace
+
+std::string render_jsonc(const Descriptor& d, const std::vector<std::string>& warnings,
+                         std::string_view source) {
+  std::string out = "{\n";
+  out += "  // Generated descriptor draft by `b70-inspect --suggest`; review before use.\n";
+  out += "  // Source: " + std::string(source) + "\n";
+  for (const std::string& w : warnings) out += "  // warning: " + w + "\n";
+  out += "  \"schema\": " + jq(d.schema) + ",\n";
+  out += "  \"identity\": {\n";
+  out += "    \"name\": " + jq(d.identity.name) + ",\n";
+  out += "    \"model_type\": " + jq(d.identity.model_type) + ",\n";
+  out += "    \"architectures\": [";
+  for (size_t i = 0; i < d.identity.architectures.size(); ++i)
+    out += (i ? ", " : "") + jq(d.identity.architectures[i]);
+  out += "]";
+  if (d.identity.context_length) out += ",\n    \"context_length\": " + std::to_string(*d.identity.context_length);
+  out += "\n  },\n";
+  out += "  \"dimensions\": {\n";
+  out += "    \"hidden_size\": " + std::to_string(d.dims.hidden_size) + ",\n";
+  out += "    \"num_hidden_layers\": " + std::to_string(d.dims.num_hidden_layers) + ",\n";
+  out += "    \"vocab_size\": " + std::to_string(d.dims.vocab_size);
+  const auto add_dim = [&](const char* name, const std::optional<uint32_t>& v) {
+    if (v) out += std::string(",\n    \"") + name + "\": " + std::to_string(*v);
+  };
+  add_dim("num_attention_heads", d.dims.num_attention_heads);
+  add_dim("num_key_value_heads", d.dims.num_key_value_heads);
+  add_dim("head_dim", d.dims.head_dim);
+  add_dim("intermediate_size", d.dims.intermediate_size);
+  add_dim("num_experts", d.dims.num_experts);
+  add_dim("experts_per_token", d.dims.experts_per_token);
+  add_dim("shared_experts", d.dims.shared_experts);
+  out += "\n  },\n";
+  out += "  \"layer_stack\": [";
+  for (size_t i = 0; i < d.layer_stack.size(); ++i) {
+    const LayerSegment& s = d.layer_stack[i];
+    out += i ? ",\n    " : "\n    ";
+    out += "{\"kind\": " + jq(s.kind);
+    if (s.block) out += ", \"block\": " + jq(*s.block);
+    out += ", \"count\": " + std::to_string(s.count) + "}";
+  }
+  out += "\n  ],\n";
+  out += "  \"roles\": [";
+  for (size_t i = 0; i < d.roles.size(); ++i) {
+    const RoleSpec& r = d.roles[i];
+    out += i ? ",\n    " : "\n    ";
+    out += "{\"role\": " + jq(r.role) + ", \"pattern\": " + jq(r.pattern);
+    if (!r.required) out += ", \"required\": false";
+    if (!r.shape.empty()) {
+      out += ", \"shape\": [";
+      for (size_t k = 0; k < r.shape.size(); ++k) out += (k ? ", " : "") + jq(r.shape[k]);
+      out += "]";
+    }
+    out += "}";
+  }
+  out += "\n  ]";
+  if (!d.skip.empty()) {
+    out += ",\n  \"skip\": [";
+    for (size_t i = 0; i < d.skip.size(); ++i) {
+      const SkipSpec& s = d.skip[i];
+      out += i ? ",\n    " : "\n    ";
+      out += "{\"pattern\": " + jq(s.pattern) + ", \"reason\": " + jq(s.reason) + "}";
+    }
+    out += "\n  ]";
+  }
+  out += "\n}\n";
+  return out;
+}
 
 DescriptorDraft suggest_descriptor(std::string_view model_arg) {
   DescriptorDraft draft;
@@ -334,70 +402,169 @@ DescriptorDraft suggest_descriptor(std::string_view model_arg) {
   else if (layers_seen.size() != layers)
     warn("tensors were found for " + std::to_string(layers_seen.size()) + " of " + std::to_string(layers) + " layers");
 
-  // Render JSONC, then validate by parsing it back so a generated draft is always a legal descriptor.
-  std::string out = "{\n";
-  out += "  // Generated descriptor draft by `b70-inspect --suggest`; review before use.\n";
-  out += "  // Source snapshot: " + dir + "\n";
-  for (const std::string& w : draft.warnings) out += "  // warning: " + w + "\n";
-  out += "  \"schema\": " + jq(d.schema) + ",\n";
-  out += "  \"identity\": {\n";
-  out += "    \"name\": " + jq(d.identity.name) + ",\n";
-  out += "    \"model_type\": " + jq(d.identity.model_type) + ",\n";
-  out += "    \"architectures\": [";
-  for (size_t i = 0; i < d.identity.architectures.size(); ++i)
-    out += (i ? ", " : "") + jq(d.identity.architectures[i]);
-  out += "]";
-  if (d.identity.context_length) out += ",\n    \"context_length\": " + std::to_string(*d.identity.context_length);
-  out += "\n  },\n";
-  out += "  \"dimensions\": {\n";
-  out += "    \"hidden_size\": " + std::to_string(d.dims.hidden_size) + ",\n";
-  out += "    \"num_hidden_layers\": " + std::to_string(d.dims.num_hidden_layers) + ",\n";
-  out += "    \"vocab_size\": " + std::to_string(d.dims.vocab_size);
-  const auto add_dim = [&](const char* name, const std::optional<uint32_t>& v) {
-    if (v) out += std::string(",\n    \"") + name + "\": " + std::to_string(*v);
+  draft.jsonc = render_jsonc(draft.descriptor, draft.warnings, dir);
+  draft.descriptor = parse(draft.jsonc, "generated descriptor");
+  return draft;
+}
+
+DescriptorDraft suggest_descriptor_from_gguf(const std::string& gguf_path) {
+  DescriptorDraft draft;
+  const mqb::loader::GgufHeader h = mqb::loader::read_gguf_header(gguf_path);
+  auto warn = [&](std::string w) { draft.warnings.push_back(std::move(w)); };
+  const auto meta_str = [&](std::string_view key) -> std::optional<std::string> {
+    if (const mqb::loader::GgufValue* v = h.meta(key); v) {
+      if (const auto s = v->as_string()) return std::string(*s);
+    }
+    return std::nullopt;
   };
-  add_dim("num_attention_heads", d.dims.num_attention_heads);
-  add_dim("num_key_value_heads", d.dims.num_key_value_heads);
-  add_dim("head_dim", d.dims.head_dim);
-  add_dim("intermediate_size", d.dims.intermediate_size);
-  add_dim("num_experts", d.dims.num_experts);
-  add_dim("experts_per_token", d.dims.experts_per_token);
-  add_dim("shared_experts", d.dims.shared_experts);
-  out += "\n  },\n";
-  out += "  \"layer_stack\": [";
-  for (size_t i = 0; i < d.layer_stack.size(); ++i) {
-    const LayerSegment& s = d.layer_stack[i];
-    out += i ? ",\n    " : "\n    ";
-    out += "{\"kind\": " + jq(s.kind);
-    if (s.block) out += ", \"block\": " + jq(*s.block);
-    out += ", \"count\": " + std::to_string(s.count) + "}";
-  }
-  out += "\n  ],\n";
-  out += "  \"roles\": [";
-  for (size_t i = 0; i < d.roles.size(); ++i) {
-    const RoleSpec& r = d.roles[i];
-    out += i ? ",\n    " : "\n    ";
-    out += "{\"role\": " + jq(r.role) + ", \"pattern\": " + jq(r.pattern);
-    if (!r.required) out += ", \"required\": false";
-    if (!r.shape.empty()) {
-      out += ", \"shape\": [";
-      for (size_t k = 0; k < r.shape.size(); ++k) out += (k ? ", " : "") + jq(r.shape[k]);
-      out += "]";
+  const auto meta_u32 = [&](std::string_view key) -> std::optional<uint32_t> {
+    if (const mqb::loader::GgufValue* v = h.meta(key); v) {
+      if (const auto n = v->as_u64(); n && *n <= UINT32_MAX) return uint32_t(*n);
     }
-    out += "}";
+    return std::nullopt;
+  };
+  const auto meta_array_size = [&](std::string_view key) -> std::optional<uint32_t> {
+    if (const mqb::loader::GgufValue* v = h.meta(key); v && v->type == mqb::loader::GgufValueType::ARRAY &&
+                                                  v->a.size() <= UINT32_MAX)
+      return uint32_t(v->a.size());
+    return std::nullopt;
+  };
+
+  Descriptor& d = draft.descriptor;
+  d.schema = std::string(kSchema);
+  const std::string arch = meta_str("general.architecture").value_or("unknown");
+  if (arch == "unknown") warn("GGUF metadata has no general.architecture");
+  d.identity.name = meta_str("general.name").value_or(base_name(gguf_path));
+  d.identity.model_type = arch;
+  d.identity.architectures.push_back("GGUF:" + arch);
+  warn("GGUF architecture descriptor draft; map it to an engine ModelFamily and review dims/layer_stack/roles");
+  const auto block_count = meta_u32(arch + ".block_count");
+  const auto embedding_length = meta_u32(arch + ".embedding_length");
+  const auto vocab = meta_array_size("tokenizer.ggml.tokens");
+  if (!block_count || *block_count == 0 || !embedding_length || *embedding_length == 0)
+    throw std::runtime_error("GGUF metadata lacks " + arch + ".block_count or " + arch + ".embedding_length");
+  if (!vocab || *vocab == 0) {
+    warn("GGUF metadata lacks tokenizer.ggml.tokens; vocab_size placeholder is 1");
+    d.dims.vocab_size = 1;
+  } else {
+    d.dims.vocab_size = *vocab;
   }
-  out += "\n  ]";
-  if (!d.skip.empty()) {
-    out += ",\n  \"skip\": [";
-    for (size_t i = 0; i < d.skip.size(); ++i) {
-      const SkipSpec& s = d.skip[i];
-      out += i ? ",\n    " : "\n    ";
-      out += "{\"pattern\": " + jq(s.pattern) + ", \"reason\": " + jq(s.reason) + "}";
+  const uint32_t layers = *block_count;
+  const uint32_t hidden = *embedding_length;
+  d.dims.hidden_size = hidden;
+  d.dims.num_hidden_layers = layers;
+  d.dims.num_attention_heads = meta_u32(arch + ".attention.head_count");
+  d.dims.num_key_value_heads = meta_u32(arch + ".attention.head_count_kv");
+  d.dims.head_dim = meta_u32(arch + ".attention.key_length");
+  d.dims.intermediate_size = meta_u32(arch + ".feed_forward_length");
+  d.dims.num_experts = meta_u32(arch + ".expert_count");
+  d.dims.experts_per_token = meta_u32(arch + ".expert_used_count");
+  d.identity.context_length = meta_u32(arch + ".context_length");
+
+  std::map<std::string, std::set<uint32_t>> groups;
+  std::map<std::string, std::string> group_rest;
+  std::map<std::string, RoleSpec> fixed_roles;
+  std::map<std::string, std::string> skip_reasons;
+  std::vector<std::optional<std::pair<std::string, std::optional<std::string>>>> layer_kinds(layers);
+  std::set<uint32_t> layers_seen;
+  static const std::vector<std::string> kSkipPrefixes{"v", "visual", "vision", "mm", "mmproj", "audio", "mtp"};
+
+  for (const mqb::loader::GgufTensor& t : h.tensors) {
+    const std::string base = strip_known_suffix(t.name);
+    bool skipped = false;
+    for (const std::string& p : kSkipPrefixes) {
+      if (base == p || (base.size() > p.size() && base.starts_with(p) && base[p.size()] == '.')) {
+        skip_reasons.try_emplace(p, "inferred auxiliary GGUF subtree; review whether it is needed");
+        skipped = true;
+        break;
+      }
     }
-    out += "\n  ]";
+    if (skipped) continue;
+    if (base == "token_embd") {
+      RoleSpec r{"embedding", base, true, {}};
+      fixed_roles.try_emplace("embedding", std::move(r));
+      continue;
+    }
+    if (base == "output") {
+      RoleSpec r{"lm_head", base, true, {}};
+      fixed_roles.try_emplace("lm_head", std::move(r));
+      continue;
+    }
+    if (base == "output_norm") {
+      RoleSpec r{"final_norm", base, true, {}};
+      fixed_roles.try_emplace("final_norm", std::move(r));
+      continue;
+    }
+    const auto parts = split_dots(base);
+    std::optional<size_t> number_at;
+    std::optional<uint32_t> layer_index;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (all_digits(parts[i])) {
+        const uint64_t n = std::stoull(parts[i]);
+        if (n < layers) {
+          number_at = i;
+          layer_index = uint32_t(n);
+          break;
+        }
+      }
+    }
+    if (number_at && layer_index) {
+      const std::string prefix_name = join_dots(parts, 0, *number_at);
+      const std::string rest = join_dots(parts, *number_at + 1, parts.size());
+      if (rest.empty()) continue;
+      const std::string pattern = prefix_name + ".{layer}." + rest;
+      groups[pattern].insert(*layer_index);
+      group_rest[pattern] = rest;
+      layers_seen.insert(*layer_index);
+      std::optional<std::pair<std::string, std::optional<std::string>>> kind;
+      if (rest.find("linear_attn") != std::string::npos || rest.find("gdn") != std::string::npos ||
+          rest.find("ssm") != std::string::npos || rest.find("delta") != std::string::npos)
+        kind = std::pair<std::string, std::optional<std::string>>{"linear_attention", "gdn"};
+      else if (rest.find("attn") != std::string::npos || rest.find("attention") != std::string::npos) {
+        std::optional<std::string> block = "full";
+        if (d.dims.num_attention_heads && d.dims.num_key_value_heads &&
+            *d.dims.num_key_value_heads < *d.dims.num_attention_heads)
+          block = "gqa";
+        kind = std::pair<std::string, std::optional<std::string>>{"attention", block};
+      }
+      if (kind && !layer_kinds[*layer_index]) layer_kinds[*layer_index] = kind;
+      continue;
+    }
+    if (!fixed_roles.contains(base)) fixed_roles.emplace(base, RoleSpec{base, base, true, {}});
   }
-  out += "\n}\n";
-  draft.jsonc = std::move(out);
+  for (const auto& [pattern, present] : groups) {
+    RoleSpec r;
+    r.pattern = pattern;
+    r.role = "layer.{layer}." + group_rest[pattern];
+    r.required = present.size() == layers;
+    if (!r.required)
+      warn("role template '" + r.role + "' is present in " + std::to_string(present.size()) + " of " +
+           std::to_string(layers) + " blocks; marked required=false");
+    d.roles.push_back(std::move(r));
+  }
+  for (auto& [role, r] : fixed_roles) d.roles.push_back(std::move(r));
+  std::ranges::sort(d.roles, {}, &RoleSpec::role);
+  for (const auto& [pattern, reason] : skip_reasons) d.skip.push_back({pattern, reason});
+  bool unverified = false;
+  for (uint32_t i = 0; i < layers; ++i) {
+    std::string kind = "unverified";
+    std::optional<std::string> block;
+    if (layer_kinds[i]) {
+      kind = layer_kinds[i]->first;
+      block = layer_kinds[i]->second;
+    } else {
+      unverified = true;
+    }
+    if (!d.layer_stack.empty() && d.layer_stack.back().kind == kind && d.layer_stack.back().block == block)
+      ++d.layer_stack.back().count;
+    else
+      d.layer_stack.push_back({kind, block, 1});
+  }
+  if (unverified) warn("some GGUF blocks have no attention projection names; layer_stack uses kind 'unverified'");
+  if (layers_seen.empty()) warn("no GGUF tensor names matched a block index; review layer_stack and roles");
+  else if (layers_seen.size() != layers)
+    warn("GGUF tensors were found for " + std::to_string(layers_seen.size()) + " of " + std::to_string(layers) + " blocks");
+  draft.jsonc = render_jsonc(d, draft.warnings, gguf_path);
   draft.descriptor = parse(draft.jsonc, "generated descriptor");
   return draft;
 }

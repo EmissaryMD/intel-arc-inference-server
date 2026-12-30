@@ -19,4 +19,7 @@ struct DescriptorDraft {
 // `model_arg` is a snapshot directory or an <org>/<name> id in the local HF cache.
 DescriptorDraft suggest_descriptor(std::string_view model_arg);
 
+// Builds a draft descriptor from a GGUF file's metadata and tensor headers (no weight payload read).
+DescriptorDraft suggest_descriptor_from_gguf(const std::string& gguf_path);
+
 }  // namespace model::descriptor
