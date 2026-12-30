@@ -156,7 +156,8 @@ runs on the first pair. `--parallel tp` over four cards is refused.
   to the card that holds its conversation, else to the one with the most free pages. Requests that start with the
   same tokens share the pages of that start.
 - **Idle conversations.** A finished conversation keeps its pages until another request needs them. The one idle longest
-  gives them back first, and its next turn comes back from the prefix cache in host memory.
+  gives them back first, and its next turn comes back from the prefix cache in host memory, or from
+  `--prefix-cache-disk` when newer conversations needed that memory.
 - **A full pool.** On Qwen3.8-Flash-Next and Qwen4-35B-A3B the pool first grows into the memory that holds routed
   experts, which are then read from host memory until the pages go back: one request can use the model's whole context
   where the cards and host memory hold it. On Muse Glimmer 1.5 with `--prefill-backend l0` it
@@ -607,6 +608,9 @@ A request that read entries from disk logs `prefix: read N entries (X MB) back f
   whichever model wrote them. `auto` takes half of the filesystem's free space, at most 64 GiB; `--prefix-cache-disk-gb
   N` gives it more. The RAM tier limits how much of a session comes back at once: size `--prefix-cache-gb` for the
   longest session to restore whole.
+- **A RAM tier smaller than the conversations in use.** An idle conversation's entries leave RAM only once their files
+  are complete. Where the drive falls behind, the end of a conversation may not be stored, and its next turn is read
+  from an earlier point.
 - **What survives a restart.** Every complete entry written by the same model files, `--kv-cache`, drafter,
   `--prefill-backend`, card layout, vision settings and engine build. A server started with another of them keeps its
   entries in another subdirectory of `DIR`, so neither an upgrade nor a settings change needs a cleanup: files no server
