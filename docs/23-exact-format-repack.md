@@ -61,13 +61,16 @@ block arithmetic so later kernels/repack descriptors can implement or check it.
 ### CLI
 
 ```
-b70-inspect --gguf FILE [--json]
+b70-inspect --gguf FILE [--descriptor FILE] [--json]
 b70-inspect --suggest --gguf FILE
 ```
 
 Prints version, counts, alignment/data offset, architecture, metadata summary, tensors by type, route counts and
 each tensor's dimensions/type/byte size/route. `--json` emits the same summary with per-tensor entries. `--suggest --gguf FILE` emits a commented descriptor
-draft inferred from GGUF metadata and tensor names (see `docs/22-model-descriptors.md`).
+draft inferred from GGUF metadata and tensor names (see `docs/22-model-descriptors.md`). With
+`--descriptor FILE`, the GGUF tensor table is mapped to descriptor roles: plain F32/F16/BF16 types are `plain`
+exact, quantized GGUF types are `gguf_block` non-exact with a warning until native device/prepack routes exist,
+and missing/unknown/skipped coverage is reported in text or JSON.
 
 ## Exact reference decoders (first types)
 

@@ -218,6 +218,12 @@ const GgufTypeInfo* gguf_type(uint32_t id) {
     if (t.id == id) return &t;
   return nullptr;
 }
+const GgufTypeInfo* gguf_type_by_name(std::string_view name) {
+  for (uint32_t id = 0; id <= 30; ++id)
+    if (const GgufTypeInfo* t = gguf_type(id); t && t->name == name) return t;
+  return nullptr;
+}
+
 GgufExactRoute gguf_exact_route(uint32_t type_id) {
   const GgufTypeInfo* t = gguf_type(type_id);
   if (!t) return GgufExactRoute::Unsupported;

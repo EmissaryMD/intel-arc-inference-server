@@ -23,7 +23,7 @@ void usage() {
              "usage: b70-inspect --descriptor FILE SNAPSHOT [--precision-policy FILE] [--json]\n"
              "       b70-inspect --suggest SNAPSHOT\n"
              "       b70-inspect --suggest --gguf FILE\n"
-             "       b70-inspect --gguf FILE [--json]\n"
+             "       b70-inspect --gguf FILE [--descriptor FILE] [--json]\n"
              "  SNAPSHOT is a local snapshot directory or an <org>/<name> id in the local HF cache.\n");
 }
 
@@ -60,8 +60,14 @@ std::string value_text(const mqb::loader::GgufValue& v) {
   return "?";
 }
 
-int inspect_gguf(const std::string& path, bool json) {
+int inspect_gguf(const std::string& path, bool json, const std::string& descriptor_file) {
   using namespace mqb::loader;
+  if (!descriptor_file.empty()) {
+    const model::descriptor::Descriptor d = model::descriptor::read_file(descriptor_file);
+    const model::descriptor::GgufInspectionReport r = model::descriptor::inspect_gguf_with_descriptor(d, path);
+    std::print("{}", json ? r.render_json() : r.render_text());
+    return r.ok() ? 0 : 1;
+  }
   const GgufHeader h = read_gguf_header(path);
   std::map<std::string, size_t> by_type;
   std::map<std::string, size_t> by_route;
@@ -170,8 +176,8 @@ int main(int argc, char** argv) {
     usage();
     return 2;
   }
-  if (!gguf_file.empty() && !suggest && (!descriptor_file.empty() || !snapshot.empty() || !precision_file.empty())) {
-    std::print(stderr, "b70-inspect: --gguf takes no descriptor/snapshot/policy unless --suggest is also given\n");
+  if (!gguf_file.empty() && !suggest && (!snapshot.empty() || !precision_file.empty())) {
+    std::print(stderr, "b70-inspect: --gguf takes no snapshot/policy (a --descriptor is allowed for role mapping)\n");
     usage();
     return 2;
   }
@@ -192,7 +198,7 @@ int main(int argc, char** argv) {
       std::print("{}", draft.jsonc);
       return 0;
     }
-    if (!gguf_file.empty()) return inspect_gguf(gguf_file, json);
+    if (!gguf_file.empty()) return inspect_gguf(gguf_file, json, descriptor_file);
     const model::descriptor::Descriptor d = model::descriptor::read_file(descriptor_file);
     const model::descriptor::InspectionReport report = model::descriptor::inspect_snapshot(d, snapshot);
     if (precision_file.empty()) {

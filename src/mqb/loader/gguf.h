@@ -53,6 +53,7 @@ struct GgufTypeInfo {
 
 // Known ggml tensor types (the names and block shapes used by llama.cpp GGUF). Unknown ids return null.
 const GgufTypeInfo* gguf_type(uint32_t id);
+const GgufTypeInfo* gguf_type_by_name(std::string_view name);
 
 // What an exact load of a GGUF tensor would require.
 enum class GgufExactRoute : uint8_t {

@@ -262,6 +262,34 @@ int main() {
   bool gguf_warned = false;
   for (const auto& w : gd.warnings) gguf_warned = gguf_warned || w.find("GGUF architecture") != std::string::npos;
   CHECK(gguf_warned);
+  // The generated GGUF descriptor maps the GGUF headers through the same role mapper.
+  const GgufInspectionReport greport = inspect_gguf_with_descriptor(gd.descriptor, gguf.string());
+  CHECK(greport.ok());
+  CHECK_EQ(greport.tensor_count, size_t(7));
+  CHECK_EQ(greport.mapping.roles.size(), size_t(7));
+  CHECK(greport.mapping.missing.empty());
+  CHECK(greport.mapping.unknown.empty());
+  CHECK(greport.mapping.skipped.empty());
+  CHECK(greport.mapping.errors.empty());
+
+  // A quantized GGUF type is recognized as gguf_block and reported non-exact until device kernels exist.
+  {
+    const Descriptor qd = parse(R"({
+      "schema":"b70.model-descriptor.v1",
+      "identity":{"name":"Q","model_type":"tiny","architectures":["T"]},
+      "dimensions":{"hidden_size":4,"num_hidden_layers":1,"vocab_size":8},
+      "layer_stack":[{"kind":"attention","count":1}],
+      "roles":[{"role":"w","pattern":"w"}]
+    })");
+    const std::vector<TensorHeader> th{{"w.weight", "Q4_K", {4, 4}, TensorOrigin::Gguf}};
+    const MappingResult qm = map_tensors(qd, th);
+    CHECK(qm.ok());
+    CHECK_EQ(qm.roles.size(), size_t(1));
+    CHECK(qm.roles[0].encoding == SourceEncoding::GgufBlock);
+    CHECK(!qm.roles[0].exact_route);
+    CHECK(!qm.warnings.empty());
+    CHECK(qm.warnings[0].find("Q4_K") != std::string::npos);
+  }
   fs::remove(gguf);
   fs::remove_all(dir);
   std::printf("descriptor_suggest_test: OK\n");

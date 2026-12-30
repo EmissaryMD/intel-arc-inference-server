@@ -174,6 +174,107 @@ InspectionReport inspect_snapshot(const Descriptor& d, std::string_view model_ar
   return report;
 }
 
+GgufInspectionReport inspect_gguf_with_descriptor(const Descriptor& d, const std::string& gguf_path) {
+  GgufInspectionReport report;
+  report.descriptor = d;
+  report.path = gguf_path;
+  const mqb::loader::GgufHeader header = mqb::loader::read_gguf_header(gguf_path);
+  std::vector<TensorHeader> headers;
+  headers.reserve(header.tensors.size());
+  for (const mqb::loader::GgufTensor& t : header.tensors)
+    headers.push_back({t.name, t.type_name, t.dims, TensorOrigin::Gguf});
+  report.tensor_count = headers.size();
+  report.mapping = map_tensors(d, headers);
+  return report;
+}
+
+std::string GgufInspectionReport::render_text() const {
+  std::string out;
+  out += "gguf: " + path + "\n";
+  out += "model: " + descriptor.identity.name + " (" + descriptor.identity.model_type + ")\n";
+  size_t mapped = 0, non_exact = 0;
+  std::map<std::string, size_t> encodings;
+  for (const RoleBinding& b : mapping.roles) {
+    mapped += b.tensors.size();
+    encodings[std::string(encoding_name(b.encoding))]++;
+    if (!b.exact_route) ++non_exact;
+  }
+  out += std::format("tensors: {} total, {} mapped, {} skipped, {} unknown\n", tensor_count, mapped,
+                     mapping.skipped.size(), mapping.unknown.size());
+  out += "roles:";
+  for (const auto& [name, count] : encodings) out += std::format(" {}={}", name, count);
+  out += "\n\nrole bindings:\n";
+  for (const RoleBinding& b : mapping.roles) {
+    out += std::format("  {:<34} <- {:<48} {} {}{}\n", b.role, b.pattern,
+                       b.encoding_detail.empty() ? std::string(encoding_name(b.encoding)) : b.encoding_detail,
+                       b.dtype, b.exact_route ? "" : " [NO EXACT ROUTE]");
+    std::string files;
+    for (const auto& [suffix, name] : b.tensors)
+      files += std::format("{}{}={}", files.empty() ? "" : ", ", suffix.empty() ? "<exact>" : suffix, name);
+    out += "      " + files + "\n";
+  }
+  if (!mapping.missing.empty()) {
+    out += "\nmissing required roles:\n";
+    for (const auto& m : mapping.missing) out += "  - " + m + "\n";
+  }
+  if (!mapping.unknown.empty()) {
+    out += "\nunknown tensors:\n";
+    for (const auto& u : mapping.unknown) out += "  - " + u.name + " (" + u.dtype + ")\n";
+  }
+  if (!mapping.skipped.empty()) {
+    out += "\nskipped tensors:\n";
+    for (const auto& s : mapping.skipped)
+      out += "  - " + s.name + " (pattern " + s.pattern + ": " + s.reason + ")\n";
+  }
+  if (!mapping.errors.empty()) {
+    out += "\nerrors:\n";
+    for (const auto& e : mapping.errors) out += "  - " + e + "\n";
+  }
+  if (!mapping.warnings.empty()) {
+    out += "\nwarnings:\n";
+    for (const auto& w : mapping.warnings) out += "  - " + w + "\n";
+  }
+  out += std::format("\nresult: {} ({} non-exact role{})\n", ok() ? "OK" : "FAILED", non_exact,
+                     non_exact == 1 ? "" : "s");
+  return out;
+}
+
+std::string GgufInspectionReport::render_json() const {
+  std::string out = "{\"gguf\":" + q(path) + ",\"model\":" + q(descriptor.identity.name) + ",\"ok\":" +
+                    std::string(ok() ? "true" : "false") + ",\"tensors\":{\"total\":" +
+                    std::to_string(tensor_count) + ",\"skipped\":" + std::to_string(mapping.skipped.size()) +
+                    ",\"unknown\":" + std::to_string(mapping.unknown.size()) + "},\"missing\":" +
+                    arr(mapping.missing) + ",\"errors\":" + arr(mapping.errors) + ",\"warnings\":" +
+                    arr(mapping.warnings) + ",\"roles\":[";
+  for (size_t i = 0; i < mapping.roles.size(); ++i) {
+    const RoleBinding& b = mapping.roles[i];
+    out += i ? "," : "";
+    out += "{\"role\":" + q(b.role) + ",\"pattern\":" + q(b.pattern) + ",\"encoding\":" +
+           q(encoding_name(b.encoding)) + ",\"detail\":" + q(b.encoding_detail) + ",\"dtype\":" + q(b.dtype) +
+           ",\"exact_route\":" + std::string(b.exact_route ? "true" : "false") + ",\"tensors\":{";
+    size_t k = 0;
+    for (const auto& [suffix, name] : b.tensors) {
+      out += k++ ? "," : "";
+      out += q(suffix) + ":" + q(name);
+    }
+    out += "}}";
+  }
+  out += "],\"unknown\":[";
+  for (size_t i = 0; i < mapping.unknown.size(); ++i) {
+    const auto& u = mapping.unknown[i];
+    out += i ? "," : "";
+    out += "{\"name\":" + q(u.name) + ",\"dtype\":" + q(u.dtype) + "}";
+  }
+  out += "],\"skipped\":[";
+  for (size_t i = 0; i < mapping.skipped.size(); ++i) {
+    const auto& s = mapping.skipped[i];
+    out += i ? "," : "";
+    out += "{\"name\":" + q(s.name) + ",\"pattern\":" + q(s.pattern) + ",\"reason\":" + q(s.reason) + "}";
+  }
+  out += "]}\n";
+  return out;
+}
+
 std::string InspectionReport::render_text() const {
   std::string out;
   out += "model: " + descriptor.identity.name + " (" + descriptor.identity.model_type + ")\n";

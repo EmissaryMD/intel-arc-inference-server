@@ -5,6 +5,8 @@
 #include <set>
 #include <sstream>
 
+#include "mqb/loader/gguf.h"
+
 namespace model::descriptor {
 namespace {
 
@@ -61,6 +63,7 @@ std::string_view encoding_name(SourceEncoding e) {
     case SourceEncoding::Plain: return "plain";
     case SourceEncoding::Gptq: return "gptq";
     case SourceEncoding::FractionalInt4: return "fractional_int4";
+    case SourceEncoding::GgufBlock: return "gguf_block";
     case SourceEncoding::Unsupported: return "unsupported";
   }
   return "unsupported";
@@ -302,19 +305,42 @@ MappingResult map_tensors(const Descriptor& d, const std::vector<TensorHeader>& 
       }
     } else if (main_plain || main_exact) {
       main = main_plain ? main_plain : main_exact;
-      b.encoding = SourceEncoding::Plain;
       const std::string dtype = main->dtype;
-      // Plain covers floating weights plus integer/aux tables (indices, offsets, scales stored as integers):
-      // exact bytes can be read without changing arithmetic; the descriptor role says what the buffer means.
-      if (dtype == "BF16" || dtype == "F16" || dtype == "F32" || dtype == "F64" || dtype == "I8" ||
-          dtype == "I16" || dtype == "I32" || dtype == "I64" || dtype == "U8" || dtype == "U16" ||
-          dtype == "U32" || dtype == "U64") {
-        b.encoding_detail = dtype;
+      if (main->origin == TensorOrigin::Gguf) {
+        if (const mqb::loader::GgufTypeInfo* gt = mqb::loader::gguf_type_by_name(dtype)) {
+          const mqb::loader::GgufExactRoute route = mqb::loader::gguf_exact_route(gt->id);
+          if (route == mqb::loader::GgufExactRoute::PlainExact) {
+            b.encoding = SourceEncoding::Plain;
+            b.encoding_detail = dtype;
+          } else {
+            b.encoding = SourceEncoding::GgufBlock;
+            b.source_bits = uint32_t((uint64_t(gt->type_size) * 8 + gt->block_size / 2) / gt->block_size);
+            b.encoding_detail = dtype + " (" + std::string(mqb::loader::gguf_route_name(route)) + ")";
+            b.exact_route = false;
+            append_unique(out.warnings, "role '" + rule.role + "' (" + rule.pattern + "): GGUF type " + dtype +
+                                            " has no exact device/kernel route yet (reference decoder only)");
+          }
+        } else {
+          b.encoding = SourceEncoding::Unsupported;
+          b.encoding_detail = "unknown GGUF type " + dtype;
+          b.exact_route = false;
+          append_unique(out.errors, "role '" + rule.role + "' (" + rule.pattern + "): unsupported GGUF tensor type " +
+                                        dtype);
+        }
       } else {
-        b.encoding = SourceEncoding::Unsupported;
-        b.encoding_detail = "plain dtype " + dtype;
-        b.exact_route = false;
-        append_unique(out.errors, "role '" + rule.role + "' (" + rule.pattern + "): unsupported plain dtype " + dtype);
+        b.encoding = SourceEncoding::Plain;
+        // Plain covers floating weights plus integer/aux tables (indices, offsets, scales stored as integers):
+        // exact bytes can be read without changing arithmetic; the descriptor role says what the buffer means.
+        if (dtype == "BF16" || dtype == "F16" || dtype == "F32" || dtype == "F64" || dtype == "I8" ||
+            dtype == "I16" || dtype == "I32" || dtype == "I64" || dtype == "U8" || dtype == "U16" ||
+            dtype == "U32" || dtype == "U64") {
+          b.encoding_detail = dtype;
+        } else {
+          b.encoding = SourceEncoding::Unsupported;
+          b.encoding_detail = "plain dtype " + dtype;
+          b.exact_route = false;
+          append_unique(out.errors, "role '" + rule.role + "' (" + rule.pattern + "): unsupported plain dtype " + dtype);
+        }
       }
       for (const auto& [suffix, t] : by_suffix)
         if (suffix != ".weight" && suffix != "" && suffix != ".bias")

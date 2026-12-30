@@ -156,6 +156,11 @@ attention head counts, `feed_forward_length`, `expert_count`/`expert_used_count`
 `blk.{layer}.*`); auxiliary subtrees `v`, `visual`, `vision`, `mm`, `mmproj`, `audio`, `mtp` skipped. No shapes are
 checked for GGUF tensors yet.
 
+A GGUF draft can be verified against the same file with `b70-inspect --gguf FILE --descriptor DRAFT`:
+GGUF tensor headers are injected into the same role mapper; GGUF plain F32/F16/BF16 types map as `plain`, and
+quantized GGUF types map as `gguf_block` with `exact_route=false` and a warning until native device/prepack
+kernels exist.
+
 The draft is a starting point: it names every header tensor it saw (mapped or explicitly skipped) and surfaces
 ambiguity in warnings; review the comments before using it. It does not infer attention/MLP settings, chat format,
 drafters, or block-specific kernel requirements yet.

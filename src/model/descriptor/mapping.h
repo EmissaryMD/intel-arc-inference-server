@@ -15,16 +15,19 @@
 
 namespace model::descriptor {
 
-struct TensorHeader {
-  std::string name;
-  std::string dtype;
-  std::vector<uint64_t> shape;
-};
-
 // How one role's checkpoint tensors are encoded. `Plain` covers BF16/F16/F32 tensors (weights and small
 // parameters); `Gptq` is the qweight/scales/qzeros/g_idx family; `FractionalInt4` is weight_packed plus
-// weight_scale/weight_offset. Others are recorded as `Unsupported` with a name so inspection can say what it saw.
-enum class SourceEncoding : uint8_t { Plain, Gptq, FractionalInt4, Unsupported };
+// weight_scale/weight_offset; `GgufBlock` is a GGUF quantized tensor type. Others are recorded as
+// `Unsupported` with a name so inspection can say what it saw.
+enum class SourceEncoding : uint8_t { Plain, Gptq, FractionalInt4, GgufBlock, Unsupported };
+enum class TensorOrigin : uint8_t { Safetensors, Gguf };
+
+struct TensorHeader {
+  std::string name;
+  std::string dtype;      // safetensors dtype, or GGUF type name (F32, Q4_K, ...)
+  std::vector<uint64_t> shape;
+  TensorOrigin origin = TensorOrigin::Safetensors;
+};
 
 std::string_view encoding_name(SourceEncoding e);
 
