@@ -23,6 +23,7 @@ speeds and the quick start.
 | [21-adding-a-model.md](21-adding-a-model.md) | how a model is added: its folder and settings file, the plug-in, the table of its weights, its chat format, its tests and checks |
 | [22-model-descriptors.md](22-model-descriptors.md) | declarative model descriptors (`b70.model-descriptor.v1`), tensor-role mapping, `b70-inspect` and header-only inspection |
 | [23-exact-format-repack.md](23-exact-format-repack.md) | exact format repacking foundation: `quantization_config` contract, GGUF header reader, exact-route classification/implications |
+| [24-precision-policy.md](24-precision-policy.md) | mixed-precision role policy (`b70.precision-policy.v1`), role floors, mode/override resolution and `b70-inspect --precision-policy` |
 | [03-models.md](03-models.md) | the supported models: shapes, layers, memory |
 | [02-formats.md](02-formats.md) | the number formats of weights, activations and the KV cache |
 | [11-tokenizer-and-chat-template.md](11-tokenizer-and-chat-template.md) | the tokenizer, chat templates, tool calls and reasoning, streaming |

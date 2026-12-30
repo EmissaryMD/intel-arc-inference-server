@@ -20,7 +20,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/engine_kernels.txt" CONTENT "${_engine
 # b70-inspect: descriptor + checkpoint headers only; no card, no tokenizer, no weight payload read.
 add_executable(b70-inspect inspect_main.cc)
 target_include_directories(b70-inspect PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70-inspect PRIVATE b70_model_descriptor b70_mqb_loader)
+target_link_libraries(b70-inspect PRIVATE b70_model_descriptor b70_model_precision b70_mqb_loader)
 
 # b70-visiond: the vision sidecar daemon (docs/20-vision-sidecar.md). No tokenizer: it is the socket,
 # the handshake and - with --model - the tower and preprocess the text process deliberately does not run.

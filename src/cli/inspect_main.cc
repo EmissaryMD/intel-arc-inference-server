@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "model/descriptor/inspect.h"
+#include "model/precision/policy.h"
 #include "mqb/loader/gguf.h"
 #include "model/descriptor/schema.h"
 
@@ -18,7 +19,7 @@ namespace {
 
 void usage() {
   std::print(stderr,
-             "usage: b70-inspect --descriptor FILE SNAPSHOT [--json]\n"
+             "usage: b70-inspect --descriptor FILE SNAPSHOT [--precision-policy FILE] [--json]\n"
              "       b70-inspect --gguf FILE [--json]\n"
              "  SNAPSHOT is a local snapshot directory or an <org>/<name> id in the local HF cache.\n");
 }
@@ -114,7 +115,7 @@ int inspect_gguf(const std::string& path, bool json) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string descriptor_file, snapshot, gguf_file;
+  std::string descriptor_file, snapshot, gguf_file, precision_file;
   bool json = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
@@ -136,6 +137,12 @@ int main(int argc, char** argv) {
         return 2;
       }
       descriptor_file = argv[i];
+    } else if (arg == "--precision-policy") {
+      if (++i >= argc) {
+        usage();
+        return 2;
+      }
+      precision_file = argv[i];
     } else if (!arg.empty() && arg.front() == '-') {
       std::print(stderr, "b70-inspect: unknown flag {}\n", arg);
       usage();
@@ -148,8 +155,8 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (!gguf_file.empty() && (!descriptor_file.empty() || !snapshot.empty())) {
-    std::print(stderr, "b70-inspect: --gguf is a separate mode and takes no descriptor/snapshot\n");
+  if (!gguf_file.empty() && (!descriptor_file.empty() || !snapshot.empty() || !precision_file.empty())) {
+    std::print(stderr, "b70-inspect: --gguf is a separate mode and takes no descriptor/snapshot/policy\n");
     usage();
     return 2;
   }
@@ -161,8 +168,25 @@ int main(int argc, char** argv) {
     if (!gguf_file.empty()) return inspect_gguf(gguf_file, json);
     const model::descriptor::Descriptor d = model::descriptor::read_file(descriptor_file);
     const model::descriptor::InspectionReport report = model::descriptor::inspect_snapshot(d, snapshot);
-    std::print("{}", json ? report.render_json() : report.render_text());
-    return report.ok() ? 0 : 1;
+    if (precision_file.empty()) {
+      std::print("{}", json ? report.render_json() : report.render_text());
+      return report.ok() ? 0 : 1;
+    }
+    const model::precision::PrecisionPolicy policy = model::precision::read_policy_file(precision_file);
+    const model::precision::PrecisionResolution resolved = model::precision::resolve_precision(policy, report.mapping);
+    if (json) {
+      std::string combined = report.render_json();
+      while (!combined.empty() && (combined.back() == '\n' || combined.back() == '\r')) combined.pop_back();
+      if (!combined.empty() && combined.back() == '}') {
+        combined.pop_back();
+        combined += ",\"precision\":" + model::precision::render_precision_json(resolved) + "}\n";
+      }
+      std::print("{}", combined);
+    } else {
+      std::print("{}", report.render_text());
+      std::print("\n{}", model::precision::render_precision_text(resolved));
+    }
+    return report.ok() && resolved.ok() ? 0 : 1;
   } catch (const std::exception& e) {
     std::print(stderr, "b70-inspect: {}\n", e.what());
     return 2;

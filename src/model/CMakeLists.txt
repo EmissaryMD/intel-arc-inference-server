@@ -48,6 +48,12 @@ target_include_directories(b70_model_descriptor PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_model_descriptor PUBLIC b70_mqb_loader)
 target_compile_options(b70_model_descriptor PRIVATE -freflection)
 
+# Mixed-precision role policy and resolution (the more-models plan, item 5). Host only.
+add_library(b70_model_precision STATIC precision/policy.cc)
+target_include_directories(b70_model_precision PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_model_precision PUBLIC b70_model_descriptor)
+target_compile_options(b70_model_precision PRIVATE -freflection)
+
 # The models a build holds, each behind the one interface a model plugs into (model_family.h): the programs and the
 # components find a model here by its checkpoint.
 add_library(b70_model_registry STATIC registry.cc)
