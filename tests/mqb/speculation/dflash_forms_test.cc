@@ -18,6 +18,7 @@
 #include "mqb/loader/snapshot.h"
 #include "mqb/speculation/kinds/dflash/dflash.h"
 #include "model/registry.h"
+#include "mqb/blocks/kernel_set.h"
 #include "mqb/speculation/speculation_engine.h"
 
 namespace {
@@ -98,6 +99,12 @@ void hold(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Host-only builds (B70_DEVICE_KERNELS=OFF) hold no kernel binaries; without this an existing cached drafter
+  // reaches kind.fits() and fails on the missing list kernels instead of skipping like a missing checkpoint.
+  if (!mqb::blocks::KernelSet::built("support_noop")) {
+    std::printf("SKIP: this build makes no device binary\n");
+    return 77;
+  }
   std::vector<std::string> drafters(argv + 1, argv + argc);
   if (drafters.empty())
     drafters = {"z-lab/Qwen3.8-27B-DFlash2", "urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound",
