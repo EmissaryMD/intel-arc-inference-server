@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "model/descriptor/inspect.h"
+#include "model/descriptor/suggest.h"
 #include "model/precision/policy.h"
 #include "mqb/loader/gguf.h"
 #include "model/descriptor/schema.h"
@@ -20,6 +21,7 @@ namespace {
 void usage() {
   std::print(stderr,
              "usage: b70-inspect --descriptor FILE SNAPSHOT [--precision-policy FILE] [--json]\n"
+             "       b70-inspect --suggest SNAPSHOT\n"
              "       b70-inspect --gguf FILE [--json]\n"
              "  SNAPSHOT is a local snapshot directory or an <org>/<name> id in the local HF cache.\n");
 }
@@ -116,7 +118,7 @@ int inspect_gguf(const std::string& path, bool json) {
 
 int main(int argc, char** argv) {
   std::string descriptor_file, snapshot, gguf_file, precision_file;
-  bool json = false;
+  bool json = false, suggest = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--help" || arg == "-h") {
@@ -125,6 +127,8 @@ int main(int argc, char** argv) {
     }
     if (arg == "--json") {
       json = true;
+    } else if (arg == "--suggest") {
+      suggest = true;
     } else if (arg == "--gguf") {
       if (++i >= argc) {
         usage();
@@ -155,16 +159,31 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (!gguf_file.empty() && (!descriptor_file.empty() || !snapshot.empty() || !precision_file.empty())) {
+  if (suggest && (!descriptor_file.empty() || !gguf_file.empty() || !precision_file.empty() || json)) {
+    std::print(stderr, "b70-inspect: --suggest is a separate mode: --suggest SNAPSHOT (no descriptor/policy/json/gguf)\n");
+    usage();
+    return 2;
+  }
+  if (!gguf_file.empty() && (!descriptor_file.empty() || !snapshot.empty() || !precision_file.empty() || suggest)) {
     std::print(stderr, "b70-inspect: --gguf is a separate mode and takes no descriptor/snapshot/policy\n");
     usage();
     return 2;
   }
-  if (gguf_file.empty() && (descriptor_file.empty() || snapshot.empty())) {
+  if (suggest && snapshot.empty()) {
+    usage();
+    return 2;
+  }
+  if (gguf_file.empty() && !suggest && (descriptor_file.empty() || snapshot.empty())) {
     usage();
     return 2;
   }
   try {
+    if (suggest) {
+      const model::descriptor::DescriptorDraft draft = model::descriptor::suggest_descriptor(snapshot);
+      for (const auto& w : draft.warnings) std::print(stderr, "b70-inspect: warning: {}\n", w);
+      std::print("{}", draft.jsonc);
+      return 0;
+    }
     if (!gguf_file.empty()) return inspect_gguf(gguf_file, json);
     const model::descriptor::Descriptor d = model::descriptor::read_file(descriptor_file);
     const model::descriptor::InspectionReport report = model::descriptor::inspect_snapshot(d, snapshot);

@@ -129,6 +129,30 @@ The report includes:
 - missing required roles, unknown tensors, skipped tensors with reasons, config errors, mapping errors and warnings;
 - a final `result: OK` / `FAILED` line with non-exact role count.
 
+## Descriptor draft inference
+
+```
+b70-inspect --suggest SNAPSHOT
+```
+
+Reads `config.json` and safetensors headers and prints a commented JSONC descriptor draft plus warnings on stderr:
+
+- identity/dimensions from the checkpoint config (missing `model_type`/`architectures` become visible warnings and
+  placeholders);
+- `layer_stack` inferred from per-layer tensor names (`self_attn` → attention, `linear_attn`/`delta_attn`/`gdn` →
+  linear attention; any layer without such names stays `kind: "unverified"` with a warning);
+- roles inferred for embedding/lm_head/final norm, per-layer tensors grouped by their rest path (layers missing a
+  rest path are marked `required: false` with a warning), and remaining tensors as fixed base-path roles;
+- simple plain-tensor shape checks added where the header shape matches `[vocab, hidden]`, `[hidden]` norms etc;
+- known tower/auxiliary subtrees (`model.visual`, `vision_tower`, `mtp`, `drafter`, `audio_tower`,
+  `multi_modal_projector`, …) proposed as skip rules with a reason;
+- the rendered draft is parsed back through the schema before being returned, so a generated draft is always
+  syntactically and structurally valid.
+
+The draft is a starting point: it names every header tensor it saw (mapped or explicitly skipped) and surfaces
+ambiguity in warnings; review the comments before using it. It does not infer attention/MLP settings, chat format,
+drafters, or block-specific kernel requirements yet.
+
 ## Current implementation status and next steps
 
 Implemented in `src/model/descriptor/` and `src/cli/inspect_main.cc`, tested by `model_descriptor_test`:
