@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <string>
 
+#include "mqb/blocks/ended_product.h"
 #include "mqb/blocks/expert_layer.h"
 #include "mqb/blocks/launch.h"
+#include "mqb/blocks/linear.h"
 
 namespace mqb::blocks {
 
@@ -72,6 +74,23 @@ struct Streams {
   template <class Kernel, class Launch>
   void sum(Kernel&& kernel, Launch&& launch, uint32_t rows, const void* a, const void* b, void* to) const {
     run(kernel, launch, at("residual_streams_sum", rows), a, b, to);
+  }
+  // A chunk's product `l`, F32 and whole tiles of columns, and what `end` makes of its sums, bf16 into `out` (EndedProduct): the
+  // sums lie in `sums` where that is a launch of its own, as behind the smaller tiles of a short chunk.
+  template <class Launch, class Unpack>
+  void product(KernelSet& kernels, Launch&& launch, Unpack&& unpack, const PromptLinear& l, DenseProduct::End end, const model::InProduct& how,
+               bool int8_pass, uint32_t rows, uint32_t room, const void* x, void* sums, void* out, const void* add = nullptr) const {
+    const auto two = [&] {
+      l.record(kernels, launch, unpack, rows, room, x, sums, l.w.N);
+      if (end == DenseProduct::End::Added) sum(kernels, launch, rows, add, sums, out);
+      else squared_relu(kernels, launch, rows, l.w.N, sums, out);
+    };
+    if (!l.whole_tiles(rows, room)) return two();
+    EndedProduct::record(kernels, how, int8_pass, {{DenseProduct::ending(end), "linear_prompt_bf16"}}, [&] {
+      PromptLinear one = l;
+      one.product.out = Sums::Bf16, one.product.end = end, one.product.add = static_cast<const float*>(add);
+      one.record(kernels, launch, unpack, rows, room, x, out, l.w.N);
+    }, two);
   }
   // Rows of `from` to rows of `to`: `table` u32 [n][2], a pair whose first is ~0 none.
   template <class Kernel, class Launch>

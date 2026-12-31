@@ -16,6 +16,6 @@ std::vector<berghain::Timed> step_ms(const model::Prices& prices, uint32_t rows,
 // The passes of the drafter `kind` in each of its lists; past the entry with the most rows that entry's time stands.
 std::vector<berghain::Timed> pass_ms(const model::Prices& prices, uint32_t kind, const speculation::PassTable& table);
 // The prompt pass's calls.
-std::vector<berghain::Timed> call_ms(const model::Prices& prices, model::PromptPass pass);
+std::vector<berghain::Timed> call_ms(const model::Prices& prices, mqb::prefill::Pass pass);
 
 }  // namespace mqb::engine

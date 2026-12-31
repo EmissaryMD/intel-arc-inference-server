@@ -8,7 +8,6 @@
 #include "model/inkling2/prompt.h"
 #include "model/inkling2/state.h"
 #include "mqb/mnemosyne/kv_form.h"
-#include "model/inkling2/image_rows.h"
 
 namespace model::inkling2 {
 namespace {
@@ -22,10 +21,8 @@ static_assert(sizeof(Control::wide_cur) == kStepRows * kWord);
 
 Card::Card(l0::Context& ctx, const D& desc, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const CopyAsk& ask,
            const CardSeat& seat)
-    : deterministic_(ask.deterministic),
-      share_(ctx, desc, std::move(checkpoint), shape_of(ask, seat.cards), {seat.rank, seat.cards}),
-      lists_(lists_of(ask, seat.cards)), decode_(share_, seat.landings), taps_(share_, decode_, lists_.rows),
-      media_(ask.requests),
+    : share_(ctx, desc, std::move(checkpoint), shape_of(ask, seat.cards), {seat.rank, seat.cards}),
+      lists_(lists_of(ask, seat.cards)), decode_(share_, seat.landings), taps_(share_, decode_, lists_.table.rows),
       best_host_(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kStepRows) * kBest * 8)) {
   if (!share_.shape.trees) return;
   pages_.resize(ask.requests);
@@ -47,12 +44,6 @@ Card::Card(l0::Context& ctx, const D& desc, std::shared_ptr<const mqb::loader::C
 }
 Card::~Card() = default;
 
-// Under deterministic a request's own steps read the full visits' keys in the row step's form, so that its rows are the
-// same bits alone and beside other requests'.
-bool Card::own_rows(const ListRow& r) const {
-  return deterministic_ && lists_.keep_rows != UINT32_MAX && r.role == ListRole::Step && r.most == 0 && r.rows > 1;
-}
-
 std::vector<ListWords> Card::words(const ListKey& key) {
   const ListRow& r = row(key);
   Words &c = share_.card_words(), &h = share_.host_words();
@@ -73,10 +64,11 @@ std::vector<ListWords> Card::words(const ListKey& key) {
   if (r.most == 0) {
     const uint32_t q = key.requests[0];
     std::vector<ListWords> w{{&c.own[q], &h.own[q], kOwnWords}};
-    if (own_rows(r)) w.push_back({c.own_rows[q], h.own_rows[q], r.rows * sizeof(mqb::blocks::BatchRow)});
+    if (r.reads_far()) w.push_back({c.own_rows[q], h.own_rows[q], r.rows * sizeof(mqb::blocks::BatchRow)});
     return w;
   }
   std::vector<ListWords> w{{c.rows, h.rows, r.rows * sizeof(mqb::blocks::BatchRow)}};
+  if (r.reads_far()) w.push_back({&c.step_near, &h.step_near, offsetof(Control, cur_token)});
   if (r.role == ListRole::Tree) w.push_back({c.tree, h.tree, r.rows * sizeof(mqb::draft_tree::TreeRow)});
   if (r.rows <= kRows) {
     w.push_back({&c.step, &h.step, kOwnWords});
@@ -91,19 +83,19 @@ uint32_t Card::record(const ListKey& key, uint32_t reach, l0::CmdList& into) {
   (void)reach;
   const ListRow& r = row(key);
   const Into to{into};
-  const Lists::Recipe& how = lists_.recipes[key.list];
+  const bool tree = r.role == ListRole::Tree || key.list == lists_.keep_tree;
   const View view = share_.view(r.most == 0 ? key.requests[0] : 0);
   if (r.role == ListRole::Best) {
     decode_.best(to, r.rows);
   } else if (r.role == ListRole::Keep) {
     if (r.most == 0) decode_.keep(to, view, r.rows, r.kept);
-    else decode_.keep_rows(to, how.tree);
-    if (how.tree) mover_->record(into);
+    else decode_.keep_rows(to, tree);
+    if (tree) mover_->record(into);
   } else {
     View v = view;
     if (r.most != 0) v.ctl = &share_.card_words().step;
-    decode_.step(to, {.rows = r.rows, .runs = how.runs, .tree = how.tree, .candidates = !r.logits, .deep = how.deep,
-                      .own_rows = own_rows(r) ? share_.card_words().own_rows[key.requests[0]] : nullptr}, v);
+    decode_.step(to, {.rows = r.rows, .runs = lists_.runs(key.list), .tree = tree, .candidates = !r.logits || r.both, .logits = r.logits, .far = r.reads_far(),
+                      .own_rows = r.most == 0 && r.reads_far() ? share_.card_words().own_rows[key.requests[0]] : nullptr}, v);
     if (r.kept) decode_.keep(to, view, r.rows, r.kept);   // one row has one way to be kept
   }
   return UINT32_MAX;
@@ -113,12 +105,13 @@ PageTable Card::page_table() {
   return {share_.state.page_table->ptr(), share_.pages_host->as<uint32_t>(), share_.pages_a_request()};
 }
 
-void Card::write_rows(mqb::blocks::BatchRow* to, const StepRun& run) const {
+void Card::write_rows(mqb::blocks::BatchRow* to, const StepRun& run, uint32_t far) const {
   for (uint32_t j = 0; j < run.ids.size(); ++j) {
     to[j] = {};
     to[j].pos = run.pos + j;
     to[j].kv_base = run.request * share_.pages_a_request() * mqb::mnemosyne::kKvPage;
     to[j].slot = run.request;
+    to[j].pend = run.pos >= far;
   }
 }
 
@@ -136,12 +129,12 @@ uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
     ctl.pos = run.pos;
     ctl.n_active = r.rows;
     std::ranges::copy(run.ids, ctl.cur_token);
-    if (own_rows(r)) write_rows(h.own_rows[run.request], run);
+    if (r.reads_far()) write_rows(h.own_rows[run.request], run, r.far);
     return 0;
   }
   uint32_t* const ids = r.rows > kRows ? h.step.wide_cur : h.step.cur_token;
   for (const StepRun& run : runs) {
-    write_rows(h.rows + run.row0, run);
+    write_rows(h.rows + run.row0, run, r.far);
     if (r.role == ListRole::Tree) {   // a row stands at its depth; the kernels store it at its place in the run
       mqb::draft_tree::TreeRow* const tree = h.tree + run.row0;
       mqb::draft_tree::tree_rows(run.parent, uint32_t(run.ids.size()), tree);
@@ -153,6 +146,9 @@ uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
   }
   h.step.pos = 0;
   h.step.n_active = r.rows;
+  h.step_near.n_active = 0;
+  for (const StepRun& run : runs)
+    if (run.pos < r.far) h.step_near.n_active = run.row0 + uint32_t(run.ids.size());
   ++rows_step_;
   return 0;
 }
@@ -230,15 +226,8 @@ void Card::state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot
                                             std::to_string(pos));
   inkling2::state_pieces(share_, request, pos, load, image, out);
 }
-void Card::kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                     std::vector<mqb::mnemosyne::CopyPiece>& out) {
-  inkling2::kv_pieces(share_, begin, end, pages, load, out);
-}
-void Card::page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) {
-  inkling2::page_pieces(share_, page, rows, out);
-}
 size_t Card::state_bytes() const { return inkling2::state_bytes(share_); }
-size_t Card::kv_row_bytes() const { return inkling2::kv_row_bytes(share_); }
+std::vector<mqb::speculation::CardRows> Card::kv_tensors() const { return inkling2::kv_tensors(share_); }
 uint64_t Card::kv_key() const { return share_.shape.kv8 ? 8 : 16; }   // the bits of a cached value
 
 void Card::placed(uint32_t request, uint32_t pos, uint32_t pending) {
@@ -248,13 +237,13 @@ void Card::placed(uint32_t request, uint32_t pos, uint32_t pending) {
   ctl.cur_token[0] = pending;
 }
 
-void Card::media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) {
-  if (rows) check_media(*rows, D::hidden);
-  media_.at(request) = std::move(rows);
+// The text attention reads relative distances and has no rotary axes: images change the embedding's rows and nothing else.
+void Card::media(uint32_t, std::shared_ptr<const mqb::media_tower::Placed> rows) {
+  if (rows) mqb::media_tower::check_indexed(*rows, D::hidden, "Inkling 2 Mini: the image rows: ");
 }
 
 mqb::prefill::PromptUnits& Card::prompt_units(const PromptLists& prompt) {
-  if (!units_) units_ = std::make_unique<Units>(share_, *prompt.compute, media_);
+  if (!units_) units_ = std::make_unique<Units>(share_, *prompt.compute);
   return *units_;
 }
 

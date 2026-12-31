@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -73,7 +72,7 @@ class StepPart final : public Part {
       l0::CmdList into = head_.grouped() ? l0::CmdList::regular_grouped(ctx_) : l0::CmdList::regular(ctx_);
       const std::vector<model::ListWords> words = head_.words(s.list);
       into.group([&] { for (const model::ListWords& w : words) into.copy(w.card, w.host, w.bytes); });
-      k.lists[at].holds = head_.record(s.list, into);
+      k.lists[at].holds = record_step(head_, s.list, into);
       into.group([&] { for (const model::ListWords& w : words) into.copy(w.host, w.card, w.bytes); });
       into.close();
       k.lists[at].list = std::make_unique<l0::CmdList>(std::move(into));
@@ -118,7 +117,7 @@ class StepPart final : public Part {
  private:
   struct Recorded {
     std::unique_ptr<l0::CmdList> list{};
-    std::shared_ptr<void> holds{};   // what its launches need
+    std::vector<std::shared_ptr<void>> holds{};   // what its launches need
   };
   struct Kept {
     RequestSets sets;

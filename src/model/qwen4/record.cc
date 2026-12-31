@@ -154,15 +154,14 @@ class Walk {
   // H. The first step selects the blocks its layer attends, the others attend the same. Over several requests the products
   // take all rows at once, and each request's attention runs on its own buffers, the same launch of all requests side by
   // side. Each request's H goes there and back, since one may leave the draft between two steps.
-  void draft(uint32_t i) {
+  void draft(uint32_t i, DraftHalf half) {
     head_ = draft_ = true;
     Qwen4ExpBuffers& b = *all_.b;
     const bool one = runs_.empty();
-    const size_t vocab = size_t(c_.vocab) * 4;
-    void* const room = one ? at(part_.mtp ? all_.q->head->logits : b.logits, i * vocab) : b.logits.ptr();
-    if (!part_.mtp) {   // the layer lies on another card: its rows, then this card's share of the vocabulary
-      list_.wait_event(drafted());
-      list_.copy(b.x.ptr(), card_.landing(card_.crossings().head_at()).in.back(), size_t(M_) * d_.hidden * 2);
+    if (half == DraftHalf::Head) {
+      const size_t vocab = size_t(c_.vocab) * 4, hb = size_t(d_.hc_n()) * 2;
+      void* const room = one ? at(part_.mtp ? all_.q->head->logits : b.logits, i * vocab) : b.logits.ptr();
+      if (part_.mtp && !one) side_by_side([&] { each_request([&](const Rows& p) { list_.copy(p.b->H.ptr(), at(b.H, p.r0 * hb), hb); }); });
       logits(room);
       return draft_ids(room);
     }
@@ -211,14 +210,8 @@ class Walk {
     residual(L.hc_mlp, true);
     if (d_.dense()) dense(L);
     else experts(L, one ? at(all_.q->head->routes, size_t(i) * kRouteWords * 4) : b.routes.ptr());
-    residual(part_.mtp_mixer, false);
-    if (split_) {   // x is the step's normed rows: the other cards' shares of the head read them
-      for (void* to : card_.landing(card_.crossings().head_at()).out) list_.copy(to, b.x.ptr(), size_t(M_) * d_.hidden * 2);
-      list_.barrier_signal(drafted());
-    }
-    if (!one) side_by_side([&] { each_request([&](const Rows& p) { list_.copy(p.b->H.ptr(), at(b.H, p.r0 * hb), hb); }); });
-    logits(room);
-    draft_ids(room);
+    residual(part_.mtp_mixer, false);   // x is the step's normed rows
+    flush();
   }
 
  private:
@@ -279,7 +272,6 @@ class Walk {
     return p.q ? p.q->buffers.control.ptr() : p.b->control.ptr();
   }
   const void* table() const { return card_.copy().loaded.parts[0].embed.ptr(); }   // in host memory, for every card
-  ze_event_handle_t drafted() const { return static_cast<ze_event_handle_t>(card_.event(0)); }
   std::string tree_form(const std::string& v) const { return tree_ ? v + kTree : v; }
   const void* tree_rows(const Rows& p) const { return card_.tree()->as<mqb::draft_tree::TreeRow>() + p.r0; }
   void* tree_keys(const Rows& p) const {
@@ -315,13 +307,10 @@ class Walk {
   bool half() const { return split_ && !head_; }
   const Qwen4ExpDesc& heads() const { return half() ? c_ : d_; }
   Matrix weight(const Slot& s, Q4LinearId id) const { return mqb::blocks::matrix(s, heads().linear(id).shape.S); }
-  // A card's halves take the row lists' kernel at every row count and the whole model's wherever they are built for the
-  // rows, so that a row keeps its bits in every list; a draft step is a row a request and takes the one-row kernel, which
-  // is built for up to 4.
+  // A draft's rows take the one-row kernel, which is built for up to 4, and so does the drafting layer among several cards,
+  // which is whole on its card.
   StepLinear integer(const Matrix& w, bool half) const {
-    using Rule = StepLinear::Rule;
-    const bool few = draft_ && M_ <= kVerifyRows;
-    return {.w = w, .rule = half && (!draft_ || M_ > 1) ? Rule::Rows : split_ || few ? Rule::OneRow : Rule::Same};
+    return {.w = w, .one_row = half ? draft_ && M_ == 1 : split_ || (draft_ && M_ <= kVerifyRows)};
   }
   // From 16 rows on, and where `grouped`, a bf16 product's rows run in groups on the grid's first dimension: every row's
   // bits are the ungrouped build's.
@@ -718,7 +707,7 @@ class Walk {
               .several = !runs_.empty(), .table = L.expert_row != nullptr};
     // the CPU computes experts of an int4 layer that lie in host memory, for the lists that are built for it
     s.rows.cpu = host_ && !head_ && s.weights.format->on_cpu(s.widths) && s.rows.table && (M == 1 || once) &&
-                 host_->has(card_.rank(), layer_);
+                 host_->has(card_.rank(), M, layer_);
     if (s.rows.cpu) s.cpu = host_->channel(card_.rank(), M, layer_);
     // A plan goes into the best ids' scratch and the parts into the logits' room.
     s.room = {.route = route, .plan = b.argmax_part.ptr(), .inner = b.moe_h.ptr(),
@@ -926,13 +915,13 @@ uint32_t record_step(Card& card, const ListKey& key, uint32_t reach, l0::CmdList
   return UINT32_MAX;
 }
 
-void record_draft(Card& card, const mqb::speculation::StepList& list, l0::CmdList& into) {
-  if (list.rows == 1) return Walk(card, into, of_request(card.request(list.requests[0]), 1), kVerifyRows).draft(list.step);
+void record_draft(Card& card, const mqb::speculation::StepList& list, DraftHalf half, l0::CmdList& into) {
+  if (list.rows == 1) return Walk(card, into, of_request(card.request(list.requests[0]), 1), kVerifyRows).draft(list.step, half);
   std::vector<Rows> runs;
   for (const mqb::speculation::Request r : list.requests) runs.push_back(of_request(card.request(r), 1, uint32_t(runs.size())));
   Walk(card, into, {.b = &card.stage(kWideRows), .build = list.rows, .n = uint32_t(runs.size())}, kVerifyRows)
       .requests(std::move(runs))
-      .draft(list.step);
+      .draft(list.step, half);
 }
 
 }  // namespace model::qwen4

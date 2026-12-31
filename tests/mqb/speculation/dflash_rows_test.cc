@@ -183,6 +183,12 @@ int main() {
     CHECK(throws([&] { rd::fill_seqs_table(t.data(), kernels::drafter::kSeqsRowsHalf, kernels::drafter::kSeqs, past); }));
     const rd::SeqsBlock edge[] = {{0, 6, 4, 0, 3, 0, 0.0f, 0, 0}};   // rows 6..9: across the 8-row edge
     CHECK(throws([&] { rd::fill_seqs_table(t.data(), kernels::drafter::kSeqsRowsHalf, kernels::drafter::kSeqs, edge); }));
+    const rd::SeqsBlock deep[] = {{0, 16, 16, 40, 15, 5, 0.0f, 0, 0}, {1, 0, 16, 8, 15, 6, 0.0f, 0, 0}};   // a block of 16 rows from an edge on
+    std::vector<uint32_t> wide(rd::seqs_table_words(kernels::drafter::kSeqsRows, kernels::drafter::kSeqs));
+    rd::fill_seqs_table(wide.data(), kernels::drafter::kSeqsRows, kernels::drafter::kSeqs, deep);
+    for (uint32_t r = 0; r < kernels::drafter::kSeqsRows; ++r) CHECK_EQ(wide[r], r < 16 ? 1u : 0u);
+    const rd::SeqsBlock askew[] = {{0, 4, 16, 40, 15, 5, 0.0f, 0, 0}};
+    CHECK(throws([&] { rd::fill_seqs_table(wide.data(), kernels::drafter::kSeqsRows, kernels::drafter::kSeqs, askew); }));
     const rd::SeqsBlock k_rows[] = {{0, 0, 4, 0, 2, 0, 0.0f, 0, 0}};
     CHECK(throws([&] { rd::fill_seqs_table(t.data(), kernels::drafter::kSeqsRowsHalf, kernels::drafter::kSeqs, k_rows); }));
 

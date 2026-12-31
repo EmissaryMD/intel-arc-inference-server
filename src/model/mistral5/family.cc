@@ -19,7 +19,7 @@ namespace model::mistral5 {
 namespace {
 using namespace std::string_view_literals;
 
-constexpr std::array kPasses{PromptPass::L0};
+constexpr std::array kPasses{mqb::prefill::Pass::L0};
 constexpr std::array kOptions{"host-experts"sv};
 
 constexpr Check kFits = fits(kMistral5, "src/model/mistral5/config.jsonc", kLimits);
@@ -28,10 +28,7 @@ static_assert(kFits.ok, kFits.error);
 // The bytes a card's share may take: the least of the plan and what the start leaves it.
 std::vector<size_t> room_of(const Model& m, std::span<const size_t> spare) {
   std::vector<size_t> bytes;
-  for (uint32_t r = 0; r < spare.size(); ++r) {
-    const FamilyCard::Memory a = least(m, r);
-    bytes.push_back(a.weights + a.kv + a.state + a.scratch + spare[r]);
-  }
+  for (uint32_t r = 0; r < spare.size(); ++r) bytes.push_back(least(m, r).on_card() + spare[r]);
   return bytes;
 }
 
@@ -54,10 +51,10 @@ class Family final : public ModelFamily {
   bool takes(const CheckpointFacts& c) const override {
     uint32_t sublayers = 0;
     for (const Block& b : d_.blocks) sublayers += b.feed == Feed::None ? 1 : 2;
-    return c.model_type == "mistral" && c.hidden == d_.hidden && c.vocab == d_.vocab && c.layers == sublayers;
+    return c.model_type == "params" && c.hidden == d_.hidden && c.vocab == d_.vocab && c.layers == sublayers;
   }
   CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override {
-    return Crossings::ask(d_, model::most_rows(mqb::blocks::row_lists(ask.requests, ask.draft_trees)), ask.requests,
+    return Crossings::ask(d_, model::most_rows(mqb::blocks::row_lists(ask.requests, ask.draft_trees, ask.step_rows)), ask.requests,
                           mqb::speculation::wants_head(ask.drafter), cards);
   }
   FamilyCard::Memory plan(const CheckpointFacts& c, const CopyAsk& ask, uint32_t rank, uint32_t cards) const override {
@@ -71,8 +68,9 @@ class Family final : public ModelFamily {
     room = Prompt::room_of(s);
     const auto* const some = &mqb::speculation::kNoMemory;
     return std::make_shared<mqb::speculation::PlannedTaps>(mqb::speculation::PlannedTaps::Facts{
-        .here = false, .step_rows = m.step_rows(), .embedding = embedding_of(s.d, some), .head = head_of(s, some, some),
-        .max_len = ask.max_len, .requests = ask.requests});
+        .rows = {.layers = ask.taps.layers, .slots = uint32_t(ask.taps.layers.size()), .hidden = s.d.hidden},
+        .here = !s.tap_layers.empty(), .step_rows = m.step_rows(), .embedding = embedding_of(s.d, some), .head = head_of(s, some, some),
+        .max_len = ask.max_len, .requests = ask.requests, .positions = {.row_bytes = s.tap_kept}});
   }
   AtWidth at_width(const CheckpointFacts& c, const CopyAsk& ask, std::span<const size_t> spare) const override {
     const Model m = model(c, ask, uint32_t(spare.size()));
@@ -82,7 +80,8 @@ class Family final : public ModelFamily {
   PoolGrowth pool_growth(const CopyAsk& ask, uint32_t cards) const override {
     Model m;
     m.cards = cards;
-    m.dims = {.d = d_, .at = {0, cards}, .requests = ask.requests, .max_len = ask.max_len, .draft = mqb::speculation::wants_head(ask.drafter)};
+    m.dims = {.d = d_, .at = {0, cards}, .requests = ask.requests, .max_len = ask.max_len, .draft = mqb::speculation::wants_head(ask.drafter),
+              .tap_kept = ask.taps.row_bytes / cards};
     const uint32_t step = segment(m).pages, start = mqb::experts::start_pages(ask.pool_pages, step, ask.requests, ask.max_len);
     return start ? PoolGrowth{.start = start, .step = step} : PoolGrowth{};
   }

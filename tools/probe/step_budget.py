@@ -186,8 +186,6 @@ def launch_bytes(entry, v, rows, tp, experts):
         s = num(r"_S(\d+)_L", v, 1)
         if "_RG" in v:   # the row groups of a longer list in one launch
             M = rows
-        if "_gate1" in v:
-            return "head", 0.0
         if entry in ("linear_rows_int8", "linear_step_int8"):
             w = i8(k, n, group_scales=False)
         elif entry == "linear_step_bf16":
@@ -1351,7 +1349,8 @@ def muse_launches(ls, depth, reqs, at=0, list_rows=0):
             if prompt:
                 pos, C = pos + C, y
             b = dict(bytes=y * (i4k(H, 1) + H * 2))
-        elif e in ("linear_rows_int4_offset", "linear_rows_bf16"):
+        elif e in ("linear_rows_int4_offset", "linear_rows_int8_int4_offset", "linear_rows_bf16"):
+            i8 = e == "linear_rows_int8_int4_offset"
             col = 32 if "_C2" in v else 16
             n = x * col
             if e == "linear_rows_bf16":
@@ -1370,18 +1369,18 @@ def muse_launches(ls, depth, reqs, at=0, list_rows=0):
                     g = "linears gate|up" if n == 2 * I else "linears q|k|v|g"
                 w = i4k(k, n)
             r = 32 if "_M32" in v else 8 if v.endswith("_M8") else min(rows, 16) or 16
-            f = dict(bf16=2.0 * r * k * n)
-            b = dict(bytes=w + r * (k * 2 + n * 4))
+            f = {"int8" if i8 else "bf16": 2.0 * r * k * n}
+            b = dict(bytes=w + r * (k * (1 if i8 else 2) + n * 4))
         elif e.startswith("linear_prompt_"):
             n = y * (64 if e == "linear_prompt_int4_offset" else 256)
             c = C
             if n == H:
-                k, g = (I, "linears down") if prev.startswith("residual_step_fp32_swiglu") else (qn, "linears o_proj")
+                k, g = (I, "linears down") if prev.startswith(("residual_step_fp32_swiglu", "residual_step_fp32_act_quant")) else (qn, "linears o_proj")
             else:
                 k, g = H, "linears gate|up" if n == 2 * I else "linears q|k|v|g"
             i8 = e == "linear_prompt_int8_int4_offset"
             f = {"int8" if i8 else "bf16": 2.0 * c * k * n}
-            b = dict(bytes=(k * n * 2 if e == "linear_prompt_bf16" else i4k(k, n)) + c * (k * (1 if i8 else 2) + n * 2))
+            b = dict(bytes=(k * n * 2 if e == "linear_prompt_bf16" else i4k(k, n)) + c * (k * (1 if i8 else 2) + n * (1 if v.startswith("silu_tab_") else 2)))
         elif e == "residual_step_fp32_dequant":
             g, b = "unpacking the weights", dict(bytes=i4k(y * 8, x * 256) + y * 8 * x * 256 * 2)
         elif e.startswith("residual_step_fp32_prep"):
@@ -1399,10 +1398,10 @@ def muse_launches(ls, depth, reqs, at=0, list_rows=0):
             sl = "_W2048" in v
             n = min(depth, m["window"]) if sl else depth
             blocks = -(-n // 64) if sl else min(256 * t, -(-n // 32))
-            g, b = "attention reduce + gate", dict(bytes=M * (qn // hd * blocks * (hd + 2) * 4 + qn * 4))
+            g, b = "attention reduce + gate", dict(bytes=M * (qn // hd * blocks * (hd + 2) * 4 + qn * (3 if e.endswith("_gate_quant") else 4)))
         elif e in ("residual_step_fp32_quant_row", "residual_step_fp32_gate_quant_tab"):
             c = y
-            g, b = "attention reduce + gate", dict(bytes=c * qn * (4 if e == "residual_step_fp32_quant_row" else 5 if "_I8" in v else 6))
+            g, b = "attention reduce + gate", dict(bytes=c * qn * (3 if e == "residual_step_fp32_quant_row" else 5 if "_I8" in v else 6))
         elif e == "residual_step_fp32_kv_widen":
             g, b = "K and V widened", dict(bytes=x * 16 * (kv4 + 2 * kvn * 2))
         elif e == "attention_prompt_fp32":
@@ -1427,15 +1426,17 @@ def muse_launches(ls, depth, reqs, at=0, list_rows=0):
         elif e == "residual_step_fp32_post_h":
             g, b = "norms, residual", dict(bytes=M * H * 6 + H * 8)
         elif e.startswith("residual_step_fp32_post_") and e != "residual_step_fp32_post_norm_quant":   # the three phases in one launch
-            g, b = "norms, residual", dict(bytes=M * H * 10 + H * 12)
+            g, b = "norms, residual", dict(bytes=M * H * 9 + H * 12)
             if e.endswith("_tp"):   # with the sum of the cards' halves: the peer's rows cross the link
                 g, b["link"], cross = "tp exchange", M * H * 2, 1
         elif e in ("residual_step_fp32_post_norm_quant", "residual_step_fp32_norm_quant"):
             c = y if prompt else M
-            g, b = "norms, residual", dict(bytes=c * H * (3 if "_I8" in v else 4) + H * 4)
+            g, b = "norms, residual", dict(bytes=c * H * (3 if "_I8" in v or not prompt else 4) + H * 4)
         elif e.startswith("residual_step_fp32_swiglu"):
             c = y
-            g, b = "SwiGLU", dict(bytes=c * I * ((2 * 2 + (1 if "_I8" in v else 2)) if prompt else 10))
+            g, b = "SwiGLU", dict(bytes=c * I * ((2 * 2 + (1 if "_I8" in v else 2)) if prompt else 9))
+        elif e == "residual_step_fp32_act_quant":   # the product has made the activation
+            g, b = "SwiGLU", dict(bytes=y * I * (2 + (1 if "_I8" in v else 2)))
         elif e == "residual_step_fp32_head" or "argmax" in e:
             g, b = "head", dict(bytes=0 if "stage2" in e else y * V * (8 if e == "residual_step_fp32_head" else 4))
         elif e in ("embedding_int4_offset_tap_copy", "embedding_int4_offset"):
@@ -1528,7 +1529,7 @@ def muse_prompt_group(entry):
     for start, g in (("linear_prompt_bf16", "dense linears"), ("linear_prompt_int", "dense linears"), ("residual_step_fp32_dequant", "unpacking the weights"),
                      ("attention_prompt_fp32", "attention core"), ("residual_step_fp32_prep", "attention prep"),
                      ("residual_step_fp32_gate_quant", "attention reduce + gate"), ("residual_step_fp32_kv_widen", "K and V widened"),
-                     ("residual_step_fp32_swiglu", "SwiGLU"), ("residual_step_fp32_embed", "embedding, taps"), ("residual_step_fp32_norm", "norms, residual"),
+                     ("residual_step_fp32_swiglu", "SwiGLU"), ("residual_step_fp32_act_quant", "SwiGLU"), ("residual_step_fp32_embed", "embedding, taps"), ("residual_step_fp32_norm", "norms, residual"),
                      ("residual_step_fp32_post_", "norms, residual"), ("linear_rows", "head"), ("residual_step_fp32_head", "head"), ("head_argmax", "head"), ("cards_step_argmax", "head")):
         if entry.startswith(start):
             return g

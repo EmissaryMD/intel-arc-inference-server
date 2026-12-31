@@ -39,7 +39,7 @@ A model is one folder, `src/model/<model>/`. It holds the settings file and what
 | `tensors.h` | the table of its weights |
 | `family.h`, `family.cc` | the `model::ModelFamily`: what the model is, its plan, its shares |
 | `share.h`, `sizes.h` | what one card holds, and the bytes of it |
-| `lists.h`, `lists.cc` | the table of its decode lists, as host arithmetic |
+| `lists.h`, `lists.cc` | the numbers of rows its decode kernels are built for, in groups; the table of lists for a number of requests is made of them (`src/mqb/berghain/lists.h`) |
 | `card.h`, `card.cc`, `record.cc` | the `model::FamilyCard`: the answers to the card engine, the launches of a list |
 | `prompt.h`, `prompt.cc`, `crossings.h` | the `mqb::prefill::PromptUnits`: the layers of a prompt chunk, and what crosses between the cards |
 | `chat.h`, `chat.cc`, `chat_muse.*`, `chat_output.*` | the chat format: the prompt's renderer, the parser of an answer |
@@ -82,9 +82,11 @@ The beginning of Muse Glimmer 1.5's:
 
   "drafters": [
     { "kind": "dflash2", "hidden": 6656, "heads": [32, 8, 128], "inter": 19968, "taps": [1, 13, 25, 37, 49], "block": 16,
-      "window": 2048, "vocab": 202048, "mask": 201818, "eps": 0.00001,
+      "linear_inputs": null, "window": 2048, "vocab": 202048, "mask": 201818, "eps": 0.00001,
       "repos": ["meta-models/Muse-Glimmer-1.5-30B-INT4-assistant"] }
   ],
+
+  "linear_inputs": "int8",
 
   "memory": {
     // Without it the plain step is 0.4 % slower on one card at 4k, 0.3 % at 32k
@@ -116,8 +118,17 @@ Two forms come back in many entries:
 | `media.audio` | the spectrum and the sizes of the sound encoder | for a model that hears | ranges; bands, channels, width, heads, taps and reach are what its kernels are compiled for |
 | `drafters` | the drafters with a checkpoint of their own, up to four | no | the kinds the plug-in takes; the shape its kernels are compiled for |
 | `experts` | how experts that do not fit the cards are served; absent: every expert lies on the cards, or the model has none | no | `ahead` and `host` are what the plug-in is built for |
+| `far_steps` | `from`: the position from which on a step reads its keys in the form for long chats, alone and beside others; `null`: one form at every position | yes | the plug-in reads it |
+| `short_head` | by split: a 2-bit copy of the output head finds the candidates of every id whose row no request reads; `several`: in the lists of several requests too, false: in a request's own alone; `null`: every id comes from the whole head | yes | the plug-in reads it |
+| `linear_inputs` | what a step hands the linears, by the activations they were trained on: `int8`, a row's codes under one scale; `null`: bf16 rows. A drafter's entry states its own | yes | the forms the plug-in's steps have; `null` at a drafter |
 | `memory.compression` | by split: `on`, whether the weights' card memory is asked for with the driver's compression | for each split | |
 | `prompt.int8` | the line a start with `--prefill-backend l0-int8` prints: `faster`, `copies` | no | |
+| `prompt.activation_in_product` | by split: `l0`, `l0_int8`, whether the feed-forward's first product of that prompt pass ends in the activation (`true`) or a launch behind it makes it (`false`) | for each split | the ends the plug-in's lists have |
+| `prompt.sum_in_product` | by split: `l0`, `l0_int8`, whether the product whose rows are added to another's ends in that sum; `null`: the plug-in has no such product | yes | the ends the plug-in's lists have |
+| `prompt.choice_rows` | by split: the rows of a chunk whose sparse attention chooses its positions at once, at most; the same bits at any number; `null`: no attention that chooses each row's positions | yes | the plug-in reads it |
+| `prompt.choice_tops` | by split: from how many `positions` and `rows` on a chunk's sparse attention finds each row's positions by the largest score of each eight; the same positions at any number; `null`: every score is read, or no such attention | yes | the plug-in reads it |
+| `prompt.laid_rows` | by split: from how many `rows` of a chunk on those of the routed experts are laid in the order of their sort; the same bits at any number; `null`: the experts' form has one way, or no routed experts | yes | the plug-in reads it |
+| `prompt.delta_blocks` | how many rows of a prompt go through a delta net's state in one block; `null`: one by one, or no such net | yes, `null` where none | the block its kernels are built for; `by_position` in every cut, with `multiple`, `grid` and `block` multiples of it |
 | `prompt.row_split` | by split: from how many rows of a chunk on each card computes its own run of the rows | yes, `{}` where none | the plug-in has lists that split; its grid |
 | `prompt.exchange` | by split: the chunks in flight, how a list waits for a crossing, the form of the partial sums | for each split of several cards | the plug-in's chunks in flight, distance, waits and forms |
 | `prompt.cut` | by split: how a prompt is cut into chunks and where its state is kept | for each split | the widest chunk, the runs a call, whether walks are joined |
@@ -125,7 +136,8 @@ Two forms come back in many entries:
 | `choices.plain_share` | by split: `share`, the part of its speed without drafts below which no request falls; 1: no request pays for the drafts of the others, lower: more text in total, 0: nothing is held | for each split | 0 to 1 |
 | `choices.draft_trees` | whether a request's drafts may branch | yes | the plug-in has lists that verify trees |
 | `prices` | by split: what a step, a draft pass and a prompt call take, in ms: the times the rounds are planned with until the server has timed its own | for each split | requests and kinds the plug-in takes; a time for each depth |
-| `sampling.presence` | the presence penalty of a sampled request that names none, with thinking off and on; `card`: whether the values are the model card's | no | |
+| `sampling.release` | for a release without a `generation_config.json`: the id that ends an answer (`end_id`) and what a request that names nothing is sampled with; `null`: the checkpoint's file says it | yes | |
+| `sampling.presence` | the presence penalty of a sampled request that names none, with thinking off and on; `card`: whether the values are the model card's; `null`: no penalty | yes | |
 
 The structs beside the reader say every field in a comment. The nested ones:
 
@@ -141,11 +153,16 @@ otherwise is refused at the start.
 | `taps` | the model's layers whose outputs it reads, rising | yes |
 | `block` | the rows it drafts at once, the newest token's among them | yes |
 | `window`, `window_at_most` | the positions a row attends to; whether a smaller window is run too | `window` |
+| `whole_layers` | its last layers that read the whole context, without rotary positions, where the others have a window; their rows lie on the pages of the model's K/V pool, which holds them when its `Taps` answer `position_rows()` | no, 0 |
+| `readout` | whether it reads what the block behind a tapped layer reads, behind its norm, not the layer's output | no |
+| `conv`, `picks` | the rows its convolutions reach over, the candidates it ranks for a row | no, 2 and 16 |
+| `linear_inputs` | the quantised activations it was trained on: `null`, no drafter's linears read any | yes |
 | `causal` | whether a row of the block attends to those before it alone | no |
 | `vocab` | the rows of the embedding it shares with the model | yes |
 | `mask` or `live` | the id of the rows to fill in, or the number of ids it is one of | exactly one of them |
 | `of_layers`, `rank`, `code`, `softcap`, `eps` | the layers it was trained over, its selector's rank, a code bridge's width, the cap of a pick's score, its norms' epsilon | no |
 | `repos` | the checkpoints a user can download, the preferred first: `--spec auto` takes the first one that is there | no |
+| `automatic` | whether `--spec auto` takes it; `false`: `--spec dflash` alone does | no, true |
 | `outdated` | releases with a newer replacement: `source`, `newer`, `repo`. The start names what replaces a drafter made from one | no |
 
 A drafter that is part of the model's own checkpoint has no entry: the plug-in hands it out ([Taps](#what-a-drafter-reads-taps)).
@@ -155,7 +172,9 @@ A drafter that is part of the model's own checkpoint has no entry: the plug-in h
 | Field | What it says |
 |---|---|
 | `lend` | the card memory that holds experts while nobody else uses it: `prompt` (the prompt pass's scratch), `requests` (the buffers of requests nobody uses), `pool` (the KV pool's pages not yet in use) |
-| `ahead` | the buffers a prompt's next layers are read into |
+| `ahead` | the places a prompt's next layers are read into, at least; a start takes more where its chunks stand further apart and they cost few experts |
+| `copy_from_rows`, `copy_from_chunks` | from so many prompt rows, and so many chunks in flight together, on the missing experts are copied to the card ahead of their layers; below, the card reads them in host memory |
+| `pieces_from_rows`, `copy_piece_mb` | from so many rows of a chunk on the copies run in pieces of that size between the crossings of the cards |
 | `host` | who computes the experts in host memory where `--host-experts` does not say it: `auto`, `gpu` or `cpu` |
 
 **`prompt.row_split`**: `l0` and `l0_int8`, a range of rows for each prompt pass (`min_rows`, `max_rows`, `max_chunks`,
@@ -173,6 +192,7 @@ A drafter that is part of the model's own checkpoint has no entry: the plug-in h
 | `rows` | how much of the scratch a chunk uses, by the rows the prompt has to read: `[{ "from": 0, "rows": 2048 }, ...]` | no: all of it |
 | `wide_l0_int8` | `rows` and `wider` of the int8 pass where it reads faster the wider its chunks are | no |
 | `joined` | whether a walk may hold more chunks than are in flight, each beginning beside the end of the one before | yes |
+| `by_position` | whether `multiple` counts from the prompt's position 0, or from a run's first row in the chunk | yes |
 | `runs` | the most prompts a call reads side by side | yes |
 | `block`, `grid`, `stride` | the rows between two points where the state is kept, the rows such a point is a multiple of, how far they are apart inside a long prompt | `block`, `grid` |
 | `slack`, `even`, `even_from` | the shape of the last chunks | no |
@@ -232,8 +252,8 @@ limits; the vocabulary and the trained context; the requests a card holds at onc
 answers the chat routes; the names of its own options; and a text that tells its `tokenizer.json` from another model's.
 
 `CopyAsk` is what a copy is asked to hold, the same for every card: the longest request, the requests at once, the pool's
-pages, the KV form, the prompt pass and its chunk's rows (as the user asks, else as the settings say), the drafter with the layers it taps and the most drafts a step
-verifies, `deterministic`, image input, the folder of `--weights-cache`, and the model's own options. `check_ask`
+pages, the KV form, the prompt pass and its chunk's rows (as the user asks, else as the settings say), the drafter with the layers it taps, the most drafts a step
+verifies and the most rows of a step it takes in this build (no list of the model has more), `deterministic`, image input, the folder of `--weights-cache`, and the model's own options. `check_ask`
 (`src/model/ask_check.h`) refuses what no copy of the model is; the plug-in refuses the rest by name.
 
 `plan()` and the share must agree: the memory a share reports is what it allocates.
@@ -265,7 +285,7 @@ A `ListRow` says:
 - `from` / `upto`, the positions it is taken at, where the kernels change with depth;
 - `exact`, whether a row's bits are those of the one-row step. A list that is not is left out under `--deterministic`;
 - `bound`, whether its launches are bound to the buffers of particular requests, and how many such recordings are kept;
-- `whole`, `paged`, `logits`, `variants`, `grouped`, `at_start`, `run`, `kept`, described in the header.
+- `whole`, `paged`, `logits`, `both`, `variants`, `grouped`, `at_start`, `run`, `kept`, described in the header.
 
 The number of requests at once is data of these rows. A plug-in states every list with the requests it is for and leaves out
 those a copy cannot fill (`ListRow::held_by`); a buffer's size comes from the widest row of the table (`most_rows`). Where a
@@ -304,12 +324,10 @@ behind a branch.
 | Question | Answer |
 |---|---|
 | `state_pieces(request, pos, load, snapshot, out)` | the state of a request as pieces of card memory |
-| `kv_pieces(begin, end, pages, load, out)` | its KV rows on its pages |
-| `page_pieces(page, rows, out)` | the rows of one page in every KV tensor, which the pool zeroes and copies |
+| `kv_tensors()` | the tensors on the pool's pages: where each lies, its bytes a position, what of a row this card holds, and whether a row needs the next id (`behind`: a drafting layer's, which the next call writes). The card engine copies a conversation's rows and a page from them |
 | `saved(...)`, `restored(...)` | what the host does to the stored image, or beside the card's state, once the copies have ended |
-| `state_bytes()`, `kv_row_bytes()` | the size of a state's image and of one position's rows |
+| `state_bytes()` | the size of a state's image |
 | `kv_key()` | what a stored conversation's rows must agree on with the copy that takes it up |
-| `kv_behind()` | the rows before a request's position that its step writes KV for |
 | `placed(request, pos, pending)` | writes the model's words for where a request now stands |
 | `media(request, rows)` | takes a request's image rows. Default: none |
 
@@ -333,18 +351,28 @@ chunk's commands that ends where rows cross between cards, or where the chunk en
 | Question | Answer |
 |---|---|
 | `room(pass)` | what the card's prompt scratch holds |
-| `begin(plan, runs)` | the host's work before a call: ids and positions staged, state named |
-| `units(chunk)` | what is true of each unit of a chunk on several cards (`Unit` in `src/mqb/prefill/order.h`): its work, the bytes that cross behind it, the state it reads and leaves, the scratch it writes and keeps, the experts it reads ahead. XMXCaesar works out the order of the chunks in flight from it. Default: one unit |
+| `begin(plan, runs)` | the host's work before a call: positions and words staged, state named |
+| `units(chunk)` | what is true of each unit of a chunk on several cards (`Unit` in `src/mqb/prefill/order.h`): its work, the bytes that cross behind it, the state it reads and leaves, the scratch it writes and keeps, which layer of experts it computes, the card that computes it alone where not every card has a share, whether it waits for the rows that crossed in front of it. XMXCaesar works out the order of the chunks in flight from it. Default: one unit |
+| `copies_ahead(plan, walk)` | into how many places this card copies experts ahead of the walk's chunks (`Experts::copies_ahead`), each a layer's, or 0; the chunks stand no further apart than the card with the fewest places allows |
 | `unit(chunk, unit, at)` | appends the chunk's next unit to the card's prompt list; false when it was the last |
 | `end(plan, rows)` | the host's work after the call: where each request stands |
 | `head(request)` | the launches of the output head for a request whose prompt ended |
 | `dropped()` | releases what `begin` staged when a call failed |
 
-Inside a unit the model records whatever lies inside the chunk: image rows over the embedding, the state at a snapshot
-point, the hidden rows a drafter reads. The other calls have defaults and are for models that need them: the crossings
-between cards (`crossings`, `buffer`), a chunk's
-last commands (`tails`, `tail`), the host's work between chunks and walks (`recorded`, `landed`, `walked`,
-`staged`, `image`), and rows handed back to the caller (`read`).
+A chunk says where its ids and the rows of its files (pictures, sound) lie in host memory (`Chunk::ids`, `Chunk::files`):
+the platform has staged them.
+
+Inside a unit the model records whatever lies inside the chunk: the files' rows over the embedding (`files_over`), the state
+at a snapshot point, the hidden rows a drafter reads. Where that copy goes to host memory, `mqb::prefill::StateImages` says
+which image a point has; the model states a state's bytes and the images of a walk. The other calls have defaults and are for
+models that need them: the crossings between cards (`crossings`, `buffer`), a chunk's last commands (`tails`, `tail`), the host's work between walks (`walked`), where rows and states lie that others read
+(`staged`, `image`), and rows handed back to the caller (`read`).
+
+A model whose prompt reads rows out of a table on a drive answers `host_rows` with a source
+(`HostSource` in `src/mqb/prefill/host_rows.h`): which rows a position names, and a reader for them. When they are read, how
+far ahead of the cards, where they lie and when a failed read ends the call is the platform's; a part of a chunk says where
+its rows will be, and the unit that reads them waits for them on the device (`arrive`). Example:
+`src/model/flash_next/prompt_rows.cc`
 
 A model says nothing about other chunks: `units` states facts, and `unit` records its launches whatever stands between two
 of them. Where a unit takes less time than its rows take to cross, the model can name a place to cut its long units
@@ -410,7 +438,8 @@ A mixture-of-experts model whose experts do not all fit the cards uses `mqb::exp
 describes each layer's experts as data (`Part`: their blocks' bytes, where they lie in host memory, the table the lists read
 an expert's address from) and gives the budget its plan has left. The component chooses which experts lie on which card
 (`tier.h`), reads the others ahead of a prompt's chunks (`ahead.h`), lends idle card memory to them (`lend.h`) and has the
-CPU compute them during a step (`host.h`). A model whose experts the CPU computes brings one function for its form of an
+CPU compute them during a step (`host.h`). Of a prompt call the plug-in tells it the plan and asks for each chunk what it
+reads ahead (`Experts::copies_ahead`, `begin`, `reads`, `end`): the settings and the plan decide it (`prompt_reads.h`). A model whose experts the CPU computes brings one function for its form of an
 expert, which gives the card's bits (`src/model/flash_next/cpu_expert.cc`).
 
 The launches are `mqb::blocks::ExpertLayer` (`src/mqb/blocks/expert_layer.h`), the same for every model. It reads the ids at

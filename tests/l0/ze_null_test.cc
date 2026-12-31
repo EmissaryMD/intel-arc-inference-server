@@ -140,7 +140,7 @@ void order(l0::Context& c) {
 
 int main() {
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens: a machine's card lock is not asked for
-  setenv("B70_NULL_ANSWERS", "step/3:0.0@0=0.0+0.1;step/3:0.2@3=7;step:0.3=7", 1);
+  setenv("B70_NULL_ANSWERS", "step/3:0.0@0=0.0+0.1;step/3:0.2@3=7;step:0.3=7;step/3:0.8@2?0.9=7", 1);
   ze_null::cards(2);
   CHECK_EQ(l0::Context::gpu_count(), 2u);
   l0::Context c0(0);
@@ -205,8 +205,11 @@ int main() {
   control.as<uint32_t>()[0] = 5;
   q.execute(list, &f);
   f.wait();
+  CHECK_EQ(control.as<uint32_t>()[8], 0u);   // an answer that asks for a word: 0 now, not at the next submission
+  control.as<uint32_t>()[9] = 1;
   q.execute(list, &f);
   f.wait();
+  CHECK_EQ(control.as<uint32_t>()[8], 7u);
   CHECK_EQ(control.as<uint32_t>()[0], 5 + 2 * word);
   CHECK_EQ(control.as<uint32_t>()[2], 0u);   // asks for more than 3 groups: the list launches 3
   CHECK_EQ(control.as<uint32_t>()[3], 0u);   // the entry's answer by its number of arguments goes first

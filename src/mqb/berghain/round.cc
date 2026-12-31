@@ -382,13 +382,11 @@ bool Round::decode(std::span<const Writing> writing, Planner::Mode mode, bool he
   const auto waits = [&](const SourceFacts& f) {
     return f.held_passes != 0 && s.requests >= f.behind_least && s.requests <= f.behind_most;
   };
-  if (!parted_ && mode == Planner::Mode::Draft && std::ranges::any_of(book_.sources(), waits)) {
+  if (!parted_ && mode == Planner::Mode::Draft && !planner_.plain_next(s) &&
+      std::ranges::any_of(book_.sources(), waits)) {
     const std::span<const Planner::Asker> then = askers(writing, true);
-    const std::vector<uint32_t> one(then.size(), 1);
-    std::vector<uint32_t> room;
-    for (const Planner::Asker& a : then) room.push_back(a.room);
     Planner::Ask next;
-    if (book_.list(s, false, one, room).list >= 0) next = planner_.ask(then, s, drafters_);
+    if (planner_.steps(then, s)) next = planner_.ask(then, s, drafters_);
     if (next.source >= 0) {
       const SourceFacts& f = book_.sources()[size_t(next.source)];
       if (waits(f) && next.passes.size() <= f.held_passes && drafters_.draft_behind(uint32_t(next.source), next.asks))

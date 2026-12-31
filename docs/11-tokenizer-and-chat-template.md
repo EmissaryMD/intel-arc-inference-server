@@ -50,6 +50,7 @@ The CMake option `B70_TOKENIZER` controls the component: `AUTO` (the default) bu
 | Qwen4-35B-A3B | the release's own encoder, in code | `reasoning_effort` (`xhigh`, `high`, `low`, `off`), `enable_thinking`, `preserve_thinking` |
 | Inkling 2 Mini | the checkpoint's Jinja template | `reasoning_effort` (a name, or a number from 0 to 0.99), `enable_thinking` |
 | Muse Glimmer 1.5 | the release's template, in code | `reasoning_effort` (`low`, `medium`, `high`, `xhigh`), `enable_thinking`, `current_date` |
+| Mistral 5 Nano | the release's own encoder, in code | `reasoning_effort` (`low`, `high`, `max`), `enable_thinking` |
 
 Options are sent in `chat_template_kwargs`; `reasoning_effort` is also read from the top level of the request. A value a
 model does not take is refused with a 400.
@@ -84,6 +85,7 @@ them in OpenAI's or Anthropic's form:
 | Qwen models | XML: `<tool_call>`, `<function=NAME>`, `<parameter=NAME>` |
 | Inkling 2 Mini | a block with the tool's name and a JSON object |
 | Muse Glimmer 1.5 | a message to the tool: `<atem:function_calls>`, `<atem:invoke name="NAME">`, `<atem:parameter name="NAME">` |
+| Mistral 5 Nano | `[TOOL_CALLS]NAME[ARGS]` and a JSON object |
 
 `tool_choice` `required` or a named tool makes the server open the call itself, after the reasoning. Muse Glimmer 1.5
 is the exception under `required` with several tools: its call is a message to the tool, which the model has to name,

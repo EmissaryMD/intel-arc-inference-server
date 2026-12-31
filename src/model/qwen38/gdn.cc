@@ -25,12 +25,10 @@
 
 namespace model::q38 {
 using namespace mqb::prefill;
-namespace {
-// A card of two: 8 / 24 heads.
 bool half_heads(const model::ModelDesc& d) {
   return d.gdn_k_heads * 2 == kernels::kRefGdnKHeads && d.gdn_v_heads * 2 == kernels::kRefGdnVHeads;
 }
-
+namespace {
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("gdn_calls: " + what);
 }

@@ -26,17 +26,30 @@ enum class HostMode {
   Cpu [[=common::Name("cpu", "computed on the CPU")]],
 };
 
-// The buffers a prompt's next layers are read into (mqb/experts/ahead.h).
+// The most rows of a step the CPU computes experts for (mqb/experts/host.h); the card reads those of a wider one over PCIe.
+inline constexpr uint32_t kHostRows = 16;
+constexpr bool host_takes(uint32_t rows) { return rows >= 1 && rows <= kHostRows; }
+
+// The places a prompt's next layers are read into, each for a layer's experts (mqb/experts/ahead.h): at least. The chunks
+// in flight stand no further apart than so many layers of experts.
 inline constexpr uint32_t kAheadBuffers = 2;
+// ... and at most. Two chunks whose sparse attentions lie whole on one card each stand five layers of experts apart in their
+// fastest order, on two cards and on four and however deep they are (mqb/prefill/order.h): more places change nothing.
+inline constexpr uint32_t kAheadPlaces = 5;
 
 struct Settings {
   [[=model::Rule{}]] common::jsonc::List<Memory, 3> lend;
-  [[=model::Rule{}]] uint32_t ahead;    // the buffers of the read ahead
+  [[=model::Rule{}]] uint32_t ahead;    // the least places of the read ahead
   [[=model::Rule{}]] HostMode host;     // where no flag says it
-  // from so many prompt rows on a chunk (one card) or the chunks in flight together (several) copy the experts they
+  // from so many prompt rows on a chunk by itself or the chunks in flight together copy the experts they
   // miss to the card ahead of their layers; below it the card reads them in host memory
   [[=model::Free{}]] uint32_t copy_from_rows;
-  // how much of a layer's experts is copied between two crossings of the cards, MiB
+  // ... and, where chunks are in flight together, from so many of them on
+  [[=model::Rule{}, =common::jsonc::Range{1, 64}]] uint32_t copy_from_chunks;
+  // the copies run in pieces between the crossings of the cards, on the copy engine both take, from so many rows of a
+  // walk's first chunk on, and wherever the cards split a chunk's rows; below, beside the crossings
+  [[=model::Free{}]] uint32_t pieces_from_rows;
+  // a piece: how much of a layer's experts is copied between two crossings, MiB
   [[=model::Rule{}, =common::jsonc::Range{1, 1024}]] uint32_t copy_piece_mb;
   constexpr bool lends(Memory m) const {
     for (const Memory x : lend)
@@ -53,7 +66,7 @@ struct Settings {
 
 // What a plug-in is built for.
 struct Built {
-  uint32_t ahead = 0;   // the buffers of its read ahead; 0: its experts all lie on the cards
+  uint32_t ahead = 0;   // the least places of its read ahead; 0: its experts all lie on the cards
   bool cpu = false;     // the CPU computes experts of its form (mqb/experts/cpu)
 };
 // The first field of `s` that asks for what the plug-in is not built for, or "".

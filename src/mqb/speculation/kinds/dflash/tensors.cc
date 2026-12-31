@@ -63,8 +63,11 @@ template <const auto& ways>
 constexpr std::array kSelector = std::to_array<ModelLine>({
     {.to = &Weights::sel_proj, .from = "candidate_selector.hidden_projection", .ways = ways,
      .dims = [](const Of& o) { return Sizes{.K = o.d->hidden, .N = {o.d->sel_rank}}; }},
-    {.to = &Weights::pred, .from = "candidate_selector.predecessor_codebook", .ways = kRaw, .dims = kBook},
-    {.to = &Weights::succ, .from = "candidate_selector.successor_codebook", .ways = kRaw, .dims = kBook},
+});
+template <mqb::loader::Place place>
+constexpr std::array kCodebooks = std::to_array<ModelLine>({
+    {.to = &Weights::pred, .from = "candidate_selector.predecessor_codebook", .ways = kRaw, .dims = kBook, .place = place},
+    {.to = &Weights::succ, .from = "candidate_selector.successor_codebook", .ways = kRaw, .dims = kBook, .place = place},
 });
 
 constexpr std::array kLayer = std::to_array<LayerLine>({
@@ -115,7 +118,10 @@ void add(mqb::loader::Table& t, Weights& w, Of of, const Holds& holds) {
     t.add(w, kFc<ways>, of);
     for (uint32_t l = 0; l < of.d->layers; ++l) of.layer = l, t.add(w.layers[l], kLinears<ways, conv>, of, l);
   }
-  if (holds.selector && of.d->v2()) t.add(w, kSelector<conv>, of);
+  if (!holds.selector || !of.d->v2()) return;
+  t.add(w, kSelector<conv>, of);
+  if (holds.walks) t.add(w, kCodebooks<mqb::loader::Place::Card>, of);
+  else t.add(w, kCodebooks<mqb::loader::Place::Host>, of);
 }
 }  // namespace
 
@@ -141,6 +147,7 @@ mqb::loader::Table table_of(Weights& w, const DFlashDesc& d, const Holds& holds,
     case Packing::Int8: add<kInt8, kInt8>(t, w, of, holds); break;
     case Packing::Int4: add<kInt4, kInt4>(t, w, of, holds); break;
     case Packing::Fq4: add<kFq4, kTurned>(t, w, of, holds); break;
+    case Packing::Bf16: add<kBf16, kBf16>(t, w, of, holds); break;
   }
   t.close();
   return t;

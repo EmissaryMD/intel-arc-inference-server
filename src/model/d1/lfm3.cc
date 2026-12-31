@@ -4,14 +4,12 @@
 #include <stdexcept>
 
 #include "common/bf16.h"
+#include "mqb/loader/config_check.h"
 
 namespace model {
 namespace {
 
-[[noreturn]] void bad(const std::string& what) {
-  throw std::runtime_error("config.json: " + what + " - the LFM3 engine (model/d1/lfm3.h) is written for the text model "
-                           "of d1-2B and d1-Omni-2B");
-}
+constexpr mqb::loader::ConfigCheck bad("the LFM3 engine", "model/d1/lfm3.h");
 
 double num(const common::json::Value& c, const char* key) {
   const common::json::Value* v = c.find(key);
@@ -59,23 +57,14 @@ Lfm3Desc lfm3_desc(const common::json::Value& config) {
   if (const common::json::Value* v = c.find("conv_bias"); v && (!v->is_bool() || v->boolean()))
     bad("'conv_bias' is not false");
   const uint32_t n = uint32_t(num(c, "num_hidden_layers"));
-  const common::json::Value* lt = c.find("layer_types");
-  if (!lt || !lt->is_array() || lt->arr().size() != n) bad("'layer_types' is not a list of num_hidden_layers entries");
   d.layers = n;
-  for (const common::json::Value& v : lt->arr()) {
-    const std::string s = v.is_string() ? v.str() : "";
-    if (s == "conv") d.kinds.push_back(Lfm3Layer::Conv);
-    else if (s == "full_attention") d.kinds.push_back(Lfm3Layer::Full);
-    else if (s == "sliding_attention") d.kinds.push_back(Lfm3Layer::Sliding);
-    else bad("'layer_types' holds '" + s + "'");
-  }
+  d.kinds = mqb::loader::layer_kinds(c.find("layer_types"), "layer_types", n, kLfm3LayerNames, bad);
   const common::json::Value* rp = c.find("rope_parameters");
   if (!rp || !rp->is_object()) bad("'rope_parameters' is missing");
   for (const char* kind : {"full_attention", "sliding_attention"}) {
     const common::json::Value* p = rp->find(kind);
     if (!p || !p->is_object()) bad(std::string("'rope_parameters.") + kind + "' is missing");
-    if (const common::json::Value* t = p->find("rope_type"); t && (!t->is_string() || t->str() != "default"))
-      bad(std::string("'rope_parameters.") + kind + ".rope_type' is not 'default'");
+    bad.default_rope(*p, std::string("rope_parameters.") + kind);
     const bool full = std::string(kind) == "full_attention";
     want(*p, "rope_theta", full ? d.full_theta : d.sliding_theta);
     const common::json::Value* pf = p->find("partial_rotary_factor");

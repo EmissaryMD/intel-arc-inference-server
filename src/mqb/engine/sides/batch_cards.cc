@@ -21,6 +21,7 @@ void BatchCards::lists() {
   facts_.lists.clear();
   table_.clear();
   ids_only_.clear();
+  both_.clear();
   const std::span<const model::ListRow> table = c_.card(0).table();
   const auto named = [&](const model::ListRow& t) {
     // a list for more requests than the copy holds: bound to the requests of its deal, or stepping no fewer
@@ -28,10 +29,12 @@ void BatchCards::lists() {
     return (t.role == model::ListRole::Step || t.role == model::ListRole::Tree) && (!deterministic_ || t.exact) &&
            c_.card(0).drafts_on(uint32_t(&t - table.data()));
   };
-  // The same list in a form that leaves ids alone and keeps no logits: not a list of its own for the rounds, it is
-  // the one a step takes where no request reads its rows.
+  // The same list in a form that leaves ids alone and keeps no logits, and in one that has both (ListRow::both): no lists
+  // of their own for the rounds, they are what a step takes where no request reads its rows, or only some do.
   // A row's bits do not depend on its list where every list a step may take computes the plain step's: the rounds
   // then learn their times from the calls.
+  far_ = 0;
+  for (const model::ListRow& t : table) far_ = std::max(far_, t.far);
   facts_.rows_free = std::ranges::all_of(table, [&](const model::ListRow& t) { return !named(t) || t.exact; });
   const auto twin = [](const model::ListRow& a, const model::ListRow& b) {
     return a.role == b.role && a.rows == b.rows && a.least == b.least && a.most == b.most && a.from == b.from &&
@@ -40,11 +43,16 @@ void BatchCards::lists() {
   for (uint32_t i = 0; i < table.size(); ++i) {
     const model::ListRow& t = table[i];
     if (!named(t)) continue;
-    if (!t.logits && std::ranges::any_of(table, [&](const model::ListRow& o) { return o.logits && named(o) && twin(o, t); }))
+    if ((!t.logits || t.both) && std::ranges::any_of(table, [&](const model::ListRow& o) {
+          return o.logits && !o.both && named(o) && twin(o, t);
+        }))
       continue;
-    uint32_t ids_only = i;
-    for (uint32_t j = 0; t.logits && j < table.size(); ++j)
-      if (!table[j].logits && named(table[j]) && twin(t, table[j])) ids_only = j;
+    uint32_t ids_only = i, both = i;
+    for (uint32_t j = 0; t.logits && j < table.size(); ++j) {
+      if (!named(table[j]) || !twin(t, table[j])) continue;
+      if (!table[j].logits) ids_only = j;
+      if (table[j].both) both = j;
+    }
     berghain::ListFacts f;
     f.rows = t.rows;
     f.trees = t.role == model::ListRole::Tree;
@@ -61,6 +69,7 @@ void BatchCards::lists() {
     facts_.lists.push_back(std::move(f));
     table_.push_back(i);
     ids_only_.push_back(ids_only);
+    both_.push_back(both);
   }
 }
 
@@ -69,7 +78,8 @@ uint32_t BatchCards::room(berghain::Request r) const {
   // next row, the free ones
   const uint32_t at = c_.pos(r);
   const uint64_t held = uint64_t(c_.pool().held(r)) * mnemosyne::kKvPage;
-  const uint64_t most = std::min<uint64_t>(max_len_, held > at ? held : c_.pool().room(r));
+  uint64_t most = std::min<uint64_t>(max_len_, held > at ? held : c_.pool().room(r));
+  if (at < far_) most = std::min<uint64_t>(most, far_);   // a run stands on one side of where the rows' form changes
   return most > at ? uint32_t(most - at) : 0;
 }
 
@@ -78,9 +88,11 @@ std::span<const uint32_t> BatchCards::verify(uint32_t list, std::span<const berg
   if (list >= table_.size()) throw std::logic_error("mqb: the copy has no list " + std::to_string(list));
   runs_.clear();
   for (const berghain::Run& r : runs) runs_.push_back({r.request, r.ids, r.parent});
+  if (facts_.lists[list].deal.empty())   // the runs before that point come first (ListRow::far)
+    std::ranges::stable_partition(runs_, [&](const Run& r) { return c_.pos(r.request) < far_; });
   best_ = {};
-  // where no request reads its rows, the form that leaves ids alone
-  const uint32_t row = rows_of.empty() ? ids_only_[list] : table_[list];
+  // where no request reads its rows, the form that leaves ids alone; where only some do, the one that has both
+  const uint32_t row = rows_of.empty() ? ids_only_[list] : rows_of.size() < runs.size() ? both_[list] : table_[list];
   const std::span<const uint32_t> ids = c_.step(row, runs_, !rows_of.empty());
   if (!rows_of.empty()) best_ = c_.best();
   // the runs' own rows: a run that takes a whole share of its list has further ones behind them

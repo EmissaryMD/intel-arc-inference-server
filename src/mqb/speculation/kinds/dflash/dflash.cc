@@ -1,5 +1,6 @@
 #include "mqb/speculation/kinds/dflash/dflash.h"
 
+#include <algorithm>
 #include <format>
 #include <optional>
 #include <stdexcept>
@@ -88,6 +89,12 @@ uint32_t DFlashDesc::max_window() const {
   uint32_t m = 0;
   for (uint32_t w : window) m = w > m ? w : m;
   return m;
+}
+
+uint32_t DFlashDesc::ring_layers() const {
+  uint32_t n = 0;
+  while (n < window.size() && window[n] != 0) ++n;
+  return std::all_of(window.begin() + n, window.end(), [](uint32_t w) { return w == 0; }) ? n : 0;
 }
 
 namespace {

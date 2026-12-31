@@ -1,5 +1,5 @@
 #pragma once
-// Mistral 5 Nano Preview (mistralai/NemoChonk-Nano-95B-A7B-Preview) as data: the text model and its drafting layer, read
+// Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview) as data: the text model and its drafting layer, read
 // from the release's params.json. Every size is the file's, so another model of the architecture is another
 // descriptor; the forms the engine computes are held to it, and a key that asks for another one is refused by name.
 //
@@ -84,7 +84,7 @@ struct Mistral5Desc {
 std::vector<Block> blocks_of(std::string_view pattern);
 // params.json -> the descriptor. Throws naming the key that is missing or asks for a form the engine does not compute.
 Mistral5Desc mistral5_desc(const common::json::Value& params);
-// Mistral 5 Nano Preview, for what a start asks before it has read the files.
+// Mistral 5 Nano, for what a start asks before it has read the files.
 const Mistral5Desc& nano();
 
 }  // namespace model::mistral5

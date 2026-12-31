@@ -30,9 +30,21 @@ std::vector<ListWords> DraftHead::words(const mqb::speculation::StepList& list) 
 }
 
 // (the kernels are the card's, which outlives every list)
-std::shared_ptr<void> DraftHead::record(const mqb::speculation::StepList& list, l0::CmdList& into) {
-  record_draft(card_, list, into);
+std::shared_ptr<void> DraftHead::layer(const mqb::speculation::StepList& list, l0::CmdList& into) {
+  record_draft(card_, list, DraftHalf::Layer, into);
   return nullptr;
+}
+std::shared_ptr<void> DraftHead::head(const mqb::speculation::StepList& list, l0::CmdList& into) {
+  record_draft(card_, list, DraftHalf::Head, into);
+  return nullptr;
+}
+
+// The step's normed rows, as the head's share of every card reads them.
+DraftHead::Handed DraftHead::handed(const mqb::speculation::StepList& list) const {
+  if (card_.cards() == 1) return {};
+  const CardSeat::Landing& l = card_.landing(card_.crossings().head_at());
+  const Qwen4ExpBuffers& b = list.rows == 1 ? card_.request(list.requests[0]).buffers : card_.stage(kWideRows);
+  return {.rows = b.x.ptr(), .bytes = size_t(list.rows) * card_.desc().hidden * 2, .out = l.out, .in = l.in.back(), .event = card_.event(0)};
 }
 
 void DraftHead::set(const mqb::speculation::StepList& list, std::span<const Row> table) {

@@ -3,16 +3,19 @@
 // the form for up to 8 rows and the one for more).
 //
 //   - Row counts: a row's output bits are the same alone (one row, the plain step's launch) and as any row of a list of
-//     2, 3, 4, 5, 8, 9, 13 and 16 rows, so also the same in the two binaries of a shape; of 17, 24, 31 and 32 rows too
-//     where the 32-row binary exists.
+//     2 to 9, 11, 13, 14 and 16 rows, so also the same in the two binaries of a shape; of 17, 20, 23, 24, 28, 31 and 32
+//     rows too where the 32-row binary exists.
+//   - A window of the columns (n_off, ld_n): the second half of a linear's columns alone has the bits of the whole launch.
 //   - The format: every row against a host reference in double over the trained bf16 weights (common/fq4.h
 //     Fq4Packed::bf16_at, w = bf16((q + offset) x scale)) and the qat recipe's activations (act_int8 /
 //     act_int8_value). Bound: 1e-4 of the row's sum of |w x| (fp32 accumulation over up to 19,968 k). Wide outputs are
 //     referenced on a subset of columns that reaches every sub-group lane.
 //
-// --time: each shape's launch at 16, 24 and 32 rows, where the 32-row binary exists.
+// --time: each shape's launch at 8 and 16 rows, and at 24 and 32 where the 32-row binary exists.
 //
-// The weights are a random packed fractional_q4 linear packed by the loader.
+// The weights are a random packed fractional_q4 linear packed by the loader. Beside the scales and offsets a trained
+// linear has (all above 0, all from -15 to 0), a few groups have an offset of 0, one next to 0 or above it, or a scale of 0
+// or below it; --time leaves those out.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -49,7 +52,8 @@ struct Src {
   common::Fq4Packed view() const { return {K, N, codes.data(), scale.data(), offset.data()}; }
 };
 
-Src random_src(uint32_t K, uint32_t N, uint32_t seed) {
+// `odd`: with the few groups no trained linear has.
+Src random_src(uint32_t K, uint32_t N, uint32_t seed, bool odd) {
   Src s{K, N, std::vector<uint8_t>(size_t(N) * K / 2), {}, {}};
   std::mt19937_64 rng(seed);
   for (size_t i = 0; i < s.codes.size(); i += 8) {
@@ -63,6 +67,11 @@ Src random_src(uint32_t K, uint32_t N, uint32_t seed) {
     s.scale[i] = common::f32_to_f16_rne(sc(rng));
     s.offset[i] = common::f32_to_f16_rne(of(rng));
   }
+  if (!odd) return s;
+  constexpr float kOffsets[] = {0.0f, -0.0f, 0x1p-24f, -0x1p-24f, 0x1.8p-12f, -0x1.ffcp-11f, 0x1p-10f, -0x1.004p-10f, 7.5f};
+  constexpr float kScales[] = {0.0f, -0.0f, -5e-3f, 0x1p-24f};
+  for (size_t i = 0; i < s.offset.size(); i += 97) s.offset[i] = common::f32_to_f16_rne(kOffsets[i / 97 % std::size(kOffsets)]);
+  for (size_t i = 50; i < s.scale.size(); i += 389) s.scale[i] = common::f32_to_f16_rne(kScales[i / 389 % std::size(kScales)]);
   return s;
 }
 
@@ -105,7 +114,7 @@ int main(int argc, char** argv) {
   size_t bad = 0;
   std::printf("%-22s %6s %7s %14s %14s\n", "linear", "K", "N", "rows differing", "max err/bound");
   for (const Shape& sh : shapes) {
-    const Src src = random_src(sh.K, sh.N, sh.K * 7919u + sh.N);
+    const Src src = random_src(sh.K, sh.N, sh.K * 7919u + sh.N, !timing);
     const std::vector<uint16_t> x = act_rows(sh.K);
     const PackedFq4 lin = packed_fq4(src.view());
     l0::Mem wb(ctx, l0::MemKind::Device, lin.codes.size() * 4), sb(ctx, l0::MemKind::Device, lin.scale.size() * 2),
@@ -124,8 +133,9 @@ int main(int argc, char** argv) {
     const bool paired = !sh.ks3 && sh.N != 4352 && sh.N != 19968 && sh.N != 101024 && std::filesystem::exists(pairs);
     if (paired) mod32.emplace(ctx, pairs);
     double us = 0;   // the last launch
-    // rows [r0, r0 + M) of x as a list of M rows, in the binary the engine takes at M
-    auto run = [&](uint32_t r0, uint32_t M) {
+    // rows [r0, r0 + M) of x as a list of M rows, in the binary the engine takes at M; the columns from n0 on
+    auto run = [&](uint32_t r0, uint32_t M, uint32_t n0 = 0) {
+      const uint32_t N = sh.N - n0;
       imm.copy(xb.ptr(), x.data() + size_t(r0) * sh.K, size_t(M) * sh.K * 2);
       imm.fill(cb.ptr(), 0u, size_t(kRows) * sh.N * 4);
       l0::Kernel k = (M <= 8 ? mod8 : M <= 16 ? mod16 : *mod32).kernel("linear_rows_int4_offset");
@@ -137,30 +147,31 @@ int main(int argc, char** argv) {
       k.arg_ptr(4, cb.ptr());
       k.arg(5, M);
       k.arg(6, sh.K);
-      k.arg(7, sh.N);
-      k.arg(8, 0u);
+      k.arg(7, N);
+      k.arg(8, n0);
       k.arg(9, sh.N);
       l0::CmdList list = l0::CmdList::regular(ctx);
-      list.launch(k, sh.N / (paired && M > 16 ? 32 : 16), 1, 1);
+      list.launch(k, N / (paired && M > 16 ? 32 : 16), 1, 1);
       list.close();
       const auto t0 = std::chrono::steady_clock::now();
       q.execute(list, &fence);
       fence.wait();
       us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-      std::vector<float> out(size_t(M) * sh.N);
+      std::vector<float> out(size_t(M) * N);
       imm.copy(out.data(), cb.ptr(), out.size() * 4);
       return out;
     };
     if (timing) {
-      const uint32_t sizes[] = {16, 24, 32};
-      std::vector<double> t[3];
+      const uint32_t sizes[] = {8, 16, 24, 32};
+      const int counts = mod32 ? 4 : 2;
+      std::vector<double> t[4];
       for (int i = 0; i < 25; ++i)
-        for (int j = 0; j < (mod32 ? 3 : 1); ++j) {
+        for (int j = 0; j < counts; ++j) {
           (void)run(0, sizes[j]);
           if (i >= 4) t[j].push_back(us);
         }
       std::printf("%-22s %6u %7u", sh.name, sh.K, sh.N);
-      for (int j = 0; j < (mod32 ? 3 : 1); ++j) {
+      for (int j = 0; j < counts; ++j) {
         std::ranges::sort(t[j]);
         std::printf("   %u rows %8.1f us", sizes[j], t[j][t[j].size() / 2]);
       }
@@ -174,7 +185,7 @@ int main(int argc, char** argv) {
       std::copy(o.begin(), o.end(), one.begin() + size_t(r) * sh.N);
     }
     size_t rows_bad = 0;
-    for (const uint32_t M : {2u, 3u, 4u, 5u, 8u, 9u, 13u, 16u, 17u, 24u, 31u, 32u}) {
+    for (const uint32_t M : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 13u, 14u, 16u, 17u, 20u, 23u, 24u, 28u, 31u, 32u}) {
       if (M > 16 && !mod32) break;
       // the list's first row is row kRows - M, so a row sits at another place in every list size
       const uint32_t r0 = kRows - M;
@@ -183,6 +194,18 @@ int main(int argc, char** argv) {
         if (std::memcmp(o.data() + size_t(r) * sh.N, one.data() + size_t(r0 + r) * sh.N, size_t(sh.N) * 4) != 0) {
           if (rows_bad++ < 5)
             std::fprintf(stderr, "%s: row %u of a %u-row list differs from the row alone\n", sh.name, r, M);
+        }
+      }
+    }
+    // the second half of the columns alone
+    for (const uint32_t M : {1u, 8u, 16u, 32u}) {
+      if (M > 16 && !mod32) break;
+      const uint32_t n0 = sh.N / 2, N = sh.N - n0;
+      const std::vector<float> o = run(0, M, n0);
+      for (uint32_t r = 0; r < M; ++r) {
+        if (std::memcmp(o.data() + size_t(r) * N, one.data() + size_t(r) * sh.N + n0, size_t(N) * 4) != 0) {
+          if (rows_bad++ < 5)
+            std::fprintf(stderr, "%s: row %u of a %u-row list differs over the columns from %u on\n", sh.name, r, M, n0);
         }
       }
     }

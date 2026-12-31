@@ -55,15 +55,13 @@ int main(int argc, char** argv) {
   std::set<std::string> want;
   for (const kernels::linear::SmallMTuning& t : kernels::linear::kSmallMTuning)
     for (unsigned M : kernels::linear::gemm_sm_built_m(t)) want.insert(kernels::linear::gemm_sm_variant(M, t));
-  // the head's gated builds (head/gate.h) at the verify lists' M 2..8 - the full int8 head (gate 1), the 2-bit
-  // candidate pass and the exact rescore of its candidates (gate 2) - beside the plain builds above.
+  // the head's gated builds (head/gate.h) at M 2..8 - the 2-bit candidate pass and the exact rescore of its candidates -
+  // beside the plain builds above.
   for (unsigned K : {5120u, 2048u})   // Qwen3.8's and Qwen4-35B-A3B's heads
   for (unsigned M = 2; M <= 8; ++M) {
-    const kernels::linear::SmallMTuning* full = kernels::linear::small_m_tuning(K, 248320, 1, 2);
     const kernels::linear::SmallMTuning* cand = kernels::linear::small_m_tuning(K, 248320, 1, 3);
     const kernels::linear::SmallMTuning* resc = kernels::linear::small_m_tuning(K, 512, 1, 2);
-    CHECK(full != nullptr && cand != nullptr && resc != nullptr);
-    want.insert(kernels::linear::gated_variant(kernels::linear::gemm_sm_variant(M, *full), 1));
+    CHECK(cand != nullptr && resc != nullptr);
     want.insert(kernels::linear::gated_variant(kernels::linear::gemm_sm_variant(M, *cand), 2));
     want.insert(kernels::linear::gated_variant(kernels::linear::gemm_sm_variant(M, *resc), 2));
   }

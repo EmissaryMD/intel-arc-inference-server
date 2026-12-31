@@ -1,33 +1,55 @@
 // The kernels whose grid says how many rows they take, on a card against the host, with random weights:
 //   1. linear/rows_tiles.cl: within the sum's own error of fp64; the same bits for a row in lists of 1 to 16 rows at any
-//      place, and from E4M3 tiles as from bf16 ones that hold the same values; the unpacked matrix value by value
+//      place, and from E4M3 tiles as from bf16 ones that hold the same values; the unpacked matrix value by value; and the
+//      rows in front of a weight that is stored for turned ones (experts/rotate_int3.cl), bitwise the host's. Its int4 tiles, packed as a load packs them,
+//      for both cards' halves of a weight split by its outputs and by its inputs: each weight of the first and last groups by
+//      itself, the product as from bf16 tiles of the host's values and against fp64, in lists of 1 to 16, 32 and 64 rows
 //   2. residual/streams.cl: every stream, read, rounded row, LayerNorm and squared ReLU bitwise the host's; the other
 //      card's part from a mailbox and from a landed row
 //   3. delta/product.cl: the convolution within a bf16 step (its exp), the walk of the rows bitwise the host's; rows of
-//      two requests, a draft tree against its branches one by one, what a request keeps of a tree
+//      two requests, a draft tree against its branches one by one, what a request keeps of a tree; the same of a walk
+//      that cuts a head between its value rows, where the build holds one. A prompt's rows through the state against fp64, and
+//      the same bits wherever the prompt is cut on a block's end and whatever rows are read beside it. delta/product_blocks.cl:
+//      the same, for runs that begin and end inside a block too, and what its first launch leaves empty
 //   4. sparse_attention/tokens.cl: the stored codes bitwise; the choice the host makes from the card's scores, with ties
 //      at the cut, 2,048 positions and fewer; the read against fp64; a row alone and among sixteen the same bits
 //   5. experts/latent.cl: the plan, every launch bitwise the host's, which is the CPU's; its share left out
 //   6. experts/latent_prompt.cl behind the sort of a prompt's rows: a row's experts within rounding of 5's
+//   7. where the build holds them, each against the launches it stands for, word for word: a product of sixteen rows a
+//      work-group and the one for few columns, the choice by the largest of eight scores, the experts' rows laid in the sort's order, and a chunk's
+//      products that end in the squared ReLU or in a sum
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <numeric>
 #include <random>
 #include <set>
+#include <span>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "check.h"
+#include "common/repack.h"
+#include "kernels/kernels.h"
 #include "kernels/latent_ref.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/memory.h"
 #include "model/mistral5/cpu_expert.h"
+#include "mqb/blocks/kernel_set.h"
+#include "mqb/blocks/launch_list.h"
+#include "mqb/blocks/linear.h"
+#include "mqb/blocks/row_lists.h"
 #include "mqb/blocks/row_words.h"
+#include "mqb/blocks/streams.h"
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/kernels.h"
 
@@ -40,6 +62,7 @@ using mqb::prefill::arg_val;
 using mqb::prefill::KernelArg;
 using mqb::prefill::PtrArg;
 std::mt19937 rng(5400);
+std::string rows_dir;   // a real prompt's rows in front of the delta net's state
 
 float rf(float v) { return bf16_to_f32(f32_to_bf16(v)); }
 std::vector<float> normal(size_t n, float sd) {
@@ -105,6 +128,22 @@ float lanes16(const float* v) {
   return s[0];
 }
 
+// `rows` rows of `x`, K values each at `pitch`, times `w`, by a binary of linear_rows_tiles, eight rows a work-group; and the
+// same words by the binaries RowsLinear::bind takes in its place, where the build has them.
+std::vector<float> product(Dev& dv, const std::string& name, uint32_t K, uint32_t N, uint32_t rows, const l0::Mem& w, PtrArg x,
+                           PtrArg scales = none(), uint32_t pitch = 0) {
+  const auto by = [&](const std::string& binary, uint32_t each) {
+    const l0::Mem out = dv.zeros(size_t(rows) * N * 4);
+    dv.go(binary, "linear_rows_tiles", N / 16, (rows + each - 1) / each,
+          {p(w), x, p(out), arg_val(rows), arg_val(K), arg_val(N), scales, arg_val(pitch != 0 ? pitch : K)});
+    return dv.rd<float>(out, size_t(rows) * N);
+  };
+  const std::vector<float> out = by(name, 8);
+  if (mqb::blocks::KernelSet::built(name + "_R16")) same("sixteen rows a work-group", by(name + "_R16", 16), out);
+  if (mqb::blocks::KernelSet::built(name + "_N512")) same("the form for few columns", by(name + "_N512", 8), out);
+  return out;
+}
+
 // ---- 1. the linears ------------------------------------------------------------------------------------------------
 void linears(Dev& dv) {
   for (const auto& [K, N] : {std::pair{768u, 3072u}, std::pair{3072u, 512u}}) {
@@ -123,9 +162,7 @@ void linears(Dev& dv) {
     const l0::Mem w8 = dv.up(w.words), w16 = dv.up(wide);
     const auto run = [&](const char* name, const l0::Mem& m, uint32_t first, uint32_t rows) {
       const l0::Mem in = dv.up(std::vector<uint16_t>(x.begin() + first * K, x.begin() + (first + rows) * K));
-      const l0::Mem out = dv.zeros(size_t(rows) * N * 4);
-      dv.go(name, "linear_rows_tiles", N / 16, (rows + 7) / 8, {p(m), p(in), p(out), arg_val(rows), arg_val(K), arg_val(N), none(), arg_val(K)});
-      return dv.rd<float>(out, size_t(rows) * N);
+      return product(dv, name, K, N, rows, m, p(in));
     };
     const std::vector<float> all = run("linear_rows_tiles_bf16", w16, 0, 16);
     same("the product from E4M3", run("linear_rows_tiles_fp8", w8, 0, 16), all);
@@ -162,19 +199,112 @@ void linears(Dev& dv) {
         as16[size_t(n / 16) * K * 16 + k * 16 + n % 16] = f32_to_bf16(float(v));
       }
     const std::vector<float> scales = normal(N, 0.01f);
-    const l0::Mem wi = dv.up(i8), wa = dv.up(as16), sc = dv.up(scales), in = dv.up(x), out = dv.zeros(size_t(16) * N * 4);
-    dv.go("linear_rows_tiles_int8", "linear_rows_tiles", N / 16, 2, {p(wi), p(in), p(out), arg_val(16u), arg_val(K), arg_val(N), p(sc), arg_val(K)});
+    const l0::Mem wi = dv.up(i8), wa = dv.up(as16), sc = dv.up(scales), in = dv.up(x);
     // the same rows as a part of wider ones
     std::vector<uint16_t> padded(size_t(16) * 2 * K);
     for (unsigned m = 0; m < 16; ++m) std::copy_n(x.begin() + size_t(m) * K, K, padded.begin() + size_t(m) * 2 * K + K);
-    const l0::Mem wd = dv.up(padded), out2 = dv.zeros(size_t(16) * N * 4);
-    dv.go("linear_rows_tiles_int8", "linear_rows_tiles", N / 16, 2,
-          {p(wi), PtrArg(wd.as<uint16_t>() + K), p(out2), arg_val(16u), arg_val(K), arg_val(N), p(sc), arg_val(2 * K)});
+    const l0::Mem wd = dv.up(padded);
     std::vector<float> scaled = run("linear_rows_tiles_bf16", wa, 0, 16);
     for (size_t i = 0; i < scaled.size(); ++i) scaled[i] *= scales[i % N];
-    same("the product from int8", dv.rd<float>(out, scaled.size()), scaled);
-    same("the product over a part of wider rows", dv.rd<float>(out2, scaled.size()), scaled);
+    same("the product from int8", product(dv, "linear_rows_tiles_int8", K, N, 16, wi, p(in), p(sc)), scaled);
+    same("the product over a part of wider rows",
+         product(dv, "linear_rows_tiles_int8", K, N, 16, wi, PtrArg(wd.as<uint16_t>() + K), p(sc), 2 * K), scaled);
     std::printf("linear %u x %u: a row's bits the same in every list, E4M3 as bf16; %.2g of the terms' sum off fp64\n", K, N, worst);
+  }
+}
+
+// Int4 in groups of 64 inputs: a weight is its code times the group's f16 scale, rounded to bf16. A half is packed from the
+// file's words as a card's share is.
+void int4_linears(Dev& dv) {
+  constexpr uint32_t kRows = 64;
+  for (const bool outputs : {true, false}) {   // which of the two is dealt to the cards
+    const uint32_t K = outputs ? 3072 : 1536, N = outputs ? 18432 : 3072, G = K / 64;
+    std::vector<uint32_t> words(size_t(K / 8) * N);
+    for (uint32_t& w : words) w = rng();
+    std::vector<uint16_t> scales(size_t(G) * N);
+    for (size_t i = 0; i < scales.size(); ++i) {   // the first and the last group's stand out
+      const uint32_t g = uint32_t(i / N);
+      scales[i] = common::f32_to_f16((0.001f + 1e-6f * float(rng() % 4096)) * (g == 0 ? 7.0f : g + 1 == G ? 0.15f : 1.0f));
+    }
+    const auto value = [&](uint32_t n, uint32_t k) {
+      const int code = int(words[size_t(k / 8) * N + n] >> (4 * (k % 8)) & 15u) - 8;
+      return f32_to_bf16(float(code) * common::f16_to_f32(scales[size_t(k / 64) * N + n]));
+    };
+    for (const uint32_t card : {0u, 1u}) {
+      const uint32_t k = outputs ? K : K / 2, n = outputs ? N / 2 : N, k0 = outputs ? 0 : card * k, n0 = outputs ? card * n : 0;
+      std::vector<uint32_t> own(size_t(k / 8) * n), tiles(size_t(n / 16) * (k / 64) * 136);
+      std::vector<uint16_t> own_scales(size_t(k / 64) * n), wide(size_t(k) * n);
+      for (uint32_t j = 0; j < k / 8; ++j) std::copy_n(&words[size_t(k0 / 8 + j) * N + n0], n, &own[size_t(j) * n]);
+      for (uint32_t g = 0; g < k / 64; ++g) std::copy_n(&scales[size_t(k0 / 64 + g) * N + n0], n, &own_scales[size_t(g) * n]);
+      common::repack_int4_layout1(own.data(), own_scales.data(), k, n, tiles.data());
+      for (uint32_t c = 0; c < n; ++c)
+        for (uint32_t i = 0; i < k; ++i) wide[size_t(c / 16) * k * 16 + i * 16 + c % 16] = value(n0 + c, k0 + i);
+      const uint32_t ones[] = {0, 1, 62, 63, 64, k - 64, k - 2, k - 1};   // the first rows: one input each
+      std::vector<uint16_t> x = normal16(size_t(kRows) * k, 1.0f);
+      std::fill_n(x.begin(), std::size(ones) * k, uint16_t(0));
+      for (size_t r = 0; r < std::size(ones); ++r) x[r * k + ones[r]] = f32_to_bf16(1.0f);
+      const l0::Mem w4 = dv.up(tiles), w16 = dv.up(wide);
+      const auto run = [&](const char* name, const l0::Mem& m, uint32_t first, uint32_t rows) {
+        const l0::Mem in = dv.up(std::vector<uint16_t>(x.begin() + size_t(first) * k, x.begin() + size_t(first + rows) * k));
+        return product(dv, name, k, n, rows, m, p(in));
+      };
+      const std::vector<float> all = run("linear_rows_tiles_int4", w4, 0, kRows);
+      for (size_t r = 0; r < std::size(ones); ++r)
+        for (uint32_t c = 0; c < n; ++c) CHECK_EQ(all[r * n + c], bf16_to_f32(value(n0 + c, k0 + ones[r])));
+      same("the product from int4", all, run("linear_rows_tiles_bf16", w16, 0, kRows));
+      double worst = 0;
+      for (const uint32_t r : {8u, 41u, 63u})
+        for (uint32_t c = 0; c < n; ++c) {
+          double s = 0, a = 0;
+          for (uint32_t i = 0; i < k; ++i) {
+            const double v = double(bf16_to_f32(wide[size_t(c / 16) * k * 16 + i * 16 + c % 16])) * bf16_to_f32(x[size_t(r) * k + i]);
+            s += v;
+            a += std::fabs(v);
+          }
+          worst = std::max(worst, std::fabs(all[size_t(r) * n + c] - s) / a);
+        }
+      CHECK(worst < 1e-6);
+      for (uint32_t rows = 1; rows <= 32; rows = rows < 16 ? rows + 1 : 2 * rows) {
+        const uint32_t first = 8 + (5 * rows) % 17;
+        same("a shorter list from int4", run("linear_rows_tiles_int4", w4, first, rows),
+             std::vector<float>(all.begin() + size_t(first) * n, all.begin() + size_t(first + rows) * n));
+      }
+      const uint32_t wide_n = 1024;   // the columns a prompt's product reads: the first ones, then the last ones
+      for (const uint32_t at : {0u, n - wide_n}) {
+        const l0::Mem slab = dv.zeros(size_t(k) * wide_n * 2);
+        dv.go("linear_rows_tiles_int4", "linear_rows_unpack", wide_n / 16, k / 16, {p(w4), p(slab), arg_val(at), arg_val(wide_n), arg_val(k)});
+        std::vector<uint16_t> want(size_t(k) * wide_n);
+        for (uint32_t i = 0; i < k; ++i)
+          for (uint32_t c = 0; c < wide_n; ++c) want[size_t(i) * wide_n + c] = value(n0 + at + c, k0 + i);
+        same("the unpacked int4 matrix", dv.rd<uint16_t>(slab, want.size()), want);
+      }
+      std::printf("linear %u x %u in int4, card %u: as from bf16 tiles in every list; %.2g of the terms' sum off fp64\n", k, n, card, worst);
+    }
+  }
+}
+
+// x R, R Hadamard's matrix over the root of 128 for each block of 128 values: the stages at strides 1 to 64 in fp32, the
+// factor once behind them.
+void turned_rows(Dev& dv) {
+  constexpr uint32_t M = 9, kBlock = mqb::blocks::HadamardRows::kBlock;
+  for (const uint32_t K : {768u, 3072u}) {
+    const std::vector<uint16_t> x = normal16(size_t(M) * K, 1.0f);
+    std::vector<uint16_t> want(x.size());
+    for (size_t at = 0; at < x.size(); at += kBlock) {
+      float v[kBlock];
+      for (uint32_t i = 0; i < kBlock; ++i) v[i] = bf16_to_f32(x[at + i]);
+      for (uint32_t s = 1; s < kBlock; s *= 2)
+        for (uint32_t i = 0; i < kBlock; ++i)
+          if ((i & s) == 0) {
+            const float a = v[i], b = v[i + s];
+            v[i] = a + b;
+            v[i + s] = a - b;
+          }
+      for (uint32_t i = 0; i < kBlock; ++i) want[at + i] = f32_to_bf16(v[i] * 0x1.6a09e6p-4f);
+    }
+    const l0::Mem in = dv.up(x), out = dv.zeros(x.size() * 2);
+    dv.go(mqb::blocks::HadamardRows::binary(K), "experts_rotate_int3_x", K / kBlock, M, {p(in), p(out)});
+    same("turned rows", dv.rd<uint16_t>(out, x.size()), want);
   }
 }
 
@@ -378,7 +508,8 @@ struct Run {
 };
 }  // namespace delta
 
-void deltas(Dev& dv) {
+// `scan`: the walk's binary, a head in `pieces` work-groups of its value rows.
+void walked(Dev& dv, const std::string& scan, uint32_t pieces) {
   using namespace delta;
   Setup su;
   su.small = normal(size_t(CH) * 4, 0.5f);
@@ -404,12 +535,12 @@ void deltas(Dev& dv) {
     dv.go(kName, "delta_product_rows", H, n, {p(w), p(ym), p(gm), p(sm), p(kept), p(raw), p(mixed), p(g)});
     const uint32_t nr = uint32_t(runs.size());
     if (!path) {
-      dv.go(kName, "delta_product_scan", H, nr, {p(w), p(r), none(), p(mixed), p(g), p(state), p(out)});
+      dv.go(scan, "delta_product_scan", H * pieces, nr, {p(w), p(r), none(), p(mixed), p(g), p(state), p(out)});
       dv.go(kName, "delta_product_out", H, n, {p(out), p(ym), p(sm), p(to)});
       if (runs[0].write) dv.go(kName, "delta_product_tail", (CH + 255) / 256, nr, {p(w), p(r), none(), p(raw), p(kept)});
     } else {
       const l0::Mem pm = dv.up(*path);
-      dv.go(kName, "delta_product_scan", H, nr, {p(w), p(r), p(pm), p(mixed), p(g), p(state), none()});
+      dv.go(scan, "delta_product_scan", H * pieces, nr, {p(w), p(r), p(pm), p(mixed), p(g), p(state), none()});
       dv.go(kName, "delta_product_tail", (CH + 255) / 256, nr, {p(w), p(r), p(pm), p(raw), p(kept)});
     }
     s.state = dv.rd<float>(state, s.state.size());
@@ -535,7 +666,315 @@ void deltas(Dev& dv) {
     same("the state kept of a tree", ks.state, ls.state);
     same("the rows kept of a tree", ks.kept, ls.kept);
   }
-  std::printf("delta: the walk bitwise over two requests, a tree and what is kept of it; the convolution within %d bf16 step\n", worst);
+  std::printf("delta, a head in %u: the walk bitwise over two requests, a tree and what is kept of it; the convolution within %d bf16 step\n",
+              pieces, worst);
+}
+
+namespace delta {
+constexpr double kBar = 1.5e-5;   // how far a row, beyond its rounding, and a state may be off fp64's
+// How a prompt's rows go through the state: product.cl's walk, one behind the other, a head in `pieces` work-groups; or
+// product_blocks.cl's.
+struct Walk {
+  std::string scan{};   // the first's binary; empty: the second
+  uint32_t pieces = 1;
+  std::string name() const { return scan.empty() ? "in blocks" : "a head in " + std::to_string(pieces); }
+};
+constexpr const char* kBlocksName = "delta_product_blocks_H12_KD128_VD64_U3_C16";
+constexpr uint32_t kTokens = 16, kUpdates = U * kTokens, kMade = (kUpdates + kTokens) * kUpdates;
+// A chunk's tables.
+struct Tables {
+  std::vector<RowWords> words;
+  std::vector<mqb::blocks::RunWords> runs;
+  std::vector<mqb::blocks::BlockWords> blocks;
+  std::vector<mqb::blocks::BlockSpan> spans;
+  // `n` rows more of `request`, from position `pos` on
+  void add(uint32_t request, uint32_t pos, uint32_t n, bool write = true) {
+    const uint32_t row0 = uint32_t(words.size());
+    words.resize(row0 + n);
+    mqb::blocks::chain_words(words, row0, n, request, pos, 0);
+    runs.push_back({row0, n, request, write});
+    spans.push_back(mqb::blocks::run_blocks(blocks, runs.back(), uint32_t(runs.size() - 1), pos, kTokens));
+  }
+};
+// What the blocks' first launch made, where they are walked in blocks.
+std::vector<float> walk(Dev& dv, const Walk& by, const Tables& t, const l0::Mem& mixed, const l0::Mem& g, const l0::Mem& state,
+                        const l0::Mem* out, bool made_back = false) {
+  const l0::Mem runs = dv.up(t.runs);
+  const uint32_t n = uint32_t(t.runs.size());
+  const PtrArg to = out ? p(*out) : none();
+  if (!by.scan.empty()) {
+    const l0::Mem words = dv.up(t.words);
+    dv.go(by.scan, "delta_product_scan", H * by.pieces, n, {p(words), p(runs), none(), p(mixed), p(g), p(state), to});
+    return {};
+  }
+  const l0::Mem blocks = dv.up(t.blocks), spans = dv.up(t.spans);
+  const std::vector<float> dirt(std::max<size_t>(t.blocks.size(), 1) * H * kMade, 7.0f);   // the first launch writes every word
+  const l0::Mem made = dv.up(dirt);
+  if (!t.blocks.empty()) dv.go(kBlocksName, "delta_product_blocks", H, uint32_t(t.blocks.size()), {p(blocks), p(mixed), p(g), p(made)});
+  dv.go(kBlocksName, "delta_product_walk", H * 4, n, {p(runs), p(spans), p(blocks), p(mixed), p(g), p(made), p(state), to});
+  return made_back ? dv.rd<float>(made, dirt.size()) : std::vector<float>{};
+}
+}  // namespace delta
+
+// How far `got` is from `want`, over the length of `want`; of bf16 values only what their rounding does not explain.
+double off_by(std::span<const float> got, std::span<const double> want, bool bf16) {
+  double off = 0, all = 0;
+  for (size_t i = 0; i < want.size(); ++i) {
+    const double half = bf16 && got[i] != 0 ? std::ldexp(1.0, std::ilogb(got[i]) - 8) : 0.0;
+    const double e = std::max(0.0, std::abs(got[i] - want[i]) - half);
+    off += e * e, all += want[i] * want[i];
+  }
+  return std::sqrt(off / all);
+}
+
+namespace delta {
+// The worst a row and a head's state are off fp64's, which takes the rows one behind the other.
+struct Off {
+  double row = 0, state = 0;
+};
+// `n` rows of a request from their first one's `mixed` and `g` on, from the states `start` [H][VD][KD] on: `state` and `out`
+// [n][H][VD] as a card made them.
+Off off_exact(uint32_t n, const uint16_t* mixed, const float* g, const float* start, const float* state, const uint16_t* out) {
+  Off off;
+  for (uint32_t h = 0; h < H; ++h) {
+    const size_t at = size_t(h) * VD * KD;
+    std::vector<double> s(start + at, start + at + VD * KD);
+    const auto dot64 = [&](uint32_t a, const uint16_t* k) {
+      double sum = 0;
+      for (uint32_t i = 0; i < KD; ++i) sum += s[a * KD + i] * bf16_to_f32(k[i]);
+      return sum;
+    };
+    for (uint32_t m = 0; m < n; ++m) {
+      const uint16_t* const row = mixed + (size_t(m) * H + h) * RN;
+      const float* const gate = g + (size_t(m) * H + h) * 4;
+      for (double& x : s) x *= gate[0];
+      for (uint32_t u = 0; u < U; ++u)
+        for (uint32_t a = 0; a < VD; ++a) {
+          const uint16_t* const k = row + (1 + u) * KD;
+          const double e = (bf16_to_f32(row[(1 + U) * KD + u * VD + a]) - dot64(a, k)) * gate[1 + u];
+          for (uint32_t i = 0; i < KD; ++i) s[a * KD + i] += e * bf16_to_f32(k[i]);
+        }
+      std::array<double, VD> want;
+      std::array<float, VD> got;
+      for (uint32_t a = 0; a < VD; ++a) {
+        want[a] = dot64(a, row) / std::sqrt(128.0);
+        got[a] = bf16_to_f32(out[(size_t(m) * H + h) * VD + a]);
+      }
+      off.row = std::max(off.row, off_by(got, want, true));
+    }
+    off.state = std::max(off.state, off_by({state + at, VD * KD}, s, false));
+  }
+  return off;
+}
+
+// `n` rows [n][H][RN]: a query and keys of length 1, values; and their gates [n][H][4].
+std::pair<std::vector<uint16_t>, std::vector<float>> made_up(uint32_t n) {
+  std::vector<float> v = normal(size_t(n) * H * RN, 1.0f), g;
+  for (size_t at = 0; at < v.size(); at += RN)
+    for (uint32_t k = 0; k <= U; ++k) {
+      const std::span<float> key{v.data() + at + k * KD, KD};
+      const float len = std::sqrt(std::inner_product(key.begin(), key.end(), key.begin(), 0.0f));
+      for (float& x : key) x /= len;
+    }
+  std::uniform_real_distribution<float> part(0.0f, 1.0f);
+  for (size_t i = 0; i < size_t(n) * H; ++i)
+    for (const float x : {i % 97 == 5 ? 0.0f : 1.0f - 0.1f * part(rng), part(rng), part(rng), part(rng)}) g.push_back(x);   // a decay may be 0
+  std::vector<uint16_t> mixed(v.size());
+  std::ranges::transform(v, mixed.begin(), [](float x) { return f32_to_bf16(x); });
+  return {std::move(mixed), std::move(g)};
+}
+}  // namespace delta
+
+// Two prompts' rows through their states as a prompt pass sends them. One goes on from position 1,003, in the middle of a
+// block, the other from 64.
+void prompt_walked(Dev& dv, const delta::Walk& by) {
+  using namespace delta;
+  constexpr std::array<uint32_t, 2> kPos{1003, 64}, kRows{530, 200};
+  std::array<std::vector<uint16_t>, 2> mixed;
+  std::array<std::vector<float>, 2> g;
+  for (uint32_t r = 0; r < 2; ++r) std::tie(mixed[r], g[r]) = made_up(kRows[r]);
+  const std::vector<float> start = normal(size_t(2) * H * VD * KD, 0.3f);
+
+  struct Piece {
+    uint32_t request, first, rows;   // of its prompt's rows
+  };
+  struct Read {
+    std::array<std::vector<uint16_t>, 2> rows;
+    std::vector<float> state;
+  };
+  // the prompts read in these calls, each the pieces that lie side by side in it
+  const auto read = [&](const std::vector<std::vector<Piece>>& calls) {
+    Read got;
+    for (uint32_t r = 0; r < 2; ++r) got.rows[r].resize(size_t(kRows[r]) * H * VD);
+    const l0::Mem state = dv.up(start);
+    for (const std::vector<Piece>& call : calls) {
+      Tables t;
+      std::vector<uint16_t> m;
+      std::vector<float> gates;
+      for (const Piece& c : call) {
+        t.add(c.request, kPos[c.request] + c.first, c.rows);
+        m.append_range(std::span(mixed[c.request]).subspan(size_t(c.first) * H * RN, size_t(c.rows) * H * RN));
+        gates.append_range(std::span(g[c.request]).subspan(size_t(c.first) * H * 4, size_t(c.rows) * H * 4));
+      }
+      const l0::Mem mm = dv.up(m), gm = dv.up(gates), to = dv.zeros(t.words.size() * H * VD * 2);
+      walk(dv, by, t, mm, gm, state, &to);
+      const std::vector<uint16_t> rows = dv.rd<uint16_t>(to, t.words.size() * H * VD);
+      for (size_t i = 0; i < call.size(); ++i)
+        std::copy_n(rows.begin() + size_t(t.runs[i].row0) * H * VD, size_t(call[i].rows) * H * VD,
+                    got.rows[call[i].request].begin() + size_t(call[i].first) * H * VD);
+    }
+    got.state = dv.rd<float>(state, start.size());
+    return got;
+  };
+
+  const Read whole = read({{{0, 0, kRows[0]}}, {{1, 0, kRows[1]}}});
+  Off worst;
+  for (uint32_t r = 0; r < 2; ++r) {
+    const size_t at = size_t(r) * H * VD * KD;
+    const Off off = off_exact(kRows[r], mixed[r].data(), g[r].data(), start.data() + at, whole.state.data() + at, whole.rows[r].data());
+    worst = {std::max(worst.row, off.row), std::max(worst.state, off.state)};
+  }
+  std::printf("a prompt's rows through the state, %s, against fp64: a row off by %.2g beyond its rounding, a state by %.2g\n",
+              by.name().c_str(), worst.row, worst.state);
+  CHECK(worst.row <= kBar && worst.state <= kBar);
+
+  const auto alike = [&](const char* what, const std::vector<std::vector<Piece>>& calls, const Read& want) {
+    const Read got = read(calls);
+    for (uint32_t r = 0; r < 2; ++r) same(what, got.rows[r], want.rows[r]);
+    same(what, got.state, want.state);
+  };
+  // cuts on multiples of 16 positions: 1,008, 1,024, 1,072 and 1,520; 80 and 208
+  alike("a prompt cut between blocks", {{{0, 0, 5}}, {{0, 5, 16}}, {{0, 21, 48}}, {{0, 69, 448}}, {{0, 517, 13}}, {{1, 0, 16}}, {{1, 16, 128}}, {{1, 144, 56}}},
+        whole);
+  alike("two prompts side by side", {{{1, 0, 200}, {0, 0, 530}}}, whole);
+  alike("cut prompts side by side", {{{0, 0, 5}, {1, 0, 144}}, {{1, 144, 56}, {0, 5, 512}}, {{0, 517, 13}}}, whole);
+  // the state kept one id before a prompt's end parts the last block there, of one row or more: a prompt that goes on from it
+  // reads what the one that kept it read
+  const Read cold = read({{{0, 0, 529}}, {{0, 529, 1}}, {{1, 0, 199}}, {{1, 199, 1}}});
+  alike("a prompt from the state one id before its end", {{{0, 0, 69}, {1, 0, 80}}, {{1, 80, 119}, {0, 69, 460}}, {{0, 529, 1}, {1, 199, 1}}}, cold);
+  std::printf("  the same bits cut between blocks, beside another prompt, and behind a state kept one id before the end\n");
+}
+
+// 8,192 rows of a prompt as the model's layers 0 and 11 hand them over (card 0 of two), from an empty state: `rows` holds a
+// layer's keys and values, its gates, and what fp64 makes of them, the rows rounded to bf16, the states to fp32.
+void real_rows(Dev& dv, const delta::Walk& by) {
+  using namespace delta;
+  constexpr uint32_t kRows = 8192;
+  const auto of = [&]<class T>(const std::string& name, size_t n, T) {
+    std::vector<T> v(n);
+    std::ifstream f(rows_dir + "/" + name, std::ios::binary);
+    f.read(reinterpret_cast<char*>(v.data()), std::streamsize(n * sizeof(T)));
+    CHECK(f && f.peek() == EOF);
+    return v;
+  };
+  for (const char* layer : {"0", "11"}) {
+    const std::string name = layer;
+    const std::vector<uint16_t> want = of(name + ".out", size_t(kRows) * H * VD, uint16_t{});
+    const l0::Mem mixed = dv.up(of(name + ".mixed", size_t(kRows) * H * RN, uint16_t{})), g = dv.up(of(name + ".gates", size_t(kRows) * H * 4, 0.0f)),
+                  state = dv.zeros(size_t(H) * VD * KD * 4), out = dv.zeros(want.size() * 2);
+    std::array<double, 2> off{};
+    for (uint32_t from = 0, i = 0; const uint32_t to : {2048u, kRows}) {
+      Tables t;
+      t.words.resize(from);   // the rows are counted from the first one of all
+      t.add(0, from, to - from);
+      walk(dv, by, t, mixed, g, state, &out);
+      const std::vector<float> got = dv.rd<float>(state, size_t(H) * VD * KD), s = of(name + ".state" + std::to_string(to), got.size(), 0.0f);
+      const std::vector<double> exact(s.begin(), s.end());
+      for (uint32_t h = 0; h < H; ++h) {
+        const size_t at = size_t(h) * VD * KD;
+        off[i] = std::max(off[i], off_by(std::span(got).subspan(at, VD * KD), std::span(exact).subspan(at, VD * KD), false));
+      }
+      from = to, ++i;
+    }
+    const std::vector<uint16_t> got = dv.rd<uint16_t>(out, want.size());
+    size_t differ = 0;
+    double worst = 0;
+    for (size_t at = 0; at < want.size(); at += VD) {
+      std::array<float, VD> row;
+      std::array<double, VD> exact;
+      for (uint32_t a = 0; a < VD; ++a) {
+        differ += got[at + a] != want[at + a];
+        row[a] = bf16_to_f32(got[at + a]), exact[a] = bf16_to_f32(want[at + a]);
+      }
+      if (std::ranges::any_of(exact, [](double x) { return x != 0; })) worst = std::max(worst, off_by(row, exact, false));
+    }
+    std::printf("  layer %s's rows, %s: the state off fp64's by %.2g after 2,048 rows and %.2g after 8,192; %.3f %% of the rows' words"
+                " differ, a row by %.2g at most\n", layer, by.name().c_str(), off[0], off[1], 100.0 * double(differ) / double(want.size()), worst);
+    CHECK(off[0] <= 1.5e-5 && off[1] <= 1.5e-5 && 1000 * differ <= 3 * want.size() && worst <= 4.5e-3);   // a row's: its rounding
+  }
+}
+
+void deltas(Dev& dv) {
+  using namespace delta;
+  const bool real = std::filesystem::exists(rows_dir + "/0.mixed");
+  if (!real) std::printf("  no rows of a real prompt here\n");
+  walked(dv, kName, 1);
+  prompt_walked(dv, {kName, 1});
+  if (real) real_rows(dv, {kName, 1});
+  for (uint32_t pieces = 2; pieces <= VD / 4; pieces *= 2)   // the binary of a build that cuts a head (mqb/blocks/delta_product.h)
+    if (const std::string cut = std::string(kName) + "_R" + std::to_string(VD / pieces); std::filesystem::exists(kernels::path(cut))) {
+      walked(dv, cut, pieces), prompt_walked(dv, {cut, pieces});
+      if (real) real_rows(dv, {cut, pieces});
+    }
+}
+
+// Runs that begin at position 11, in the middle of a block, side by side, each a request's: in blocks against fp64.
+void short_runs(Dev& dv, std::span<const uint32_t> runs) {
+  using namespace delta;
+  Tables t;
+  for (const uint32_t n : runs) t.add(uint32_t(t.runs.size()), 11, n);
+  const size_t rows = t.words.size(), one = size_t(H) * VD * KD;
+  const auto [mixed, g] = made_up(uint32_t(rows));
+  const std::vector<float> start = normal(runs.size() * one, 0.3f);
+  const l0::Mem mm = dv.up(mixed), gm = dv.up(g), sm = dv.up(start), om = dv.zeros(rows * H * VD * 2);
+  const std::vector<float> made = walk(dv, {}, t, mm, gm, sm, &om, true), state = dv.rd<float>(sm, start.size());
+  const std::vector<uint16_t> out = dv.rd<uint16_t>(om, rows * H * VD);
+  for (size_t i = 0; i < runs.size(); ++i) {
+    if (runs[i] == 0) {   // its state stays
+      CHECK(std::equal(state.begin() + i * one, state.begin() + (i + 1) * one, start.begin() + i * one));
+      continue;
+    }
+    const size_t at = size_t(t.runs[i].row0) * H;
+    const Off off = off_exact(runs[i], mixed.data() + at * RN, g.data() + at * 4, start.data() + i * one, state.data() + i * one, out.data() + at * VD);
+    std::printf("  a run of %u rows in blocks: a row off fp64's by %.2g beyond its rounding, a state by %.2g\n", runs[i], off.row, off.state);
+    CHECK(off.row <= kBar && off.state <= kBar);
+  }
+  // the words of no update are 0: over the diagonals, and past a block's tokens
+  for (size_t b = 0; b < t.blocks.size() * H; ++b) {
+    const uint32_t n = t.blocks[b / H].rows;
+    for (uint32_t r = 0; r < kUpdates + kTokens; ++r)
+      for (uint32_t c = 0; c < kUpdates; ++c) {
+        const float v = made[b * kMade + r * kUpdates + c];
+        const bool there = r < kUpdates ? r < U * n && c <= r : r - kUpdates < n && c < U * (r - kUpdates + 1);
+        CHECK(there ? r != c || v == 1.0f : v == 0.0f);
+      }
+  }
+}
+void delta_blocks(Dev& dv) {
+  using namespace delta;
+  short_runs(dv, std::array{5u});
+  short_runs(dv, std::array{1u, 5u, 0u, 16u, 17u, 40u});
+  const auto [mixed, g] = made_up(79);
+  const std::vector<float> start = normal(size_t(6) * H * VD * KD, 0.3f);
+  // nobody reads the rows, and a run that leaves its state
+  Tables quiet;
+  quiet.add(0, 11, 40, false), quiet.add(1, 11, 39);
+  const l0::Mem mm = dv.up(mixed), gm = dv.up(g), state = dv.up(start), out = dv.zeros(size_t(79) * H * VD * 2), again = dv.up(start);
+  walk(dv, {}, quiet, mm, gm, state, nullptr), walk(dv, {}, quiet, mm, gm, again, &out);
+  const std::vector<float> left = dv.rd<float>(state, start.size());
+  same("a walk whose rows nobody reads", left, dv.rd<float>(again, start.size()));
+  const size_t one = size_t(H) * VD * KD;
+  CHECK(std::equal(left.begin(), left.begin() + one, start.begin()) && !std::equal(left.begin() + one, left.begin() + 2 * one, start.begin() + one) &&
+        std::equal(left.begin() + 2 * one, left.end(), start.begin() + 2 * one));
+  // a row does not read those behind it in its block
+  Tables eight, sixteen;
+  eight.add(0, 0, 8), sixteen.add(0, 0, 16);
+  const l0::Mem few = dv.zeros(size_t(16) * H * VD * 2), all = dv.zeros(size_t(16) * H * VD * 2), s8 = dv.up(start), s16 = dv.up(start);
+  walk(dv, {}, eight, mm, gm, s8, &few), walk(dv, {}, sixteen, mm, gm, s16, &all);
+  same("eight rows, alone and in front of eight more", dv.rd<uint16_t>(few, size_t(8) * H * VD), dv.rd<uint16_t>(all, size_t(8) * H * VD));
+  std::printf("  a state that is not written, rows nobody reads, a row whatever follows it in its block\n");
+  prompt_walked(dv, {});
+  if (std::filesystem::exists(rows_dir + "/0.mixed")) real_rows(dv, {});
 }
 
 // ---- 4. the token attention ----------------------------------------------------------------------------------------
@@ -667,6 +1106,14 @@ void token_attention(Dev& dv) {
       dv.go(kName, "sparse_attention_tokens_hist", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), arg_val(pass)});
     dv.go(kName, "sparse_attention_tokens_count", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts)});
     dv.go(kName, "sparse_attention_tokens_list", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts), p(list)});
+    if (mqb::blocks::KernelSet kernels(dv.ctx, false); kernels.has(kName, "sparse_attention_tokens_pick")) {
+      const l0::Mem again = dv.zeros(size_t(rows) * stride * 4), tops = dv.zeros(size_t(rows) * (stride / 8) * 4), picked = dv.zeros(size_t(rows) * LIST * 4);
+      dv.go(kName, "sparse_attention_tokens_score_tops", stride / 256, uint32_t(groups.size() / 2),
+            {p(wm), p(pm), p(gm), p(a.iq), p(a.iw), p(keys), p(ks), p(again), arg_val(stride), p(hist), p(tops)});
+      dv.go(kName, "sparse_attention_tokens_pick", 1, rows, {p(wm), p(again), arg_val(stride), p(tops), p(picked)});
+      same("the scores beside the largest of each eight", dv.rd<uint32_t>(again, size_t(rows) * stride), dv.rd<uint32_t>(scores, size_t(rows) * stride));
+      same("the choice by the largest of each eight", dv.rd<uint32_t>(picked, size_t(rows) * LIST), dv.rd<uint32_t>(list, size_t(rows) * LIST));
+    }
     dv.go(kName, "sparse_attention_tokens_read", 1, rows, {p(wm), p(pm), p(a.q), p(list), p(kv), p(kvs), p(out)});
     return Answer{dv.rd<float>(scores, size_t(rows) * stride), dv.rd<uint32_t>(list, size_t(rows) * LIST),
                   dv.rd<uint16_t>(out, size_t(rows) * QH * HD)};
@@ -941,6 +1388,13 @@ void experts(Dev& dv) {
     dv.go(k, "experts_latent_prompt_up", I / 128, items, {p(it), p(row_tok), p(xm), p(tm), p(inner)});
     dv.go(k, "experts_latent_prompt_down", L / 128, items, {p(it), p(inner), p(tm), p(out)});
     dv.go(k, "experts_latent_prompt_sum", 1, M, {p(route), p(pair_row), p(out), p(part)});
+    if (const std::string laid = k + "_LAID"; mqb::blocks::KernelSet::built(laid)) {   // the rows in the sort's order first
+      const l0::Mem in_order = dv.zeros(size_t(tmax) * 32 * L * 4), inner2 = dv.zeros(size_t(tmax) * 32 * I * 2);
+      dv.go(laid, "experts_latent_prompt_lay", 1, items, {p(it), p(row_tok), p(xm), p(in_order)});
+      dv.go(laid, "experts_latent_prompt_up", I / 128, items, {p(it), p(row_tok), p(in_order), p(tm), p(inner2)});
+      same("the first product over rows in order", dv.rd<uint16_t>(inner2, size_t(tmax) * 32 * I), dv.rd<uint16_t>(inner, size_t(tmax) * 32 * I));
+      std::puts("experts of a prompt: the first product over rows in the sort's order, every word that in place");
+    }
     const std::vector<uint16_t> pt = dv.rd<uint16_t>(part, size_t(M) * L);
     double worst = 0;
     for (uint32_t m = 0; m < M; ++m) {
@@ -969,18 +1423,125 @@ void experts(Dev& dv) {
   }
 }
 
+// The choice by a binary whose work-groups take more positions of a row (`_S<positions>`, where the build has one): the
+// histograms and the lists are those of the short slices word for word, the counts theirs added up. Many scores are alike, so
+// rows end among equals; rows see little, some and all of the stride.
+void long_slices(Dev& dv) {
+  using namespace token_at;
+  uint32_t checked = 0;
+  for (uint32_t positions = 8192; positions <= 1u << 20; positions *= 2) {
+    const std::string wide = kName + ("_S" + std::to_string(positions));
+    if (!mqb::blocks::KernelSet::built(wide)) continue;
+    for (const uint32_t stride : {8192u, 12288u, 16384u, 32768u, 65536u})
+      for (const uint32_t rows : {17u, 32u, 128u}) {
+        std::vector<float> s = normal(size_t(rows) * stride, 1.0f);
+        for (size_t i = 0; i < s.size(); ++i) s[i] = i / stride % 3 == 0 ? std::fabs(s[i]) : std::round(std::fabs(s[i]) * 32.0f) / 32.0f;
+        std::vector<RowWords> w(rows);
+        for (uint32_t m = 0; m < rows; ++m) w[m].seen = m % 4 == 0 ? stride : m % 4 == 1 ? stride - 1 - m : m % 4 == 2 ? 2049 + 37 * m : 1 + 5 * m, w[m].pos = w[m].seen - 1;
+        const l0::Mem wm = dv.up(w), scores = dv.up(s);
+        const auto chosen = [&](const std::string& binary, uint32_t n) {
+          const l0::Mem hist = dv.zeros(size_t(rows) * 3 * 2048 * 4), counts = dv.zeros(size_t(rows) * n * 8), list = dv.zeros(size_t(rows) * LIST * 4);
+          for (uint32_t pass = 0; pass < 3; ++pass)
+            dv.go(binary.c_str(), "sparse_attention_tokens_hist", n, rows, {p(wm), p(scores), arg_val(stride), p(hist), arg_val(pass)});
+          dv.go(binary.c_str(), "sparse_attention_tokens_count", n, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts)});
+          dv.go(binary.c_str(), "sparse_attention_tokens_list", n, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts), p(list)});
+          std::vector<uint32_t> sums(size_t(rows) * 2);
+          const std::vector<uint32_t> c = dv.rd<uint32_t>(counts, size_t(rows) * n * 2);
+          for (size_t i = 0; i < c.size(); ++i) sums[i / (size_t(n) * 2) * 2 + i % 2] += c[i];
+          return std::tuple{dv.rd<uint32_t>(hist, size_t(rows) * 3 * 2048), sums, dv.rd<uint32_t>(list, size_t(rows) * LIST)};
+        };
+        CHECK(chosen(wide, (stride + positions - 1) / positions) == chosen(kName, stride / 4096));
+        ++checked;
+      }
+  }
+  std::printf("long slices: %u choices as by the short ones\n", checked);
+}
+
+// The choice by the largest score of each eight positions, where the build has it: the lists of the launches that read every
+// score, word for word. Rows of few and of all of the positions, among equals, one whose scores are all 0.
+void choice_by_tops(Dev& dv) {
+  using namespace token_at;
+  mqb::blocks::KernelSet kernels(dv.ctx, false);
+  if (!kernels.has(kName, "sparse_attention_tokens_pick")) return void(std::puts("choice by the largest of eight: not in this build"));
+  constexpr uint32_t rows = 64;
+  for (const uint32_t stride : {4096u, 32768u, 65536u, 122880u}) {
+    std::vector<float> s = normal(size_t(rows) * stride, 1.0f);
+    for (size_t i = 0; i < s.size(); ++i) {
+      const size_t kind = i / stride % 4;
+      s[i] = kind == 0 ? std::fabs(s[i]) : kind == 1 ? std::round(std::fabs(s[i]) * 32.0f) / 32.0f : kind == 2 ? std::max(s[i] - 1.5f, 0.0f) : 0.0f;
+    }
+    std::vector<RowWords> w(rows);
+    for (uint32_t m = 0; m < rows; ++m) {
+      w[m].seen = m / 4 % 4 == 0 ? stride : m / 4 % 4 == 1 ? stride - 1 - m : m / 4 % 4 == 2 ? 2049 + 31 * m : 1 + 5 * m;
+      w[m].pos = w[m].seen - 1;
+    }
+    std::vector<uint32_t> tops(size_t(rows) * (stride / 8));
+    for (size_t i = 0; i < s.size(); ++i) {   // in the order of the numbers
+      const uint32_t b = std::bit_cast<uint32_t>(s[i]);
+      tops[i / 8] = std::max(tops[i / 8], b ^ (b >> 31 ? ~0u : 1u << 31));
+    }
+    const l0::Mem wm = dv.up(w), scores = dv.up(s), tm = dv.up(tops), hist = dv.zeros(size_t(rows) * 3 * 2048 * 4),
+                  counts = dv.zeros(size_t(rows) * (stride / 4096) * 8), list = dv.zeros(size_t(rows) * LIST * 4), picked = dv.zeros(size_t(rows) * LIST * 4);
+    for (uint32_t pass = 0; pass < 3; ++pass)
+      dv.go(kName, "sparse_attention_tokens_hist", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), arg_val(pass)});
+    dv.go(kName, "sparse_attention_tokens_count", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts)});
+    dv.go(kName, "sparse_attention_tokens_list", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts), p(list)});
+    dv.go(kName, "sparse_attention_tokens_pick", 1, rows, {p(wm), p(scores), arg_val(stride), p(tm), p(picked)});
+    same("the choice by the largest of each eight", dv.rd<uint32_t>(picked, size_t(rows) * LIST), dv.rd<uint32_t>(list, size_t(rows) * LIST));
+  }
+  std::puts("choice by the largest of eight: the lists of the choice over every score, 4,096 to 122,880 positions");
+}
+
+// A chunk's product that ends in the squared ReLU or in the sum with another product's rows, where the build has it: the words
+// of the product and the launch behind it.
+void endings(Dev& dv) {
+  using namespace mqb::blocks;
+  using End = DenseProduct::End;
+  constexpr uint32_t K = 768, N = 3072, rows = 700, M = 768;   // the last tile of rows is not full
+  KernelSet kernels(dv.ctx, false);
+  const Launch launch{dv.imm};
+  const Streams streams{.hidden = N};
+  const l0::Mem x = dv.up(normal16(size_t(M) * K, 1.0f)), slab = dv.up(normal16(size_t(K) * N, 0.3f)), add = dv.up(normal(size_t(M) * N, 8.0f)),
+                sums = dv.zeros(size_t(M) * N * 4), want = dv.zeros(size_t(M) * N * 2), got = dv.zeros(size_t(M) * N * 2);
+  DenseProduct{.K = K}.record(kernels, launch, rows, M, x.ptr(), slab.ptr(), N, sums.ptr(), N);
+  for (const End end : {End::SquaredRelu, End::Added}) {
+    const char* const what = end == End::Added ? "a product that ends in a sum" : "a product that ends in the squared ReLU";
+    if (!KernelSet::built(DenseProduct::ending(end))) {
+      std::printf("%s: not in this build\n", what);
+      continue;
+    }
+    if (end == End::Added) streams.sum(kernels, launch, rows, add.ptr(), sums.ptr(), want.ptr());
+    else streams.squared_relu(kernels, launch, rows, N, sums.ptr(), want.ptr());
+    DenseProduct{.K = K, .out = Sums::Bf16, .end = end, .add = end == End::Added ? add.as<float>() : nullptr}.record(
+        kernels, launch, rows, M, x.ptr(), slab.ptr(), N, got.ptr(), N);
+    same(what, dv.rd<uint16_t>(got, size_t(rows) * N), dv.rd<uint16_t>(want, size_t(rows) * N));
+    std::printf("%s: every word the two launches'\n", what);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string only = argc > 1 ? argv[1] : "";
+  std::string only;   // any_rows_test [part] [--delta-rows <dir>]
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--delta-rows" && i + 1 < argc) rows_dir = argv[++i];
+    else only = argv[i];
+  }
   Dev dv;
   const auto part = [&](const char* name, void (*fn)(Dev&)) {
     if (only.empty() || only == name) fn(dv);
   };
   part("linears", linears);
+  part("int4", int4_linears);
+  part("turned", turned_rows);
   part("streams", streams);
   part("deltas", deltas);
+  part("delta blocks", delta_blocks);
+  if (only == "one block") short_runs(dv, std::array{5u});
   part("tokens", token_attention);
+  part("long slices", long_slices);
+  part("tops", choice_by_tops);
+  part("endings", endings);
   part("best", best_ids);
   part("experts", experts);
   std::puts("any_rows_test: OK");

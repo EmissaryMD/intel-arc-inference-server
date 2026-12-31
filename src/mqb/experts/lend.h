@@ -79,6 +79,7 @@ struct Lend {
   // buffers of the read ahead keep the experts they hold.
   bool holds_all(uint32_t walk) const;
   uint32_t most_left(bool staged, uint32_t walk) const;   // the highest level a prompt of that kind leaves the table at
+  uint32_t left(bool staged, uint32_t walk) const;        // the level reclaim() leaves it at now
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
   // Several requests: an idle request's own buffers lent too - add_request places the next-ranked missed experts past
   // every expert already placed (the scratch's, earlier requests') into `regions` and returns the group;

@@ -11,8 +11,7 @@ std::vector<model::CardSeat> CopySeats::add(const model::CrossingAsk& ask, uint3
   if (n == 1 || (ask.landings.empty() && ask.events == 0)) return seats;
   auto part = std::make_unique<Part>();
   if (!ask.landings.empty()) {
-    for (const model::LandingAsk& a : ask.landings)
-      part->boxes.push_back({"", a.rows, size_t(a.rows) * a.turns * a.row_bytes, a.counter_bytes, a.own_bytes});
+    part->boxes = boxes_of(ask);
     part->mail = std::make_unique<fiber::UbersMeerFiber::Mailbox>(std::span<l0::Context* const>(ctx_), part->boxes);
     part->mail->set_rounds(limit);
     part->landings.resize(n);

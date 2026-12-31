@@ -367,11 +367,15 @@ add_ocloc_kernel(linear_rows_int4_offset_KS3_M8 SOURCE ${CMAKE_CURRENT_SOURCE_DI
                  DEFINES FQ_KS=3 MAX_M=8 USE_16R=0 PACK_U16=0 SKIP_BF16=1)
 add_ocloc_kernel(linear_rows_int4_offset_KS3_M16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/linear/rows_int4_offset.cl
                  DEFINES FQ_KS=3 MAX_M=16 USE_16R=1 PACK_U16=1 SKIP_BF16=1)
+# Her decode and verify linears, up to 16 rows of int8 codes times the same packed weights.
+add_ocloc_kernel(linear_rows_int8_int4_offset_M16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/linear/rows_int8_int4_offset.cl
+                 DEPENDS ${B70_KERNEL_SRC_DIR}/linear/i8_i4.h)
 
 set_property(GLOBAL APPEND PROPERTY B70_MUSE_DFLASH_KERNELS kernel_linear_rows_int4_offset
                                                             kernel_linear_rows_int4_offset_M8
                                                             kernel_linear_rows_int4_offset_KS3_M8
-                                                            kernel_linear_rows_int4_offset_KS3_M16)
+                                                            kernel_linear_rows_int4_offset_KS3_M16
+                                                            kernel_linear_rows_int8_int4_offset_M16)
 
 # Flash-Next's linears at MM rows; the int4 ones past one row are linear_rows's below
 function(add_linear_decode_rows MM)
@@ -817,23 +821,21 @@ if(B70_MTP)
     endforeach()
   endif()
 endif()
-# Qwen3.8's one-card verify lists at M = 2..8 choose their head a step (head/gate.h): the full int8 head
-# (GATE 1) or the 2-bit candidate pass (linear_rows LAYOUT 3), drafter_candidate's top 64 a row, head/candidates.cl's gather of those
+# Qwen3.8's one-card steps whose ids no request reads the rows of, in blocks of M = 2..8 rows: the 2-bit candidate pass
+# (linear_rows LAYOUT 3, head/gate.h), drafter_candidate's top 64 a row, head/candidates.cl's gather of those
 # columns, the exact rescore (linear_rows_int8 at N 512 with the full head's knobs) and its argmax (GATE 2).
 if(B70_MTP AND B70_VERIFY_M8 AND B70_DFLASH)
   foreach(MM 2 3 4 5 6 7 8)
-    add_gemm_sm_variant(${MM} 5120 248320 1 2 WG GATE 1)
     add_gemm_sm_variant(${MM} 5120 248320 1 3 MG XA GATE 2)
     add_gemm_sm_variant(${MM} 5120 512 1 2 WG GATE 2)
     add_gemm_sm_variant(${MM} 5120 512 1 2 WG)   # the table row's own build, which gemm_sm_test runs (no gate argument)
   endforeach()
 endif()
-# at hidden 2048 (Qwen4-35B-A3B, the q4m shape set): the same head choice - its int8 head's own knobs (no wg), the 2-bit
+# at hidden 2048 (Qwen4-35B-A3B, the q4m shape set): the same candidate pass - the 2-bit
 # pass, the rescore at N 512 with the full head's knobs (its drafter's 8-row int8 row too); drafter_candidate's gate-2 build
 # above is shared (the same vocabulary).
 if(B70_Q4M AND B70_MTP AND B70_VERIFY_M8 AND B70_DFLASH)
   foreach(MM 2 3 4 5 6 7 8)
-    add_gemm_sm_variant(${MM} 2048 248320 1 2 GATE 1)
     add_gemm_sm_variant(${MM} 2048 248320 1 3 MG XA GATE 2)
     add_gemm_sm_variant(${MM} 2048 512 1 2 GATE 2)
     add_gemm_sm_variant(${MM} 2048 248320 1 3 MG XA)   # the table rows' own builds, which gemm_sm_test runs
@@ -2284,8 +2286,8 @@ b70_variant(linear SET lfm3 ROLE quant 7680 NAME linear_prompt_int8_quant_FMA_K7
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/linear/prompt_int8.cl DEFINES PF_QUANT_HAD=1 NBLK=8 PAD_K=1 FWHT_FMA=1)
 
 # Any number of rows in one binary
-foreach(form 0 1 2)
-  set(_tags bf16 fp8 int8)
+foreach(form 0 1 2 3)
+  set(_tags bf16 fp8 int8 int4)
   list(GET _tags ${form} tag)
   add_ocloc_kernel(linear_rows_tiles_${tag} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/linear/rows_tiles.cl DEFINES FORM=${form}
                    DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)

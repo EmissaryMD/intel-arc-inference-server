@@ -30,6 +30,7 @@
 #include "mqb/mnemosyne/kv_form.h"
 #include "mqb/loader/checkpoint.h"
 #include "mqb/loader/snapshot.h"
+#include "mqb/speculation/chat_pieces.h"
 #include "model/limits.h"
 
 namespace {
@@ -65,11 +66,12 @@ void lists() {
     for (const uint32_t requests : {1u, 2u, 8u, 8u * cards})
       for (const uint32_t form : {0u, 1u, 2u, 3u}) {
         const bool deterministic = form % 2 != 0, trees = form / 2 != 0;
-        const inkling2::Lists l({.max_len = 65536, .requests = requests, .deterministic = deterministic}, cards, true, trees);
-        CHECK_EQ(l.rows.size(), l.recipes.size());
+        const inkling2::Lists l({.max_len = 65536, .requests = requests, .deterministic = deterministic}, cards, trees);
+        const std::vector<ListRow>& table = l.table.rows;
+        CHECK_EQ(table.size(), l.table.made.size());
         // a list of `rows` rows for `runs` requests that stand at `pos`: 0 runs: a request's own
         const auto has = [&](ListRole role, uint32_t rows, uint32_t runs, uint32_t pos) {
-          return std::ranges::any_of(l.rows, [&](const ListRow& r) {
+          return std::ranges::any_of(table, [&](const ListRow& r) {
             return r.role == role && r.rows == rows && r.logits && (!deterministic || r.exact) && r.least <= runs &&
                    (runs ? r.most >= runs : r.most == 0) && r.from <= pos && (r.upto == 0 || pos < r.upto);
           });
@@ -77,23 +79,25 @@ void lists() {
         for (uint32_t rows = 1; rows <= inkling2::kRows; ++rows)
           for (const uint32_t pos : {0u, 20000u, 40000u, 100000u}) CHECK(has(ListRole::Step, rows, 0, pos));
         for (uint32_t had = 2; had <= inkling2::kRows; ++had)
-          for (uint32_t kept = 1; kept <= had; ++kept) CHECK_EQ(l.rows[l.keep_of(had, kept)].kept, kept);
+          for (uint32_t kept = 1; kept <= had; ++kept) CHECK_EQ(table[l.keep_of(had, kept)].kept, kept);
         for (uint32_t rows = 1; rows <= (requests > 1 ? inkling2::kStepRows : inkling2::kRows); ++rows)
           CHECK(has(ListRole::Best, rows, 1, 0));
         // draft trees: 8 and 16 rows of any requests, with the rows' best ids and one list that keeps their paths
-        CHECK_EQ(std::ranges::contains(l.rows, ListRole::Tree, &ListRow::role), trees);
+        CHECK_EQ(std::ranges::contains(table, ListRole::Tree, &ListRow::role), trees);
         CHECK_EQ(l.keep_tree != UINT32_MAX, trees);
         for (const uint32_t rows : inkling2::kTreeRows)
           for (uint32_t runs = 1; trees && runs <= std::min(requests, rows); ++runs)
-            CHECK(has(ListRole::Tree, rows, runs, 0) && has(ListRole::Best, rows, 1, 0));
-        if (trees) CHECK(l.recipes[l.keep_tree].tree && l.rows[l.keep_tree].kept == ListRow::kAny);
+            CHECK(has(ListRole::Tree, rows, runs, 0) && has(ListRole::Tree, rows, runs, 20000) && has(ListRole::Best, rows, 1, 0));
+        if (trees) CHECK(table[l.keep_tree].kept == ListRow::kAny);
         if (requests > 1)
           for (uint32_t runs = 1; runs <= requests; ++runs)
             for (uint32_t rows = std::max(2u, runs); rows <= std::min(runs * inkling2::kRows, inkling2::kStepRows); ++rows)
-              CHECK(has(ListRole::Step, rows, runs, 0) || (runs > 8 && rows < 9));
-        for (const ListRow& r : l.rows) {   // a row nobody asked for would write past its request's pages
+              CHECK((has(ListRole::Step, rows, runs, 0) && has(ListRole::Step, rows, runs, 20000)) || (runs > 8 && rows < 9));
+        for (const ListRow& r : table) {   // a row nobody asked for would write past its request's pages
           CHECK_EQ(r.whole, r.role == ListRole::Step || r.role == ListRole::Tree);
           CHECK(r.role != ListRole::Step || r.most == 0 || r.least * inkling2::kRows >= r.rows);
+          // a row's form follows from its position alone, --deterministic or not
+          if (r.whole) CHECK(r.exact && r.far == model::kInkling2.far_steps->from && (r.reads_far() ? r.upto == 0 : r.upto == r.far));
         }
       }
 }
@@ -103,8 +107,8 @@ void plans(std::span<l0::Context* const> two, const Release& checkpoint,
   const ModelFamily& family = inkling2::family();
   CHECK(family.takes(facts));
   for (const uint32_t cards : {1u, 2u})
-    for (const auto& [kv, pass] : {std::pair{KvForm::Bf16, PromptPass::L0}, std::pair{KvForm::Int8, PromptPass::L0},
-                                   std::pair{KvForm::Int8, PromptPass::L0Int8}})
+    for (const auto& [kv, pass] : {std::pair{KvForm::Bf16, mqb::prefill::Pass::L0}, std::pair{KvForm::Int8, mqb::prefill::Pass::L0},
+                                   std::pair{KvForm::Int8, mqb::prefill::Pass::L0Int8}})
       for (const uint32_t max_len : {65536u, family.info().trained_context})
         for (const auto& [requests, trees] :
              {std::pair{1u, false}, std::pair{8 * cards, false}, std::pair{1u, true}, std::pair{8 * cards, true}}) {
@@ -179,7 +183,10 @@ void chats(std::span<l0::Context* const> two, const Release& checkpoint, KvForm 
   const CopyAsk ask = settled(inkling2::family().info(), {.max_len = 65536, .requests = 2, .pool_pages = 10, .kv = kv}, 1);
   const auto one = shares(two.first(1), checkpoint, ask), pair = shares(two, checkpoint, ask);
   CHECK_EQ(one[0]->state_bytes(), pair[0]->state_bytes());
-  CHECK_EQ(one[0]->kv_row_bytes(), pair[1]->kv_row_bytes());
+  const auto row_bytes = [](const auto& cards) {
+    return mqb::speculation::kv_bytes({0, uint32_t(cards.size())}, cards[0]->kv_tensors(), 1);
+  };
+  CHECK_EQ(row_bytes(one), row_bytes(pair));
   CHECK_EQ(one[0]->kv_key(), pair[0]->kv_key());
   const auto state = [](const auto& cards, uint32_t request, uint32_t pos, bool load) {
     Pieces out;
@@ -188,7 +195,8 @@ void chats(std::span<l0::Context* const> two, const Release& checkpoint, KvForm 
   };
   const auto rows = [](const auto& cards, uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load) {
     Pieces out;
-    for (const auto& c : cards) c->kv_pieces(begin, end, pages, load, out);
+    for (uint32_t c = 0; c < cards.size(); ++c)
+      mqb::speculation::kv_pieces({c, uint32_t(cards.size())}, cards[c]->kv_tensors(), begin, end, pages, load, out);
     return out;
   };
   for (const uint32_t pos : positions) {
@@ -216,7 +224,7 @@ void chats(std::span<l0::Context* const> two, const Release& checkpoint, KvForm 
   }
   const std::array<uint32_t, 3> pages{5, 6, 2}, others{9, 1, 4};
   const uint32_t begin = mqb::mnemosyne::kKvPage / 2, end = 2 * mqb::mnemosyne::kKvPage + 17;
-  const size_t bytes = (end - begin) * one[0]->kv_row_bytes();
+  const size_t bytes = (end - begin) * row_bytes(one);
   const std::vector<uint8_t> chat = noise(bytes);
   load(rows(one, begin, end, pages, true), chat);
   CHECK(save(rows(one, begin, end, pages, false), bytes) == chat);
@@ -275,10 +283,10 @@ std::vector<Launched> launched(uint32_t card, const std::string& entry) {
 }
 
 void copies(std::span<l0::Context* const> ctx, const Release& checkpoint,
-            const CheckpointFacts& facts, PromptPass pass) {
+            const CheckpointFacts& facts, mqb::prefill::Pass pass) {
   const Unread family(checkpoint);
   const uint32_t cards = uint32_t(ctx.size());
-  const bool int8 = pass == PromptPass::L0Int8;
+  const bool int8 = pass == mqb::prefill::Pass::L0Int8;
   const CopyAsk ask = settled(family.info(), {.max_len = 8192, .requests = 2, .pool_pages = 16,
                                               .kv = int8 ? KvForm::Int8 : KvForm::Bf16, .pass = pass, .draft_trees = true}, cards);
   mqb::engine::Copy::Prompt prompt = mqb::engine::Copy::prompt_of(*family.info().settings, cards, ask);
@@ -399,6 +407,59 @@ void copies(std::span<l0::Context* const> ctx, const Release& checkpoint,
     copy.conductor().settle(0);
   }
 }
+// A request that comes to the position its full visits change their form at, and one near the start: a run ends there, and each
+// row takes the form of its position, alone and in one step with the other.
+void near_and_far(std::span<l0::Context* const> ctx, const Release& checkpoint, const CheckpointFacts& facts) {
+  const Unread family(checkpoint);
+  const uint32_t cards = uint32_t(ctx.size()), from = model::kInkling2.far_steps->from;
+  const CopyAsk ask = settled(family.info(), {.max_len = 2 * from, .requests = 2, .pool_pages = 2 * from / mqb::mnemosyne::kKvPage + 2}, cards);
+  mqb::engine::Copy copy(ctx, family, facts, ask, mqb::engine::Copy::prompt_of(*family.info().settings, cards, ask), {});
+  const std::vector<uint32_t> chat(from - 4, 7), few(40, 9);
+  for (const mqb::prefill::Run& run : {mqb::prefill::Run{.request = 0, .ids = chat, .last = true}, mqb::prefill::Run{.request = 1, .ids = few, .last = true}})
+    for (size_t at = 0; at < run.ids.size(); at += 1024) {
+      const size_t n = std::min<size_t>(1024, run.ids.size() - at);
+      const mqb::prefill::Run part{.request = run.request, .ids = run.ids.subspan(at, n), .last = at + n == run.ids.size()};
+      CHECK(!copy.read({.runs = {&part, 1}}).lost);
+    }
+  mqb::engine::BatchCards& batch = copy.batch();
+  const size_t full = size_t(std::ranges::count(checkpoint.desc.visits, false, [](const Inkling2Visit& v) { return v.window != 0; }));
+  // a step of `runs`, each in a list that is recorded for it; the launches of the full visits' attention in the far form, of the
+  // attention in the other, and its folds
+  const auto step = [&](std::span<const mqb::berghain::Run> runs, uint32_t deepest, size_t far, size_t near) {
+    uint32_t rows = 0;
+    for (const mqb::berghain::Run& r : runs) rows += uint32_t(r.ids.size());
+    const auto& table = batch.facts().lists;
+    const auto l = std::ranges::find_if(table, [&](const mqb::berghain::ListFacts& f) {
+      return !f.trees && f.rows == rows && f.least <= runs.size() && runs.size() <= f.most && f.from <= deepest && deepest < f.until;
+    });
+    CHECK(l != table.end());
+    ze_null::clear();
+    (void)batch.verify(uint32_t(l - table.begin()), runs, {});
+    for (const mqb::berghain::Run& r : runs) {
+      const mqb::berghain::Keep keep{r.request, uint32_t(r.ids.size()) - 1, 0, {}};
+      batch.commit({&keep, 1});
+    }
+    for (uint32_t r = 0; r < 2; ++r) copy.conductor().settle(r);
+    for (uint32_t card = 0; card < cards; ++card) {
+      const size_t has[] = {launched(card, "attention_rows_halves").size(), launched(card, "attention_step_window").size(),
+                            launched(card, "attention_step_window_reduce").size()};
+      if (has[0] != far || has[1] != near || has[2] != D::visit_count)
+        std::fprintf(stderr, "%zu runs, the deepest at %u, card %u: %zu far walks of %zu, %zu near ones of %zu, %zu folds of %u\n", runs.size(),
+                     deepest, card, has[0], far, has[1], near, has[2], uint32_t(D::visit_count));
+      CHECK(has[0] == far && has[1] == near && has[2] == D::visit_count);
+    }
+  };
+  const std::array<uint32_t, 4> ids{};
+  CHECK_EQ(batch.room(0), 4u);
+  const std::array<mqb::berghain::Run, 2> both{mqb::berghain::Run{0, std::span(ids).first(2), {}}, mqb::berghain::Run{1, std::span(ids).first(2), {}}};
+  step(both, copy.conductor().pos(0), 0, D::visit_count);
+  step(std::span(both).first(1), copy.conductor().pos(0), 0, D::visit_count);
+  CHECK_EQ(copy.conductor().pos(0), from);
+  CHECK(batch.room(0) > 4);
+  step(both, from, full, D::visit_count);   // the far request's run is named first and stands second
+  step(std::span(both).first(1), from + 2, full, D::visit_count - full);
+  step(std::span(both).last(1), copy.conductor().pos(1), 0, D::visit_count);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -421,7 +482,8 @@ int main(int argc, char** argv) {
   chats(two, checkpoint, KvForm::Int8, std::array{4096u});
   ze_null::whole(false);
   for (const uint32_t cards : {1u, 2u})
-    for (const PromptPass pass : {PromptPass::L0, PromptPass::L0Int8})
+    for (const mqb::prefill::Pass pass : {mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8})
       copies(std::span(two).first(cards), checkpoint, facts, pass);
+  for (const uint32_t cards : {1u, 2u}) near_and_far(std::span(two).first(cards), checkpoint, facts);
   std::printf("inkling2_family_test ok\n");
 }

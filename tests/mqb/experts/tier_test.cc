@@ -1,5 +1,5 @@
 // The routed experts' placement (src/mqb/experts/tier.h) on shapes of its own: the count a layer the room holds beside
-// the read ahead's two buffers, layers held whole first, the fill by a routing profile and without, the test
+// the read ahead's places, how many of those a start takes, layers held whole first, the fill by a routing profile and without, the test
 // placements, two cards of different room, and the K/V pool's segments out of the room. Host arithmetic.
 #include <array>
 #include <cstdint>
@@ -36,14 +36,43 @@ void rooms() {
     const uint32_t n = held(c.room, kExperts, false);
     const auto takes = [](size_t k) { return kLayers * k * kEach + 2 * (kExperts - k) * kEach; };
     if (takes(0) > bytes) {   // not even the two buffers of a whole layer
-      CHECK(c.room.bytes == 0 && n == 0 && c.ahead == kExperts * kEach && !all_held(b));
+      CHECK(c.room.bytes == 0 && n == 0 && c.ahead == 2 * kExperts * kEach && !all_held(b));
       continue;
     }
-    CHECK_EQ(c.ahead, ahead_buffer(kExperts, n, kEach));
-    CHECK(c.room.bytes + 2 * c.ahead == bytes && takes(n) <= bytes);
+    CHECK_EQ(c.ahead, 2 * ahead_buffer(kExperts, n, kEach));
+    CHECK(c.room.bytes + c.ahead == bytes && takes(n) <= bytes);
     CHECK(n == kExperts || takes(n + 1) > bytes);   // the largest count
     CHECK_EQ(all_held(b), n == kExperts);
   }
+}
+
+// Chunks that stand several layers apart: more places while they push no more than one in a hundred of a layer's experts off
+// the card, on every room the kept count and the memory fit each other, and a tier says what its card has.
+void places() {
+  constexpr uint32_t kMany = 512, kOf = 28;
+  uint32_t more = 0, least = 0;
+  for (size_t bytes = 2 * kMany * kEach; bytes <= size_t(kOf) * kMany * kEach + 777; bytes += 77'777) {
+    std::array<Budget, 2> b;
+    for (const bool apart : {false, true}) {
+      b[apart].experts = kMany, b[apart].first.assign(kOf, 0), b[apart].apart = apart;
+      b[apart].add(bytes, 0, kOf * kEach, 0, kEach);
+    }
+    const Budget::Card &two = b[0].cards[0], &c = b[1].cards[0];
+    const uint32_t n = held(two.room, kMany, false), m = held(c.room, kMany, false), off = kMany - m;
+    CHECK(c.fits && c.room.bytes + c.ahead == bytes && m <= n && 100 * (n - m) <= kMany);
+    CHECK_EQ(two.ahead, kAheadBuffers * size_t(kMany - n) * kEach);
+    CHECK_EQ(c.ahead, (c.ahead == two.ahead ? kAheadBuffers : kAheadPlaces) * size_t(off) * kEach);
+    CHECK_EQ(ahead_bytes(fill(b[1], 0, nullptr), kEach), c.ahead);
+    CHECK_EQ(fill(b[0], 0, nullptr).ahead, size_t(0));
+    CHECK_EQ(all_held(b[1]), all_held(b[0]));
+    if (off) ++(c.ahead == two.ahead ? least : more);
+    if (off && off <= 40) CHECK(c.ahead != two.ahead);
+  }
+  CHECK(more > 10 && least > 20);
+  CHECK_EQ(ahead_bytes(whole(kLayers, kExperts), kEach), size_t(0));
+  Budget b = budget({kLayers * 12 * kEach + 2 * 20 * kEach});
+  CHECK_EQ(ahead_bytes(fill(b, 0, nullptr, "none"), kEach), 2 * kExperts * kEach);   // a placement of a test
+  CHECK_EQ(ahead_bytes(fill(b, 0, nullptr, "all"), kEach), size_t(0));
 }
 
 void layers_first() {
@@ -51,7 +80,7 @@ void layers_first() {
   const Budget b = budget({whole + 4 * 10 * kEach + 2 * 22 * kEach}, 2);
   const Tier t = fill(b, 0, nullptr);
   CHECK(t.n_vram(0) == kExperts && t.n_vram(1) == kExperts && t.n_vram(2) == 10 && t.n_vram(5) == 10);
-  CHECK_EQ(b.cards[0].ahead, size_t(22) * kEach);
+  CHECK_EQ(b.cards[0].ahead, 2 * size_t(22) * kEach);
   // a room that does not take them whole: the same count everywhere
   const Tier few = fill(budget({6 * (2 * size_t(600) + 4 * kEach) + 2 * 26 * kEach}, 2), 0, nullptr);
   CHECK(few.n_vram(0) == 6 && few.n_vram(5) == 6);
@@ -60,10 +89,24 @@ void layers_first() {
     for (size_t bytes = 2 * kExperts * kEach; bytes <= 2 * kLayers * kExperts * kEach; bytes += 777) {
       const Budget at = budget({bytes}, first);
       const Budget::Card& c = at.cards[0];
-      CHECK_EQ(c.room.bytes + 2 * c.ahead, bytes);
+      CHECK(c.fits && c.room.bytes + c.ahead == bytes);
       for (const uint8_t whole : at.first)
-        CHECK(c.ahead >= ahead_buffer(kExperts, held(c.room, kExperts, whole), kEach));
+        CHECK(c.ahead >= 2 * ahead_buffer(kExperts, held(c.room, kExperts, whole), kEach));
     }
+}
+
+// The smallest card of a plan holds the two buffers of a whole layer and no expert; a byte less holds nothing.
+void smallest() {
+  for (const uint32_t few : {0u, 1u}) {   // layers held whole first
+    const size_t least = 2 * kExperts * kEach;
+    const Budget b = budget({least, least - 1}, few);
+    CHECK(b.cards[0].fits && b.cards[0].room.bytes == 0 && b.cards[0].ahead == 2 * kExperts * kEach);
+    CHECK(!b.cards[1].fits && b.cards[1].room.bytes == 0);
+  }
+  Budget none;   // a model without routed experts
+  none.add(500, 500, 0, 0, 0);
+  none.add(499, 500, 0, 0, 0);
+  CHECK(none.cards[0].fits && !none.cards[1].fits);
 }
 
 void fills() {
@@ -110,7 +153,7 @@ void segments() {
   CHECK_EQ(most_segments(b, seg, 100, 0), 3u);
   CHECK_EQ(most_segments(b, seg, 2, 0), 2u);
   const Budget less = with_segments(b, seg, 3);
-  CHECK(less.cards[0].segments == 9 * kEach && less.cards[0].room.bytes + 2 * less.cards[0].ahead == streamed + kEach);
+  CHECK(less.cards[0].segments == 9 * kEach && less.cards[0].room.bytes + less.cards[0].ahead == streamed + kEach);
   // every expert on the card: only what is left over, or `least` with experts leaving
   const Budget all = budget({every + 7 * kEach});
   CHECK(all_held(all) && most_segments(all, seg, 100, 0) == 2 && most_segments(all, seg, 100, 9) == 9);
@@ -143,7 +186,9 @@ void says() {
 
 int main() {
   rooms();
+  places();
   layers_first();
+  smallest();
   fills();
   segments();
   times();

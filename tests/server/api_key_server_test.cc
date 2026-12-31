@@ -14,6 +14,7 @@
 //     file keeping the keys before it; the names on the scheduler's series too.
 // Host only.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -38,6 +39,7 @@
 #include "check.h"
 #include "mqb/chat/dialects/qwen_xml.h"
 #include "server/api_key.h"
+#include "server/comes.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -326,7 +328,7 @@ struct Collector {
   }
   std::vector<std::string> wait(size_t n) {
     std::unique_lock<std::mutex> lock(mu);
-    CHECK(cv.wait_for(lock, std::chrono::seconds(10), [&] { return keys.size() >= n; }));
+    CHECK(cv.wait_for(lock, kHang, [&] { return keys.size() >= n; }));
     return keys;
   }
 };
@@ -401,12 +403,16 @@ void case_named_keys() {
 
   // max_concurrent=1: alice's second request while her first runs is refused at once, bob's is not limited by it
   engine.step_us = 150 * 1000;
-  std::thread first([&] { check_served(send(port, kChat, kAlice)); });
-  for (int i = 0; i < 200; ++i) {
+  std::atomic<bool> ended{false};
+  std::thread first([&] {
+    check_served(send(port, kChat, kAlice));
+    ended = true;
+  });
+  CHECK(comes([&] {
     const httplib::Result status = send(port, {"GET", "/v1/status", nullptr}, kAlice);
-    if (status && json::parse(status->body).at("running") == 1) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+    return ended || (status && json::parse(status->body).at("running") == 1);
+  }));
+  CHECK(!ended);
   const auto t0 = std::chrono::steady_clock::now();
   const httplib::Result busy = send(port, kChat, kAlice);
   CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(150));   // not queued behind the first

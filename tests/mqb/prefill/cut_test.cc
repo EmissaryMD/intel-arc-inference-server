@@ -59,6 +59,7 @@ void holds(const mqb::prefill::Plan& p, const std::vector<RunAt>& runs, const mq
       const mqb::prefill::Chunk& c = p.chunks.at(chunk);
       CHECK_EQ(c.walk, w);
       CHECK_EQ(c.index, i);
+      CHECK_EQ(c.lane, i % std::max(cut.lanes, 1u));
       CHECK_EQ(c.of, p.walks[w].chunks);
       CHECK(c.rows > 0 && c.rows <= room.rows);
       CHECK_EQ(c.split.rows(), c.rows);
@@ -95,14 +96,14 @@ void holds(const mqb::prefill::Plan& p, const std::vector<RunAt>& runs, const mq
         row += t.rows, at[t.run] += t.rows;
       }
       CHECK_EQ(row, c.rows);
-      // a run that goes on in the next chunk is cut on a multiple from its first row here, whatever points lie inside
+      // a run that goes on in the next chunk is cut on a multiple from its first row here, or by position, whatever points lie inside
       for (size_t k = 0; k < runs.size(); ++k) {
         uint32_t rows = 0;
         const mqb::prefill::Part* end = nullptr;
         for (const mqb::prefill::Part& t : c.parts)
           if (t.run == k) rows += t.rows, end = &t;
         if (end && !end->snap && at[k] < runs[k].pos + runs[k].n && cut.multiple > 1 && rows >= cut.multiple)
-          CHECK_EQ(rows % cut.multiple, 0u);
+          CHECK_EQ((cut.by_position ? at[k] : rows) % cut.multiple, 0u);
         const uint32_t of = runs[k].cut_end != 0 ? runs[k].cut_end - runs[k].cut_from : runs[k].n;
         if (end && !end->snap && at[k] < runs[k].pos + runs[k].n) CHECK(of > cut.whole);   // else it goes whole
       }
@@ -140,6 +141,7 @@ void every_plan() {
     cut.even = d.below(2) ? 64u << d.below(3) : 0;
     cut.even_from = d.below(2) ? 1024 : 0;
     cut.multiple = d.below(2) ? 64 : 1;
+    cut.by_position = d.below(2);
     cut.whole = d.below(2) ? 384 : 0;
     cut.slack = d.below(2) ? 256 : 0;
     cut.runs = 8;
@@ -209,6 +211,11 @@ void every_value() {
   CHECK(rows(base, two, room) == (List{2024, 476}));   // 1048 rows of the second, down to 1024
   CHECK(rows(with([](mqb::prefill::Cut& c) { c.multiple = 1; }), two, room) == (List{2048, 452}));
   CHECK(rows(with([](mqb::prefill::Cut& c) { c.whole = 1500; }), two, room) == (List{1000, 1500}));
+  // by position: a prompt that goes on from 1,003 has its chunks end at 3,008, 5,056 and 7,104; one from a multiple is cut the same
+  const mqb::prefill::Cut by_position = with([](mqb::prefill::Cut& c) { c.by_position = true; });
+  const std::vector<RunAt> from{{.request = 0, .pos = 1003, .n = 6200}}, on_grid{{.request = 0, .pos = 1024, .n = 6200}};
+  CHECK(rows(base, from, room) == (List{2048, 2048, 2048, 56}) && rows(by_position, from, room) == (List{2005, 2048, 2048, 99}));
+  CHECK(rows(by_position, on_grid, room) == rows(base, on_grid, room) && rows(by_position, two, room) == rows(base, two, room));
   CHECK(rows(with([](mqb::prefill::Cut& c) { c.whole = 1499; }), two, room) == rows(base, two, room));
   const std::vector<RunAt> part{two[0], {.request = 1, .n = 1500, .cut_from = 0, .cut_end = 9000}};
   CHECK(rows(with([](mqb::prefill::Cut& c) { c.whole = 1500; }), part, room) == rows(base, two, room));   // of a longer cut

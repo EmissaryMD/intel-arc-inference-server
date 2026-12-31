@@ -58,10 +58,10 @@ struct Muse15Desc {
   size_t fq4_bytes(uint32_t K, uint32_t N) const { return size_t(N) * K / 2 + size_t(N) * (K / group) * 4; }
   // Every packed text tensor: the layers' linears, the embedding and lm_head (14,361,904,128 for the release).
   size_t text_weight_bytes() const;
+  bool operator==(const Muse15Desc&) const = default;
   // One position's K/V bytes in each kind of layer: a sliding layer bf16, a global layer 4-bit codes + the fp16
   // scale and offset of each group of kv_group.
   size_t sliding_kv_bytes() const { return size_t(2) * kv_n() * 2; }                                  // 1024
-  size_t global_kv_bytes() const { return size_t(2) * (kv_n() / 2 + kv_n() / kv_group * 4); }       // 320
 };
 
 // The published model. A process-lifetime singleton.

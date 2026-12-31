@@ -1662,16 +1662,11 @@ foreach(name IN LISTS B70_INKLING_PREFILL_KERNELS)
   endif()
 endforeach()
 # a row step's attention (rows<R>x<N>): attention_step_window's row form at 2 / 4 / 8 / 16 rows (one fma chain a head and row: a
-# row's one-request bits) beside the DPAS row forms and a request's own paged builds at 2 / 3 / 4 / 8 rows, one card's
+# row's one-request bits) beside a request's own paged builds at 2 / 3 / 4 / 8 rows, one card's
 # heads and a tp card's half.
 foreach(name IN LISTS B70_INKLING_KERNELS)
   if(name MATCHES "^attention_step_window_M(2|3|4|8|16)_T32_Q(24KV8|12KV4)_.*_ROWS$" OR
      name MATCHES "^attention_step_window_M(2|3|4|8)_T32_Q(24KV8|12KV4)_.*_PAGED$")
-    add_dependencies(probe_ink_attn_depth kernel_${name})
-  endif()
-endforeach()
-foreach(name IN LISTS B70_INKLING_KERNELS)
-  if(name MATCHES "^attention_prompt_window_Q24KV8_.*_PAIR_ROWS$")
     add_dependencies(probe_ink_attn_depth kernel_${name})
   endif()
 endforeach()

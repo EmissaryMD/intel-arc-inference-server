@@ -187,14 +187,6 @@ inline constexpr uint32_t kPfC = 2048, kPfCWide = 4096;
 // the scratch widths the kernels that bake M are built at (4096, 8192, 16384).
 inline constexpr uint32_t kPfCMax = 16384;
 inline uint32_t pf_wide_rows(uint32_t C) { return C <= kPfC ? kPfC : C <= kPfCWide ? kPfCWide : C <= 8192 ? 8192 : kPfCMax; }
-// A chunk with fewer rows than the settings' experts.copy_from_rows reads its missed experts in place. Under tp only a
-// pair's two chunks use the ring (they share each copy), and only as pf_ring_staged says: a chunk alone reads in place
-// at every length.
-// A pair uses the ring when its two chunks' rows together reach that number (a chunk alone: C1 = 0) - the copy is paid
-// once for both.
-inline bool pf_ring_staged(const model::Qwen4ExpDesc& d, uint32_t C0, uint32_t C1) {
-  return C0 + C1 >= model::q4_settings(d).experts->copy_from_rows;
-}
 inline constexpr uint32_t kPfTm = 32;                          // the grouped GEMM's tile rows (experts_prompt_bf16 TM)
 inline constexpr uint32_t kPfSlab = 1024;                      // a whole slab of a dense linear
 inline constexpr uint32_t kPfDenseLast = 2050;                 // the last position with <= 2051 visible (dense flash)
@@ -573,17 +565,13 @@ struct SnapRun {
 };
 inline constexpr uint32_t kSnapTailRows = 3;   // the open block's raw keys (idx_compress - 1)
 size_t state_snapshot_bytes(const model::Qwen4ExpDesc& d, bool mtp);
-// `begin` a multiple of 4 (the prefix cache's begin is a multiple of kBlock 2048): KV rows of [begin, end) and the
-// keys of the complete blocks [begin / 4, floor(end / 4)).
-size_t kv_snapshot_bytes(const model::Qwen4ExpDesc& d, uint32_t begin, uint32_t end, bool mtp)
-  pre(begin <= end && begin % d.idx_compress == 0);
 std::vector<SnapRun> state_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, bool mtp);
 // --- the planner ---------------------------------------------------------------------------------------
 // One device's plan in memory_line()'s components: model = weights + RoPE; kv = KV + indexer keys + tails;
-// decode_state = control + GDN state + conv ring + PLE state + the decode scratch + the crossing under tp.
+// decode_state = control + GDN state + conv ring + PLE state + the decode scratch.
 struct DevicePlan : mqb::serve::MemoryComponents {
   uint32_t device = 0, first = 0, end = 0;   // its layers [first, end)
-  size_t weights = 0, rope = 0, state = 0, scratch = 0, link = 0;
+  size_t weights = 0, rope = 0, state = 0, scratch = 0;
   bool mtp = false;                          // the MTP head's weights are in `weights` (the last device)
   // apply_tier: its layers' routed experts in VRAM / all of them, and the non-resident ones'
   // bytes (in pinned host memory, not in `weights`)
@@ -629,7 +617,7 @@ mqb::experts::Budget expert_budget(const model::Qwen4ExpDesc& d, const model::Q4
 // The experts that lie in host memory; `card`: the card's descriptor, whose expert is a half under tp.
 size_t host_bytes(const mqb::experts::Tier& t, const model::Qwen4ExpDesc& card);
 // The plan with a tier: each device's weights (and model) less its layers' non-resident experts' blocks; each device
-// adds the read ahead's two buffers, each its layers' most misses.
+// adds the read ahead's memory (mqb::experts::ahead_bytes).
 void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const mqb::experts::Tier& t);
 
 // --- tensor parallel (`--parallel tp`) -----------------------------------------------------------------
@@ -766,18 +754,12 @@ inline constexpr uint32_t kTpPleHalo = 11;
 // and diagnostic rows, H, the ids and the head pass's R rows - 0.38-0.52 GB a card at 32768 (145-197 experts),
 // 0.40-0.57 under tp, more with the context (the score rows).
 // Which width a start takes stands in the settings (prompt.cut's `width` and `wider`, model/chunk_width.h).
-// The bytes of a device's prefill the tier borrows between prefills at `rows` (Units::lend, + the read ahead's two
-// buffers of `ring` bytes; under tp, `tp_one` = the whole descriptor: + the pair's fold slots and down rows; past
+// The bytes of a device's prefill the tier borrows between prefills at `rows` (Units::lend, + the read ahead's
+// `ahead` bytes; under tp, `tp_one` = the whole descriptor: + the pair's fold slots and down rows; past
 // kPfC rows not under tp, + the prompt-only rows' tails).
 size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one,
-                     size_t ring);
+                     size_t ahead);
 inline constexpr uint32_t kPfCLong = 8192;   // the long scratch
-// A decode step projected (mqb::experts::token_ms) over the residents it sees: the budget's room and the bytes a prompt
-// scratch of `rows` rows lends the experts between prompts, filled in the rank of `counts` (the routing profile; null: id
-// order, every expert alike). `cpu`: the host computes a share of the experts in its memory. Only one card's step counts
-// that share: a card's half expert at one row costs the CPU more than the link there.
-double lent_step_ms(const model::Qwen4ExpDesc& d, mqb::experts::Budget b, uint32_t max_len, uint32_t rows,
-                    const std::vector<uint32_t>* counts, bool cpu);
 // The widest prompt-pass scratch (kPfC, kPfCWide, 8192, kPfCMax) whose binaries `built` reports, every narrower one's
 // too (kPfC always: prepare_prefill names a missing one). A shape set is built at fewer widths than Flash-Next
 // (the add_<folder>_shape_set lines of src/kernels/<folder>/CMakeLists.txt), and the planner picks no wider.

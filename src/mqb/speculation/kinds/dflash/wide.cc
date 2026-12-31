@@ -120,8 +120,49 @@ class Packed4 final : public WideLinear {
   const Kernel gemm_, columns_;
 };
 
+// Dense products over bf16 tiles, unpacked a slab of columns at a time.
+class Bf16Tiles final : public WideLinear {
+ public:
+  Bf16Tiles(l0::Context& ctx, const kernels::drafter::Shape& s, uint32_t widest)
+      : kernels_(ctx, false), H_(s.H), KV_(2 * s.NKV * s.HD), widest_(widest) {}
+
+  Room room(const PromptBind& b) override {
+    constexpr uint32_t kTile = blocks::DenseProduct::kTile;
+    const auto fits = [&](uint32_t m, uint32_t columns) { return rows_bytes(m) + slab_bytes(columns) <= b.scratch_bytes; };
+    uint32_t m = b.n;
+    while (m > kTile && !fits(m, kTile)) m = mqb::prefill::pad256(m / 2);
+    if (!fits(m, kTile)) too_small(b.scratch_bytes, m);
+    for (columns_ = kernels::linear::kPfSlabWidth; columns_ > kTile && !fits(m, columns_);) columns_ /= 2;
+    rows_ = mqb::prefill::pad256(m);
+    void *const fc = at(b.scratch, size_t(rows_) * H_ * 2), *const kv = at(fc, size_t(rows_) * H_ * 4);
+    slab_ = at(kv, size_t(rows_) * KV_ * 4);
+    return {.rows = m, .x = b.scratch, .fc = fc, .kv = kv};
+  }
+  Sums product(Launcher&, l0::CmdList& into, const PromptBind&, const blocks::StepLinear& of, const void* x, uint32_t n,
+               void* out) override {
+    const blocks::Launch launch{into};
+    const blocks::RowsLinear tiles{of.w};
+    blocks::PromptLinear{.w = of.w, .direct_most = kernels::linear::kPfQ4MaxRows, .columns = columns_, .slab = slab_}.record(
+        kernels_, launch, [&](void* to, uint32_t n0, uint32_t columns) { tiles.unpack(kernels_, launch, to, n0, columns); }, n,
+        rows_, x, out, of.w.N);
+    return {.scales = out};   // (none are multiplied in)
+  }
+
+ private:
+  size_t rows_bytes(uint32_t m) const { return size_t(mqb::prefill::pad256(m)) * (size_t(H_) * 6 + size_t(KV_) * 4); }
+  size_t slab_bytes(uint32_t columns) const { return size_t(widest_) * columns * 2; }
+
+  blocks::KernelSet kernels_;
+  const uint32_t H_, KV_, widest_;
+  uint32_t rows_ = 0, columns_ = 0;
+  void* slab_ = nullptr;
+};
+
 }  // namespace
 
+std::unique_ptr<WideLinear> bf16_wide(l0::Context& ctx, const kernels::drafter::Shape& shape, uint32_t widest) {
+  return std::make_unique<Bf16Tiles>(ctx, shape, widest);
+}
 std::unique_ptr<WideLinear> tiled_wide(l0::Context& ctx, const kernels::drafter::Shape& shape, uint32_t fc_inputs,
     bool int4) {
   return std::make_unique<Tiled>(ctx, shape, fc_inputs, int4);

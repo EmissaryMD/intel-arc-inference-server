@@ -154,13 +154,15 @@ const snd::Kernels& kernels_of() {
 
 class Clips final : public snd::ClipUnits {
  public:
-  Clips(const mqb::media_tower::Ask& ask, const mqb::media_tower::AudioTower& tower, Desc desc, uint32_t request_seconds)
-      : ClipUnits(ask, tower, desc.out, mqb::media_tower::config_id("audio_token_id", ask.served, ask.dir), request_seconds),
-        dir_(ask.dir), desc_(std::move(desc)) {}
+  Clips(const mqb::media_tower::Ask& ask, const mqb::media_tower::AudioTower& tower, uint32_t request_seconds)
+      : Clips(ask, tower, sound_desc(std::string(ask.dir), tower), request_seconds) {}
   mqb::media_tower::Tower::Memory memory() const override { return sound_memory(desc_, most_rows()); }
   std::unique_ptr<mqb::media_tower::Tower> tower(l0::Context& card) const override { return make_sound(card, dir_, desc_, most_rows()); }
 
  private:
+  Clips(const mqb::media_tower::Ask& ask, const mqb::media_tower::AudioTower& tower, Desc desc, uint32_t request_seconds)
+      : ClipUnits(ask, tower, desc.out, mqb::media_tower::config_id("audio_token_id", ask.served, ask.dir), request_seconds),
+        dir_(ask.dir), desc_(std::move(desc)) {}
   std::string dir_;
   Desc desc_;
 };
@@ -186,15 +188,8 @@ Desc sound_desc(const std::string& dir, const mqb::media_tower::AudioTower& t) {
   if (const auto rope = text->object("rope_parameters")) rope->number("rope_theta", t.theta);
   Desc d{.tower = t, .out = 2048, .attends = {}};
   if (const auto served = Config::root(dir).object("text_config")) d.out = served->width("hidden_size", d.out);
-  const common::json::Value* const types = text->find("layer_types");
-  if (types == nullptr || !types->is_array() || types->arr().size() != t.layers)
-    text->refuse("layer_types", "names no type for each of the " + std::to_string(t.layers) + " layers");
-  for (const common::json::Value& type : types->arr()) {
-    const std::string name = type.is_string() ? type.str() : "";
-    if (name != "conv" && name != "full_attention")
-      text->refuse("layer_types", "holds \"" + name + "\", which is neither conv nor full_attention");
-    d.attends.push_back(name == "full_attention");
-  }
+  static constexpr std::array kLayers = std::to_array<mqb::loader::LayerName<bool>>({{"conv", false}, {"full_attention", true}});
+  d.attends = text->layer_kinds(t.layers, kLayers);
   return d;
 }
 
@@ -208,9 +203,7 @@ mqb::media_tower::Tower::Memory sound_memory(const Desc& desc, uint32_t rows, ui
 
 std::unique_ptr<mqb::media_tower::Units> media_units(const mqb::media_tower::Ask& ask, const mqb::media_tower::AudioTower& tower,
                                                      uint32_t request_seconds) {
-  const std::string dir(ask.dir);
-  if (ask.kind != mqb::media_tower::Kind::Audio || !has_audio(dir)) return nullptr;
-  return std::make_unique<Clips>(ask, tower, sound_desc(dir, tower), request_seconds);
+  return mqb::media_tower::units_of<Clips>(ask, mqb::media_tower::Kind::Audio, has_audio, tower, request_seconds);
 }
 
 }  // namespace model::d1

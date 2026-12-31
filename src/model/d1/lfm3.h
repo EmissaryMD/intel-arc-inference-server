@@ -1,9 +1,11 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "common/json.h"
+#include "mqb/loader/config_check.h"
 
 // LFM3's text model as data - the backbone of LiquidAI's d1-2B (config.json model_type `lfm3_vl`) and d1-Omni-2B
 // (`lfm3_omni`), the same text model in both, its `text_config` model_type `lfm3`; the vision tower, audio encoder,
@@ -17,6 +19,9 @@
 namespace model {
 
 enum class Lfm3Layer : uint8_t { Conv, Full, Sliding };
+// as config.json's layer_types names them
+inline constexpr std::array kLfm3LayerNames = std::to_array<mqb::loader::LayerName<Lfm3Layer>>(
+    {{"conv", Lfm3Layer::Conv}, {"full_attention", Lfm3Layer::Full}, {"sliding_attention", Lfm3Layer::Sliding}});
 
 struct Lfm3Desc {
   std::string name = "d1-Omni-2B";   // d1-2B for `lfm3_vl`

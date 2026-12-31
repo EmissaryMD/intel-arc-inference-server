@@ -185,7 +185,6 @@ struct PrefillLazySizes {
   [[=gs::scratch]] size_t pf_split = 0;  // the split flash's span partials for one sequence's deepest short chunk
 };
 struct PrefillScratchSizes : PrefillLazySizes {
-  [[=gs::scratch]] size_t ids = 0;
   [[=gs::scratch]] size_t resid = 0;
   [[=gs::scratch]] size_t x = 0;
   [[=gs::scratch]] size_t partials = 0;

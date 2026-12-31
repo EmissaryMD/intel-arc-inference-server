@@ -7,6 +7,7 @@
 
 #include "mqb/chat/json_exact.h"
 #include "mqb/chat/parser.h"
+#include "mqb/chat/text.h"
 
 namespace model::qwen4 {
 namespace {
@@ -21,39 +22,6 @@ const char* const kReasoningIds = "b70.reasoning_ids";
 
 // encoding_qwen4.py's _as_text: a string as it is, anything else as json.dumps.
 std::string as_text(const ojson& v) { return v.is_string() ? v.get<std::string>() : mqb::chat::python_dumps(v); }
-
-// Python's str.isspace() for one code point.
-bool py_space(uint32_t c) {
-  return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
-         (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
-}
-
-// The code point starting at byte i of valid UTF-8, and its length.
-uint32_t code_at(const std::string& s, size_t i, size_t& len) {
-  const auto b = [&](size_t k) { return uint32_t(uint8_t(s[i + k])); };
-  const uint32_t c = b(0);
-  if (c < 0x80) return len = 1, c;
-  if (c < 0xE0) return len = 2, (c & 0x1F) << 6 | (b(1) & 0x3F);
-  if (c < 0xF0) return len = 3, (c & 0x0F) << 12 | (b(1) & 0x3F) << 6 | (b(2) & 0x3F);
-  return len = 4, (c & 0x07) << 18 | (b(1) & 0x3F) << 12 | (b(2) & 0x3F) << 6 | (b(3) & 0x3F);
-}
-
-std::string lstrip(const std::string& s) {
-  size_t i = 0, len = 0;
-  while (i < s.size() && py_space(code_at(s, i, len))) i += len;
-  return s.substr(i);
-}
-
-std::string rstrip(const std::string& s) {
-  size_t end = s.size();
-  while (end > 0) {
-    size_t start = end - 1, len = 0;
-    while (start > 0 && (uint8_t(s[start]) & 0xC0) == 0x80) --start;
-    if (!py_space(code_at(s, start, len))) break;
-    end = start;
-  }
-  return s.substr(0, end);
-}
 
 struct Pieces {
   std::vector<mqb::chat::PromptPiece> out;
@@ -183,7 +151,7 @@ void tool_call(Pieces& p, const ojson& tc) {
   if (!name.is_string()) throw std::invalid_argument("tool call name must be a string");
   ojson args = src.value("arguments", ojson());
   if (args.is_string()) {   // a JSON text (the request path parsed those under "function" already)
-    const std::string text = rstrip(lstrip(args.get<std::string>()));
+    const std::string text = mqb::chat::py_rstrip(mqb::chat::py_lstrip(args.get<std::string>()));
     if (mqb::chat::json_nests_past(text))
       throw std::invalid_argument("tool call arguments nest more than " + std::to_string(mqb::chat::kMaxJsonDepth) + " levels deep");
     args = text.empty() ? ojson() : ojson::parse(text, nullptr, false);
@@ -215,15 +183,15 @@ void assistant(Pieces& p, const ojson& m) {
   // the content's outer whitespace (Python's str.strip), so a past turn re-encodes to the same ids - each end up to
   // the first image's markers
   for (mqb::chat::PromptPiece& piece : block.out)
-    if (piece.special || !(piece.text = lstrip(piece.text)).empty()) break;
+    if (piece.special || !(piece.text = mqb::chat::py_lstrip(piece.text)).empty()) break;
   for (auto it = block.out.rbegin(); it != block.out.rend(); ++it)
-    if (it->special || !(it->text = rstrip(it->text)).empty()) break;
+    if (it->special || !(it->text = mqb::chat::py_rstrip(it->text)).empty()) break;
   const ojson reasoning = m.contains("reasoning_content") ? m.at("reasoning_content") : m.value("reasoning", ojson());
   p.sp("<think>");
   if (const auto ids = m.find(kReasoningIds); ids != m.end())
-    p.out.push_back({rstrip(lstrip(reasoning_text(reasoning))), false, ids->get<std::vector<uint32_t>>()});
+    p.out.push_back({mqb::chat::py_rstrip(mqb::chat::py_lstrip(reasoning_text(reasoning))), false, ids->get<std::vector<uint32_t>>()});
   else
-    p.dt(rstrip(lstrip(reasoning_text(reasoning))));
+    p.dt(mqb::chat::py_rstrip(mqb::chat::py_lstrip(reasoning_text(reasoning))));
   p.sp("</think>");
   for (mqb::chat::PromptPiece& piece : block.out) piece.special ? p.sp(piece.text) : p.dt(piece.text);
   p.images.insert(p.images.end(), block.images.begin(), block.images.end());

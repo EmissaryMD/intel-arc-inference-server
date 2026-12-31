@@ -27,14 +27,6 @@ FACTS = re.compile(r"\b(lanes?|turns?|stagger|kAheadBuffers|index)\b")
 
 # (file, what the line holds): why it is no order of chunks
 ALLOWED = {
-    ("mistral5/prompt.cc", "experts_->shared("): "the host's experts read ahead: which chunk begins and which ends the shared copies",
-    ("qwen4/units.cc", "e->shared("): "the host's experts read ahead: which chunk begins and which ends the shared copies",
-    ("qwen4/units.cc", "chunk.index > lanes_"): "the n-gram rows read from the drive: the chunks whose staging is free again",
-    ("qwen4/units.cc", "prompt_rows->ahead()"): "the n-gram rows read from the drive: behind the call's last chunk",
-    ("qwen4/units.cc", "prompt_rows->ended("): "the n-gram rows read from the drive: the chunks that have ended",
-    ("qwen4/prompt.cc", "ple.ready"): "the n-gram rows read from the drive: the host's event behind them",
-    ("flash_next/prompt_rows.cc", "SyncEventPool"): "the n-gram rows read from the drive: the host's events behind them",
-    ("flash_next/prompt_rows.h", "SyncEventPool"): "the n-gram rows read from the drive: the host's events behind them",
 }
 
 

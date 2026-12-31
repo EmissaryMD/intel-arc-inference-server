@@ -108,7 +108,7 @@ size_t diff(const std::vector<T>& a, const std::vector<T>& b) {
   for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) n += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
   return n;
 }
-// One row of the int8 prompt pass: the codes, the scale (the fp16 value as fp32) and each 256-group's sum of codes.
+// One row's int8 activation (the int8 prompt pass, a step): the codes, the scale (the fp16 value as fp32) and each 256-group's sum of codes.
 struct I8Row {
   std::vector<int8_t> c;
   float s = 0;
@@ -255,13 +255,14 @@ void exact(Tally& t, const T& got, const T& want, const std::string& what) {
   if (n) std::fprintf(stderr, "%s: %zu values differ\n", what.c_str(), n);
   t.fail(what, n ? 1 : 0, 1);
 }
-// The int8 outputs of a prompt-pass row kernel, sized as the engine sizes them: codes [Mp][n], scales [Mp], group sums
-// [n / 256][Mp], Mp the chunk rounded up to 128 rows.
+// The int8 outputs of a row kernel, sized as the engine sizes them: codes [Mp][n], scales [Mp], group sums [n / 256][Mp], Mp a
+// prompt's chunk rounded up to 128 rows, or the `stride` of a step (kStride).
+constexpr uint32_t kStride = 32;   // mqb::blocks::Rows::kStride
 struct I8Bufs {
   uint32_t Mp, n;
   void *xq, *xs, *xsum;
-  I8Bufs(Dev& dev, uint32_t C, uint32_t n_)
-      : Mp((C + 127) / 128 * 128),
+  I8Bufs(Dev& dev, uint32_t C, uint32_t n_, uint32_t stride = 0)
+      : Mp(stride ? stride : (C + 127) / 128 * 128),
         n(n_),
         xq(dev.filled(size_t(Mp) * n, kFill)),
         xs(dev.filled(size_t(Mp) * 4, kFill)),
@@ -361,7 +362,7 @@ std::vector<uint16_t> norm_values(const std::vector<float>& x, const std::vector
   for (size_t i = 0; i < x.size(); ++i) y[i] = f32_to_bf16(x[i] * r * g[i]);
   return y;
 }
-void norm_q(Dev& dev, l0::Module& mod, uint32_t rows, bool i8, Tally& t, const std::string& tag) {
+void norm_q(Dev& dev, l0::Module& mod, uint32_t rows, bool i8, Tally& t, const std::string& tag, uint32_t stride = 0) {
   const std::vector<float> g = gains(kHidden);
   void* d_g = dev.up(g);
   for (uint32_t shift = 0; shift < (rows == 1 ? uint32_t(kNCls) : 1u); ++shift) {
@@ -377,7 +378,7 @@ void norm_q(Dev& dev, l0::Module& mod, uint32_t rows, bool i8, Tally& t, const s
     std::vector<uint16_t> got16;
     std::vector<I8Row> got8;
     if (i8) {
-      const I8Bufs b(dev, rows, kHidden);
+      const I8Bufs b(dev, rows, kHidden, stride);
       b.bind(k, 2);
       dev.run(k, 1, rows);
       got8 = b.rows(dev, rows, t, tag + " residual_step_fp32_norm_quant");
@@ -800,7 +801,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
     const std::vector<float> s = summable(sums);
     std::copy(s.begin(), s.end(), ss_h.begin() + size_t(m) * G);
   }
-  void* d_xq = dev.filled(size_t(M) * kHidden * 2, kFill);
+  const I8Bufs b(dev, M, kHidden, kStride);
   auto run_norm_q = [&](void* h, void* ssh, void* pmh, void* pmn) {
     l0::Kernel k = mod.kernel("residual_step_fp32_post_norm_quant");
     k.group_size(256);
@@ -810,18 +811,17 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
     k.arg_ptr(3, pmh);
     k.arg_ptr(4, pmn);
     k.arg(5, G);
-    k.arg_ptr(6, d_xq);
+    b.bind(k, 6);
     dev.run(k, G, M);
   };
   run_norm_q(dev.up(h2), dev.up(ss_h), dev.up(mh), dev.up(mn));
-  auto gxq = dev.down<uint16_t>(d_xq, size_t(M) * kHidden);
+  std::vector<I8Row> got8 = b.rows(dev, M, t, tag + " residual_step_fp32_post_norm_quant");
   for (uint32_t m = 0; m < M; ++m) {
     Sum tot;
     for (uint32_t g = 0; g < G; ++g) tot.v += double(ss_h[size_t(m) * G + g]);
-    exact(t, slice(gxq, size_t(m) * kHidden, kHidden),
-          act_values(norm_values(widen(h2.data() + size_t(m) * kHidden, kHidden), next,
-                                 rstd(tot.f(), kHidden, kRmsEps))),
-          tag + " residual_step_fp32_post_norm_quant row " + std::to_string(m));
+    const std::vector<uint16_t> y =
+        norm_values(widen(h2.data() + size_t(m) * kHidden, kHidden), next, rstd(tot.f(), kHidden, kRmsEps));
+    t.fail(tag + " residual_step_fp32_post_norm_quant row " + std::to_string(m), diff(i8_of(y), got8[m]), kHidden);
   }
 
   // --- the three in a row, as the step runs them: the recipe's post norm + add + next norm + activation
@@ -829,7 +829,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
   run_post_h(d_a, d_ssa, d_h);
   run_norm_q(d_h, d_ssh, d_mh, d_mn);
   gh = dev.down<uint16_t>(d_h, size_t(M) * kHidden);
-  gxq = dev.down<uint16_t>(d_xq, size_t(M) * kHidden);
+  got8 = b.rows(dev, M, t, tag + " post_a + post_h + post_norm_q");
   for (uint32_t m = 0; m < M; ++m) {
     const std::string what = tag + " post_a + post_h + post_norm_q row " + std::to_string(m);
     const std::vector<float> a = widen(ga.data() + size_t(m) * kHidden, kHidden);
@@ -840,8 +840,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
     const std::vector<float> hn = widen(gh.data() + size_t(m) * kHidden, kHidden);
     act_some_r(t, rstd_window(sum_sq(hn), kHidden, kRmsEps), kHidden,
                [&](size_t c, float r) { return rf(hn[c] * r * next[c]); },
-               [&](size_t c) { return sign_of(hn[c] * next[c]); }, gxq.data() + size_t(m) * kHidden, nullptr,
-               what + " activation");
+               [&](size_t c) { return sign_of(hn[c] * next[c]); }, nullptr, &got8[m], what + " activation");
   }
   dev.release();
 }
@@ -1065,22 +1064,15 @@ void swiglu_q_sg(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& 
       want[size_t(m) * I + i] = y;
     }
   }
-  void* d_xq = dev.filled(size_t(M) * I * 2, kFill);
+  const I8Bufs b(dev, M, I, kStride);
   l0::Kernel k = mod.kernel("residual_step_fp32_swiglu_quant_sg");
   k.group_size(1024);
   k.arg_ptr(0, dev.up(part));
-  k.arg_ptr(1, d_xq);
+  b.bind(k, 1);
   dev.run(k, 1, M);
-  const auto got = dev.down<uint16_t>(d_xq, size_t(M) * I);
+  const std::vector<I8Row> got = b.rows(dev, M, t, tag + " residual_step_fp32_swiglu_quant_sg");
   size_t bad = 0;
-  // an activation's zero carries no sign the linear reads: g = -0 gives -0 x 0.5 x u on the card
-  for (uint32_t m = 0; m < M; ++m) {
-    const std::vector<uint16_t> w = act_values(slice(want, size_t(m) * I, I));
-    for (uint32_t i = 0; i < I; ++i) {
-      const uint16_t a = got[size_t(m) * I + i], b = w[i];
-      bad += !(a == b || ((a | b) & 0x7FFF) == 0);
-    }
-  }
+  for (uint32_t m = 0; m < M; ++m) bad += diff(i8_of(slice(want, size_t(m) * I, I)), got[m]);
   t.fail(tag + " residual_step_fp32_swiglu_quant_sg", bad, size_t(M) * I);
   dev.release();
 }
@@ -1096,19 +1088,18 @@ void quant_row(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& t,
     for (uint32_t i = 0; i < n; ++i)
       amax[size_t(m) * G + i / 64] = std::max(amax[size_t(m) * G + i / 64], std::fabs(bf16_to_f32(r[i])));
   }
-  void* d_xq = dev.filled(size_t(M) * n * 2, kFill);
+  const I8Bufs b(dev, M, n, kStride);
   l0::Kernel k = mod.kernel("residual_step_fp32_quant_row");
   k.group_size(256);
   k.arg_ptr(0, dev.up(h));
   k.arg_ptr(1, dev.up(amax));
   k.arg(2, G);
   k.arg(3, n);
-  k.arg_ptr(4, d_xq);
+  b.bind(k, 4);
   dev.run(k, n / 256, M);
-  const auto got = dev.down<uint16_t>(d_xq, size_t(M) * n);
+  const std::vector<I8Row> got = b.rows(dev, M, t, tag + " residual_step_fp32_quant_row");
   size_t bad = 0;
-  for (uint32_t m = 0; m < M; ++m)
-    bad += diff(act_values(slice(h, size_t(m) * n, n)), slice(got, size_t(m) * n, n)) != 0;
+  for (uint32_t m = 0; m < M; ++m) bad += diff(i8_of(slice(h, size_t(m) * n, n)), got[m]) != 0;
   t.fail(tag + " residual_step_fp32_quant_row", bad, M);
   dev.release();
 }
@@ -1190,7 +1181,7 @@ void step_tests(Dev& dev, Tally& t) {
       std::vector<Mod> gl = mods_of(dev, "residual_step_fp32_M" + ms + "_W0" + W->sfx, global_builds("_G256"));
       embed(dev, sl, M, t, tag);
       dev.release();
-      norm_q(dev, sl, M, false, t, tag);
+      norm_q(dev, sl, M, true, t, tag, kStride);
       for (const auto& l : lists_of(M, true))
         attn_prep(dev, sl1, *W, true, false, "residual_step_fp32_prep", l, 0, &rope, t, tag);
       for (const auto& l : lists_of(M, M == 1 || M == 16))

@@ -59,6 +59,7 @@ EXPECTED = {
     "streams: write": "the kernel adds in fp32 and rounds once, the torch form rounds its factors and both products",
     "norm behind a read": "the kernel rounds once behind the weight, the norm that stands alone in front of it too",
     "selection: scores": "the scale of a key inside or behind the sum of the heads",
+    "gated delta: a token's steps": "a CPU's walk (scan_heads) takes the sums over a key in an order of its own",
 }
 
 

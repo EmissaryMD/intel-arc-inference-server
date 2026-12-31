@@ -8,6 +8,8 @@ bytes a position. The unit is the block: a mixer (M gated delta, * sparse attent
 E mixture of experts) right behind it. A feed-forward's tensors stand under its mixer's sublayer number, a dense one's
 `ffn.ffn.*` alone under its own.
 
+An export with the gated delta in int4 (params.json has a quantization_config) has three tensors for each of its linears.
+
 --check         the release: exits 1 unless the counts and bytes are those of its files
 --check-layout  any checkpoint of this layout (the tiny one of nemochonk_make_tiny.py): every block has exactly the tensors
                 its kind reads, in the shapes params.json gives, and nothing is left over
@@ -26,7 +28,8 @@ from pathlib import Path
 
 RELEASE = {"tensors": 60861, "bytes": 63_283_851_710, "kinds": {"ME": 20, "*E": 8, "M-": 4, "M": 8},
            "experts": 14336, "mtp_experts": 512, "expert_bytes": 3_342_336}
-SIZE = {"U8": 1, "BF16": 2, "F32": 4}
+SIZE = {"U8": 1, "BF16": 2, "F16": 2, "F32": 4, "I32": 4}
+DELTA = ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta", "wo")   # a gated delta's linears, which an export has in int4
 
 
 def headers(snapshot: Path) -> dict[str, dict]:
@@ -60,6 +63,25 @@ def blocks(pattern: str) -> list[tuple[str, int, int | None]]:
 
 def fp8(name: str, rows: int, cols: int) -> dict:
     return {f"{name}.weight": ("BF16", [rows, cols]), f"{name}.qscale_weight": ("F32", [rows, cols // 32])}
+
+
+def int4(name: str, rows: int, cols: int) -> dict:
+    return {f"{name}.qweight": ("I32", [cols // 8, rows]), f"{name}.qzeros": ("I32", [cols // 64, rows // 8]),
+            f"{name}.scales": ("F16", [cols // 64, rows])}
+
+
+def turned(p: dict) -> int:
+    """The columns of a block of the matrix R by which the gated delta's linears are turned: they are in int4, stored as W R, and
+    read x R. 0: a checkpoint with them in bf16, as released."""
+    q = p.get("quantization_config")
+    if q is None:
+        return 0
+    want = {"bits": 4, "group_size": 64, "sym": True, "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq",
+            "input_rotation": {"kind": "block_hadamard", "block": 128, "normalised": True, "order": "sylvester", "stored": "W R",
+                               "runtime": "x R"}}
+    if wrong := [k for k, v in want.items() if q.get(k) != v]:
+        raise ValueError(f"params.json: quantization_config.{wrong[0]} is {q.get(wrong[0])}, read is {want[wrong[0]]}")
+    return want["input_rotation"]["block"]
 
 
 def connection(name: str) -> dict:
@@ -109,6 +131,9 @@ def expected(p: dict) -> dict[str, tuple[str, list[int]]]:
             t.update({"attention.wo.weight": ("BF16", [d, v]), "attention.o_norm.weight": ("BF16", [v]),
                       "attention.decay.A_log": ("BF16", [g["n_v_heads"]]),
                       "attention.decay.dt_bias": ("BF16", [g["n_v_heads"]])})
+            if turned(p):
+                for w in DELTA:
+                    t.update(int4(f"attention.{w}", *t.pop(f"attention.{w}.weight")[1]))
         else:
             t.update(attention(p, p["dsa"]))
         if ffn is not None:
@@ -196,17 +221,22 @@ def read(t: dict):
     with open(t["file"], "rb") as f:
         f.seek(t["base"] + a)
         raw = bytearray(f.read(b - a))
-    return torch.frombuffer(raw, dtype={"U8": torch.uint8, "BF16": torch.bfloat16, "F32": torch.float32}[t["dtype"]]).view(t["shape"])
+    return torch.frombuffer(raw, dtype=dtypes()[t["dtype"]]).view(t["shape"])
+
+
+def dtypes() -> dict:
+    import torch
+    return {"U8": torch.uint8, "BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I32": torch.int32}
 
 
 def served(snapshot: Path, names: list[str], out: Path) -> None:
     """The weights as a kernel multiplies by them, fp32 [rows, columns]: an expert's MXFP4 codes and an FP8 linear's rounded
-    values by their scales, a bf16 matrix as it is."""
+    values by their scales, an int4 matrix (which reads turned rows) rounded once to bf16, a bf16 matrix as it is."""
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
 
-    from .dequant import fp8_decode, fp8_round, mxfp4_unpack
+    from .dequant import dequant_gptq, fp8_decode, fp8_round, mxfp4_unpack
     where = json.loads((snapshot / "consolidated.safetensors.index.json").read_text())["weight_map"]
 
     def tensor(n: str) -> torch.Tensor:
@@ -214,6 +244,9 @@ def served(snapshot: Path, names: list[str], out: Path) -> None:
             return f.get_tensor(n)
     made = {}
     for n in names:
+        if n + ".qweight" in where:
+            made[n] = dequant_gptq(tensor(n + ".qweight"), tensor(n + ".scales")).float().T
+            continue
         w = tensor(n + ".weight")
         if n + ".weight_scale" in where:
             made[n] = mxfp4_unpack(w, tensor(n + ".weight_scale"))

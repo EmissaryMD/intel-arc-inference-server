@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "common/bf16.h"
 #include "common/kv8.h"
@@ -177,6 +178,31 @@ QuantConfig QuantConfig::parse(const common::json::Value& config_json) {
                              " sym=" + (q.sym ? "true" : "false") +
                              " desc_act=" + (q.desc_act ? "true" : "false"));
   return q;
+}
+
+uint32_t input_hadamard(const common::json::Value& config_json) {
+  if (!config_json.is_object()) return 0;
+  const common::json::Value* const quant = config_json.find("quantization_config");
+  if (!quant || !quant->is_object()) return 0;
+  const common::json::Value* const r = quant->find("input_rotation");
+  if (!r) return 0;
+  if (!r->is_object()) throw std::runtime_error("quantization_config.input_rotation is no object");
+  const auto text = [&](const char* key) {
+    const common::json::Value* v = r->find(key);
+    return v && v->is_string() ? v->str() : std::string("(none)");
+  };
+  constexpr std::pair<const char*, const char*> kForm[] = {
+      {"kind", "block_hadamard"}, {"order", "sylvester"}, {"stored", "W R"}, {"runtime", "x R"}};
+  for (const auto& [key, want] : kForm)
+    if (text(key) != want)
+      throw std::runtime_error(std::string("quantization_config.input_rotation.") + key + " is '" + text(key) + "' - the engine turns " +
+                               "the rows by blocks of a normalised Hadamard matrix ('" + want + "') and by nothing else");
+  const common::json::Value *const normal = r->find("normalised"), *const block = r->find("block");
+  if (!normal || !normal->is_bool() || !normal->boolean())
+    throw std::runtime_error("quantization_config.input_rotation.normalised is not true - the engine turns the rows by a normalised matrix");
+  if (!block || !block->is_number() || block->num() != 128)
+    throw std::runtime_error("quantization_config.input_rotation.block is not 128 - the engine turns the rows in blocks of 128 values");
+  return 128;
 }
 
 LinearSrc LinearSrc::classify(const SafetensorsSet& set, const std::string& prefix, uint32_t bits) {

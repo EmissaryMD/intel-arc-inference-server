@@ -11,19 +11,33 @@
 //   than a plain round would give it. The ids of a plan are counted as the request's drafts have been kept until now, not as
 //   their odds promise them. A list's rows go to the likeliest drafts; only where the floor refuses that, to the requests
 //   furthest below it first. Where no drafting plan holds the floor, the round is plain.
-// - Never below plain rounds: a round drafts only while drafting rounds write as many ids a ms as plain ones do with
-//   this number of requests. Below that the kRetry-th round drafts again, and after each one that is no better twice as
-//   many rounds later, up to kWindow. A new request's text may be drafted well where the last one's was not: the next
-//   round drafts again.
-// - A test draft within kWindow rounds: a request without a verified draft for that long has its first one in the next
-//   plan whatever its odds and the floor; those half as far along join where the list has free rows; one that is kept
+// - Never below plain rounds: the server drafts while its drafting rounds write as many ids as plain ones with this number of
+//   requests would in their time. What each wrote more or less than that is summed, and the server changes over only where
+//   the sum lies kSure of its standard errors from zero, which no single round brings about. A round that weighed drafts is
+//   a drafting one, whether it verified any or not: the search for them takes the host's time, which a plain round does not
+//   have. Beside plain rounds the kRetry-th is a trial of drafts; while its trials are ahead of plain rounds the next round
+//   is one too, and once they are behind the next comes twice as many rounds later, up to kWindow. A new request's text may
+//   be drafted well where the last one's was not: it brings the next trial its share of kWindow rounds nearer. A number of
+//   requests the server has not had starts as the nearest one it has.
+// - A trial runs in the shape of the least time that would write kTrial times a plain round's ids a ms if every draft were
+//   kept, by the book; where none would, the round is plain. A narrower one, such as a single draft of one request in a
+//   wider list, could not show that drafts pay again.
+// - The plain speed stays known: while the server drafts, every kRetry drafting rounds are followed by a plain one until
+//   kPlain of them are timed. Behind those, the next one comes once kWindow drafting rounds have written so many ids that
+//   what it costs is at most kCost of them.
+// - A test draft within kWindow drafting rounds: a request without a verified draft for that long has its first one in the
+//   next plan whatever its odds and the floor; those half as far along join where the list has free rows; one that is kept
 //   is followed by another in the next round, if the floor allows.
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "mqb/berghain/book.h"
@@ -35,6 +49,13 @@ class Planner {
  public:
   static constexpr uint32_t kWindow = 64;
   static constexpr uint32_t kRetry = 4;
+  // What a trial writes a ms if every draft is kept, over a plain round: a shape that only just pays says no as soon as one
+  // is not, and drafts that have become good stay unused. 8 requests, a draft right in 40 % of the cases at first and in
+  // 95 % later: 0.98 of the plain speed at 1.0, 1.17 at 1.1 and at 1.2.
+  static constexpr double kTrial = 1.1;
+  // Recorded rounds of two models with 8 and 16 requests, replayed: 1.5, 2 and 3 write the same within 0.6 %, and at 3
+  // drafts that have become good are found after twice the time.
+  static constexpr double kSure = 2;
   // A plan's time is counted at this weight: a likely draft left out is still likely in the next round, while a row
   // that gets a request past an unlikely id saves it a round.
   static constexpr double kTimeWeight = 0.75;
@@ -77,6 +98,8 @@ class Planner {
   // costs all of them a step.
   // The askers stand in the order of their requests' numbers.
   Ask ask(std::span<const Asker> askers, const Book::Shape& shape, Drafters& drafters);
+  // Whether a list takes a row of each of them on the pages each has.
+  bool steps(std::span<const Asker> askers, const Book::Shape& shape) const;
 
   // A request's drafts as offered. Without drafts it verifies its pending id alone. A list of trees takes the first
   // nodes, any other list the first of the trunk. The candidates of a cut stand in the order of their requests'
@@ -105,18 +128,20 @@ class Planner {
              const Book::Shape& shape, double ms, bool passed);
 
   // The place has a new request.
-  void reset(Request r) {
-    of_[r] = {};
-    for (Outcome& o : outcome_) o.wait = kRetry, o.skipped = kRetry - 1;
-  }
+  void reset(Request r);
 
   // The ms of a plain round of the shape, the host's rest with it, as this server's plain rounds take it.
   double plain_ms(const Book::Shape& shape) const;
+  // Whether the round behind this drafting one is plain for its time, so that no draft waits for it.
+  bool plain_next(const Book::Shape& shape) const { return plain_due(shape, 1); }
   // The drafting rounds since a draft of the request was verified.
   uint32_t waited(Request r) const { return of_[r].waited; }
 
  private:
-  static constexpr uint32_t kEnough = 8;   // rounds before their speed counts
+  static constexpr uint32_t kEnough = 8;   // drafting rounds before their speed counts
+  // The plain rounds whose times are kept, the middle one counts; from kFew on, so that one odd round among them does not.
+  static constexpr uint32_t kPlain = 5, kFew = 3;
+  static constexpr double kCost = 0.001;
   static constexpr double kFade = 0.98;    // of a speed's sums, a round
   struct Standing {
     uint32_t waited = 0;
@@ -127,20 +152,34 @@ class Planner {
     bool follow = false;    // ... and was kept
   };
   struct Outcome {
+    bool met = false;                     // the server has had this number of requests
+    bool drafts = true, trial = false;    // the server drafts; beside plain rounds: the next round is a trial as well
+    // Fading sums over the drafting rounds since the last change or, beside plain rounds, those of this row of trials:
+    // the ids, the ms, and their products.
+    struct {
+      double ids = 0, ms = 0, ids2 = 0, both = 0, ms2 = 0;
+    } since{};
     double ids = 0, ms = 0;               // drafting rounds, fading sums
-    double plain_ms = 0, plain_price = 0; // plain rounds: taken, and by the book
+    std::array<double, kPlain> plain{};   // the last plain rounds: taken over the book's price
     uint32_t rounds = 0, plain_rounds = 0;
-    uint32_t wait = kRetry, skipped = 0;  // where drafts are worth less than plain rounds: a retry comes after so many
+    uint32_t drafted = 0;                 // drafting rounds since the last plain one, and the ids they wrote
+    double written = 0;
+    double plain_ratio() const;
+    // What the rounds of `since` wrote more than plain rounds of `speed` ids a ms, and that in its standard errors.
+    std::pair<double, double> ahead(double speed) const;
+    uint32_t wait = kRetry, skipped = 0;  // where drafts are worth less than plain rounds: a trial comes after so many
     double speed() const { return rounds < kEnough ? 0.0 : ids / ms; }   // ids a ms, 0: not known yet
   };
   // The price of the passes that drafts n[i] of each candidate need for list `list`; nullopt: no such draft.
   using Spent = std::function<std::optional<double>(int list, std::span<const uint32_t> n)>;
   // `sunk`: time that is spent whatever the plan; the floor does not count it.
   Plan best(std::span<const Candidate> candidates, const Book::Shape& shape, const Spent& spent, double sunk);
-  // `drafts` false: each candidate's pending id alone.
+  // `drafts` false: each candidate's pending id alone. `spare`: time a trial does not have to earn.
   Plan fill(std::span<const Candidate> candidates, const Book::Shape& shape, const Spent& spent, double sunk,
-            bool drafts, std::span<const uint32_t> tests, uint32_t due);
+            bool drafts, std::span<const uint32_t> tests, uint32_t due, double spare = 0);
   double plain_price(const Book::Shape& shape) const;   // ... by the book
+  // Whether a server that drafts takes a plain round for its time, `more` drafting rounds from now.
+  bool plain_due(const Book::Shape& shape, uint32_t more) const;
   void fill_up(std::vector<DraftAsk>& asks, std::span<const Asker> askers, uint32_t source, Drafters& drafters);
   // The drafts of a request that are kept, of those their odds promise; kTrust drafts kept as promised stand for the rounds
   // before its first.
@@ -160,15 +199,21 @@ class Planner {
   std::vector<std::vector<double>> trunk_;
   std::vector<std::span<const double>> line_;
   bool branches_ = false;
+  std::unordered_map<std::u16string, std::optional<double>> priced_;   // an ask's passes by the depths of all askers
+  std::u16string depths_;
 
   double share_;
   Mode mode_ = Mode::Draft;
+  bool weighed_ = false;            // the ask of this round had drafts to weigh
   std::vector<Standing> of_;        // by request
   // By the number of requests; a lone one whose rows lie in order, and the lists of a parted step, apart.
   Outcome& outcome(const Book::Shape& s) {
     return outcome_[s.requests + (s.parted ? 2 : s.one_in_order ? 1 : 0) * (book_.cards().requests + 1)];
   }
   const Outcome& outcome(const Book::Shape& s) const { return const_cast<Planner*>(this)->outcome(s); }
+  // The outcome of the nearest number of requests, in lists of the same kind, that `has` says yes to; null: none.
+  template <class F>
+  const Outcome* nearest(const Book::Shape& s, F&& has) const;
   std::vector<Outcome> outcome_;
   struct Step {
     struct Of {

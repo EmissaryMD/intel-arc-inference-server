@@ -4,8 +4,10 @@
 #include <string>
 
 #include "kernels/linear/kernels.h"
+#include "model/settings.h"
 #include "mqb/blocks/linear.h"
 #include "mqb/prefill/block_calls.h"
+#include "mqb/prefill/cut.h"
 #include "model/qwen38/gdn.h"
 #include "mqb/prefill/gdn.h"
 #include "mqb/prefill/gemm_l0.h"
@@ -52,6 +54,7 @@ void walk(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::
                 },
                 M, s.chunk_cap(), x, out, pitch);
 }
+uint32_t direct_rows(const PrefillScratch& s) { return mqb::prefill::direct_rows(model::kQwen38, half_heads(s.desc()) ? 2 : 1); }
 }  // namespace
 
 void linear_l0(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const mqb::blocks::Matrix& w,
@@ -61,7 +64,7 @@ void linear_l0(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::
           "`partials` is smaller than the [pad256(M)][N] fp32 this linear writes");
   require(!bf16_out || M > mqb::prefill::kPfSmallMaxRows, "a bf16 output needs a chunk of more than " +
                                                 std::to_string(mqb::prefill::kPfSmallMaxRows) + " rows (linear_prompt_bf16)");
-  mqb::blocks::PromptLinear linear{.w = w};
+  mqb::blocks::PromptLinear linear{.w = w, .direct_most = direct_rows(s)};
   linear.product.out = bf16_out ? mqb::blocks::Sums::Bf16 : mqb::blocks::Sums::F32;
   if (const l0::Mem* res = s.resident_slabs(w.data)) linear.unpacked = res->ptr();   // held for the session
   walk(cx, kc, s, linear, x, M, out ? static_cast<void*>(out) : s.partials.ptr(), w.N);
@@ -80,9 +83,9 @@ void linear_l0_silu(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, mo
   // Every slab base is a multiple of 1024 and hence of 32, which is what makes
   // the kernel's "atom b is gate iff b is even" true of the global column too.
   static_assert(kNs % 32 == 0, "the slab width must keep the gate||up 32-column phase");
-  mqb::blocks::PromptLinear linear{.w = w};
-  linear.product.out = mqb::blocks::Sums::Silu;
-  if (M > mqb::prefill::kPfSmallMaxRows) linear.product.silu_table = kc.silu_table(cx);
+  mqb::blocks::PromptLinear linear{.w = w, .direct_most = direct_rows(s)};
+  linear.product.out = mqb::blocks::Sums::Bf16;
+  linear.product.gate = mqb::prefill::silu_gate(cx, kc, M, mqb::prefill::kPfSmallMaxRows);
   walk(cx, kc, s, linear, x, M, out, ldx);
 }
 

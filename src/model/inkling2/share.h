@@ -21,6 +21,7 @@
 #include "model/inkling2/inkling2.h"
 #include "model/model_family.h"
 #include "mqb/blocks/best_ids.h"
+#include "mqb/blocks/buffers.h"
 #include "mqb/blocks/expert_layer.h"
 #include "mqb/blocks/linear.h"
 #include "mqb/draft_tree/rows.h"
@@ -41,7 +42,7 @@ inline const std::string kRoot(kInkling2Prefix);
 inline constexpr uint32_t kRows = 8, kStepRows = 16;
 // The window visits keep their keys in a ring of kRing positions a request, read back kWindowRows behind the next one.
 inline constexpr uint32_t kRing = 4096, kWindowRows = D::window - 1;
-// The attention's key blocks a kv head; a deep step's key spans fill the same partial sums.
+// The attention's key blocks a kv head, in both forms of a step.
 inline constexpr uint32_t kPartitions = 32;
 // The rows a convolution reads behind its own: a history's rows.
 inline constexpr uint32_t kHistory = D::conv_taps - 1;
@@ -101,7 +102,7 @@ Shape shape_of(const CopyAsk& ask, uint32_t cards);
 mqb::speculation::TappedSteps::Facts step_taps(const Shape& shape);
 mqb::speculation::TappedPrompts::Facts prompt_taps(const Shape& shape);
 
-using Buffer = std::unique_ptr<l0::Mem>;
+using mqb::blocks::Buffer;
 
 // The groups of products the int8 prompt pass multiplies in int8 (FamilyInfo::int8_products).
 inline constexpr std::string_view kInt8Attention = "attention", kInt8Experts = "experts";
@@ -146,12 +147,12 @@ struct PromptOf {                     // one lane's
                                       // over the lanes
 };
 struct Sizes {
-  WeightsOf<size_t> weights;
+  WeightsOf<size_t> weights{};
   size_t loaded = 0;                  // the checkpoint's, its head's 2-bit copy with them
-  KvOf<size_t> kv;
-  StateOf<size_t> state;
-  ScratchOf<size_t> scratch;
-  PromptOf<size_t> prompt;            // a lane's
+  KvOf<size_t> kv{};
+  StateOf<size_t> state{};
+  ScratchOf<size_t> scratch{};
+  PromptOf<size_t> prompt{};          // a lane's
   uint32_t lanes = 1;
   size_t taps = 0;                    // the rows a drafter reads
   FamilyCard::Memory memory() const;
@@ -178,6 +179,7 @@ struct Words {
   mqb::blocks::Control own[kMostRequests];                   // a request's own lists
   mqb::blocks::BatchRow own_rows[kMostRequests][kRows];      // ... its rows as a table, where a list reads them so
   mqb::blocks::Control step;                                 // a row step's
+  mqb::blocks::Control step_near;                            // ... for the kernel that reads its rows before ListRow::far alone
   mqb::blocks::BatchRow rows[kStepRows];
   KeepWords keep;
   // Of a step of draft trees, a table row a list row: the step's own, and those its keep reads.
@@ -303,8 +305,8 @@ size_t own_draft_bytes(uint32_t max_len);
 void own_draft_state(StateOf<size_t>& state, const D& d, const Shape& shape, const Part& part);
 void upload_own_draft(Share& share);
 
-// The deep steps' attention, by the share's heads and cache form.
-std::string deep_attention(const Part& part, bool kv8);
+// The full visits' attention for the rows of a list of `rows` rows that stand past ListRow::far.
+std::string far_attention(const Part& part, uint32_t rows, bool kv8, bool tree);
 
 // The kernels that read a row's neighbours along its path in a draft tree have the name of the row step's and this.
 inline constexpr const char* kTreeForm = "_TREE";

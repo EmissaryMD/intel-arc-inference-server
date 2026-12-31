@@ -28,7 +28,9 @@ class Card;
 
 // A list of steps of the card's table (lists.h), or its Settle list: the rows that wait beside a request's state into it.
 void record_step(Card& card, const ListKey& key, l0::CmdList& into);
-// A step of the drafting head over a row of each request.
-void record_draft(Card& card, const mqb::speculation::StepList& list, l0::CmdList& into);
+// A step of the drafting head over a row of each request: its layer up to the normed rows, and behind them the card's share
+// of the vocabulary.
+enum class DraftHalf { Layer, Head };
+void record_draft(Card& card, const mqb::speculation::StepList& list, DraftHalf half, l0::CmdList& into);
 
 }  // namespace model::q38

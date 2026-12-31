@@ -41,6 +41,7 @@ loader computes the buffer once those are in memory, and stops the load where th
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `src/model/qwen4/tensors.cc` |
 | Inkling 2 Mini | `src/model/inkling2/tensors.cc` |
 | Muse Glimmer 1.5 | `src/model/muse15/tensors.h` |
+| Mistral 5 Nano | `src/model/mistral5/tensors.cc` |
 | d1-Omni-2B, d1-2B | `src/model/d1/tensors.h` |
 | DFlash 2 and DSpine drafters | `src/mqb/speculation/kinds/dflash/tensors.cc` |
 
@@ -52,7 +53,8 @@ What a tensor is follows from the tensors under its name, not from the labels in
 |---|---|---|
 | GPTQ int4, int3, int8 | `<name>.qweight` | `.scales` present, F16, a scale for 64 or 128 inputs; `qweight` I32 |
 | fractional int4 | `<name>.weight_packed` | `.weight_scale` and `.weight_offset`, F16, one for 256 inputs |
-| NVFP4 and MXFP8 | an expert's `.weight` with its block scales | the shapes the release has |
+| NVFP4, MXFP8 and MXFP4 | an expert's `.weight` with its block scales | the shapes the release has; the scales' type tells NVFP4 (F8_E4M3) from MXFP4 (U8) |
+| bf16 trained as FP8 | `<name>.weight` with `<name>.qscale_weight` | F32 scales, a power of two for 32 inputs; the load rounds each value over its scale to E4M3 |
 | plain | `<name>.weight` | the type the line names, mostly BF16 |
 
 A line takes the first of its encodings the file has. A layer in any other one is refused by name.
@@ -66,12 +68,12 @@ A line takes the first of its encodings the file has. A layer in any other one i
 | int8 rows | tiles of 16 by 16 and an fp32 scale a row, made at load of bf16 |
 | int8 groups | the same tiles and an f16 scale for 32 inputs of a row, made at load of bf16 |
 | fractional int4 | codes `[K/8][N]`, scales and offsets `[K/256][N]` |
-| expert tiles | the release's NVFP4 or MXFP8 codes with their block scales |
+| FP tiles | NVFP4, MXFP8 or MXFP4 codes, the release's or rounded at load, with their block scales |
 | bf16 tiles, rows | linears in bf16; norms, embeddings and small tensors, in bf16 or widened to fp32 |
 
 ## Quantisation configs
 
-For Qwen3.8-Flash-Next, Qwen4-35B-A3B and the drafters `quantization_config` is read as well. It must describe int4 (int8 for
+For Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano's int4 export and the drafters `quantization_config` is read as well. It must describe int4 (int8 for
 the Qwen4-35B-A3B W8A16 export), symmetric, group size 64 or 128, without activation ordering. Both config vocabularies are
 read:
 
@@ -81,6 +83,10 @@ read:
 | `packing_format` | absent | `auto_round:auto_gptq` |
 | `desc_act` | `false` | absent; accepted when the checkpoint ships no `g_idx` |
 | layers kept in bf16 | `dynamic`, rules starting with `-:` | `extra_config`, modules with `bits: 16` |
+
+`input_rotation` says that the int4 weights are stored as W R, with R a normalised Hadamard matrix in blocks of 128 inputs. A
+model whose linears turn their rows by R first takes such a checkpoint, and refuses one in int4 without the entry; every other
+model, and any other rotation, is refused.
 
 A `+:` rule that changes a module's quantisation, an unknown `quant_method` or `packing_format`, and an `extra_config`
 module packed in another way are refused.

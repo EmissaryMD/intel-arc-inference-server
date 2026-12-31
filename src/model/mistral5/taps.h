@@ -21,7 +21,9 @@ class DraftHead final : public mqb::speculation::StepHead {
   static size_t bytes(const Dims& s);
   uint32_t depth() const override;
   std::span<const uint32_t> rows() const override { return rows_; }
-  std::shared_ptr<void> record(const mqb::speculation::StepList& list, l0::CmdList& into) override;
+  std::shared_ptr<void> layer(const mqb::speculation::StepList& list, l0::CmdList& into) override;
+  std::shared_ptr<void> head(const mqb::speculation::StepList& list, l0::CmdList& into) override;
+  Handed handed(const mqb::speculation::StepList& list) const override;
   std::vector<ListWords> words(const mqb::speculation::StepList& list) override;
   void set(const mqb::speculation::StepList& list, std::span<const Row> table) override;
   mqb::engine::Candidates found(const mqb::speculation::StepList& list) override;
@@ -30,6 +32,7 @@ class DraftHead final : public mqb::speculation::StepHead {
   bool layer_here() const override;
 
  private:
+  DraftRoom room() const;
   Card& card_;
   std::vector<uint32_t> rows_;
   l0::Mem memory_;   // the words, the answers, then each request's hidden row
@@ -39,9 +42,10 @@ class DraftHead final : public mqb::speculation::StepHead {
 class Tapped final : public mqb::speculation::Taps {
  public:
   explicit Tapped(Card& card);
-  mqb::speculation::TapRows rows() const override { return {}; }   // no list taps the model's rows
-  bool here() const override { return false; }
-  const void* step_taps(const ListKey&) const override { return nullptr; }
+  mqb::speculation::TapRows rows() const override { return card_.share().s.tap_rows(); }
+  bool here() const override { return bool(card_.share().taps); }   // every card computes every row between the products
+  const void* step_taps(const ListKey& list) const override;
+  mqb::speculation::PositionRows position_rows() const override { return card_.position_rows(); }
   uint32_t most_step_rows() const override { return card_.most_step_rows(); }
   mqb::speculation::Embedding embedding() const override;
   mqb::speculation::Head head() const override;

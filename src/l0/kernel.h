@@ -12,7 +12,8 @@ class Kernel {
  public:
   Kernel(Module& m, const char* name);
   ~Kernel();
-  Kernel(Kernel&& o) noexcept : k_(o.k_), name_(std::move(o.name_)), binary_(std::move(o.binary_)) { o.k_ = nullptr; }
+  Kernel(Kernel&& o) noexcept
+      : k_(o.k_), name_(std::move(o.name_)), binary_(std::move(o.binary_)), own_group_(o.own_group_) { o.k_ = nullptr; }
   Kernel(const Kernel&) = delete("owns a Level Zero handle it destroys; move it");
   Kernel& operator=(const Kernel&) = delete("owns a Level Zero handle it destroys; move it");
 
@@ -26,7 +27,10 @@ class Kernel {
   void arg_ptr(uint32_t index, const void* p) { arg<const void*>(index, p); }
   void group_size(uint32_t x, uint32_t y = 1, uint32_t z = 1) {
     ZE_CHECK(zeKernelSetGroupSize(k_, x, y, z));
+    own_group_ = false;
   }
+  // The work-group its binary requires (reqd_work_group_size); one that requires none is refused.
+  void own_group_size();
   // The kernel dereferences host-USM addresses it reads from memory (a pointer table), not from its arguments:
   // without this flag the driver need not make those allocations resident for it - on the GPU machine the first such
   // read faults (xe: "Fault response: Unsuccessful -EIO", DEVICE_LOST). probe_offload's po_page_check
@@ -40,5 +44,6 @@ class Kernel {
  private:
   ze_kernel_handle_t k_ = nullptr;
   std::string name_, binary_;
+  bool own_group_ = false;   // own_group_size() has set it, and nothing else since
 };
 }  // namespace l0

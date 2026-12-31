@@ -7,6 +7,6 @@
 
 namespace model::d1 {
 
-inline constexpr Limits kLimits = limits_of({.most_cards = 1, .rows = kRunRows, .towers = {.audio = kBuiltSound}});
+inline constexpr Limits kLimits = limits_of({.most_cards = 1, .rows = kRunRows, .activation = Forms<Ending>(Ending::Within), .towers = {.audio = kBuiltSound}});
 
 }  // namespace model::d1

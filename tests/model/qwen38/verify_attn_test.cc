@@ -3,15 +3,13 @@
 //   2. heads other than Qwen3.8's 24 / 4 and a tensor-parallel card's 12 / 2 (16 / 2) -> V2;
 //   3. a DPAS build exists exactly where the table has a row (verify_attn_built);
 //   4. each table row's threshold: V2 at dpas_from - 1, Dpas at dpas_from (never: V2 at every depth);
-//   5. verify_attn_depth_free: true exactly when dpas_from is 0 or never; verify_attn_deep_from (the second list) is
-//      dpas_from exactly where it is finite and > 1, never elsewhere and at heads the table has no build for;
-//   6. every (M, KV form) the rule can return Dpas for has its binary on src/kernels/CMakeLists.txt's B70_VERIFY_DPAS
+//   5. every (M, KV form) the rule can return Dpas for has its binary on src/kernels/CMakeLists.txt's B70_VERIFY_DPAS
 //      lines (the built names passed as arguments by tests/CMakeLists.txt), and an (M, KV form) without a row
 //      returns V2 (M = 9);
-//   7. a tensor-parallel card's 12 / 2 heads follow the same table at every row, and the
+//   6. a tensor-parallel card's 12 / 2 heads follow the same table at every row, and the
 //      MTP verify rows (M = 2..4, both forms) have their per-card binary built (the tensor-parallel block); M = 5..8
 //      as well (the DFlash tap verify rows);
-//   8. one sequence on one card's one form (one_form_attn): every M it covers has its binaries built.
+//   7. one sequence on one card's one form (one_form_attn): every M it covers has its binaries built.
 #include <cstdio>
 #include <set>
 #include <string>
@@ -50,21 +48,15 @@ int main(int argc, char** argv) {
     if (r.dpas_from == model::q38::kDpasNever) {
       for (uint32_t keys : depths)
         CHECK(model::q38::verify_attn_kind(r.m, keys, r.kv8, 24, 4) == VerifyAttn::V2);
-      CHECK(model::q38::verify_attn_depth_free(r.m, r.kv8));
     } else {
       CHECK(model::q38::verify_attn_kind(r.m, r.dpas_from, r.kv8, 24, 4) == VerifyAttn::Dpas);
       CHECK(model::q38::verify_attn_kind(r.m, 131072, r.kv8, 24, 4) == VerifyAttn::Dpas);
       if (r.dpas_from > 0)
         CHECK(model::q38::verify_attn_kind(r.m, r.dpas_from - 1, r.kv8, 24, 4) == VerifyAttn::V2);
-      CHECK(model::q38::verify_attn_depth_free(r.m, r.kv8) == (r.dpas_from <= 1));
     }
-    const bool two = r.dpas_from != model::q38::kDpasNever && r.dpas_from > 1;
-    CHECK(model::q38::verify_attn_deep_from(r.m, r.kv8, 24, 4) == (two ? r.dpas_from : model::q38::kDpasNever));
-    CHECK(model::q38::verify_attn_deep_from(r.m, r.kv8, 16, 2) == model::q38::kDpasNever);
-    // 7: the per-card heads, row for row the one-card rule
+    // 6: the per-card heads, row for row the one-card rule
     for (uint32_t keys : depths)
       CHECK(model::q38::verify_attn_kind(r.m, keys, r.kv8, 12, 2) == model::q38::verify_attn_kind(r.m, keys, r.kv8, 24, 4));
-    CHECK(model::q38::verify_attn_deep_from(r.m, r.kv8, 12, 2) == model::q38::verify_attn_deep_from(r.m, r.kv8, 24, 4));
     // M = 5..8 too (a DFlash drafter's verify rows under TP); the wide list is one card's only
     if (r.m <= 8) CHECK(built.count(kernels::attention::attn_verify_dpas_variant(r.m, 32, r.kv8, 12, 2)) == 1);
     std::printf("row M=%u %s: dpas_from %s\n", r.m, r.kv8 ? "int8" : "bf16",
@@ -73,8 +65,6 @@ int main(int argc, char** argv) {
   CHECK(rows == 17);   // bf16 and int8 at M = 2..8, bf16 at 16, 32 and 64
   for (uint32_t M : {5u, 6u, 7u, 8u}) {
     CHECK(model::q38::verify_attn_row(M, true)->dpas_from == 0);
-    CHECK(model::q38::verify_attn_depth_free(M, true));
-    CHECK(model::q38::verify_attn_deep_from(M, true, 24, 4) == model::q38::kDpasNever);
     for (uint32_t keys : depths)
       CHECK(model::q38::verify_attn_kind(M, keys, true, 24, 4) == VerifyAttn::Dpas);
   }
@@ -105,10 +95,9 @@ int main(int argc, char** argv) {
     for (uint32_t keys : depths)
       for (bool kv8 : {false, true})
         CHECK(model::q38::verify_attn_kind(M, keys, kv8, 16, 2) == VerifyAttn::V2);
-    CHECK(model::q38::verify_attn_deep_from(M, false, 16, 2) == model::q38::kDpasNever);
   }
   CHECK(kernels::attention::attn_verify_chunk_rows(24, 4) == 16);
-  // 8: one sequence on one card binds the one form at every M (one_form_attn): 1..8 both KV forms, 16 / 32 / 64 bf16,
+  // 7: one sequence on one card binds the one form at every M (one_form_attn): 1..8 both KV forms, 16 / 32 / 64 bf16,
   // each binary and its reduce at the pool's key blocks, unpaged; never at a tensor-parallel card's heads
   for (bool kv8 : {false, true})
     for (uint32_t M : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, 32u, 64u}) {

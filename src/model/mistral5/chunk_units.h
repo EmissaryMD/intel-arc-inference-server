@@ -1,10 +1,12 @@
 #pragma once
 // The units of a prompt chunk (model/mistral5/prompt.h) and what is true of them (mqb/prefill/order.h). A card computes
-// every row in each, which takes longer than what it sends takes to cross, so none names a place to cut.
+// every row in each, which takes longer than what it sends takes to cross, so none names a place to cut. A sparse attention
+// lies whole on one card, the others have nothing in it.
 #include <cstdint>
 #include <vector>
 
 #include "model/mistral5/mistral5.h"
+#include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/prefill/order.h"
 
 namespace model::mistral5 {
@@ -30,7 +32,7 @@ inline std::vector<ChunkUnit> chunk_units(const Mistral5Desc& d) {
 
 struct ChunkShape {
   uint64_t rows = 0, cards = 1;
-  bool ahead = false;   // experts lie in host memory and are copied to the card ahead
+  uint64_t cache = 0;   // the bytes a sparse attention goes over in the cache, more the deeper the chunk stands
 };
 inline std::vector<mqb::prefill::Unit> unit_facts(const Mistral5Desc& d, const std::vector<ChunkUnit>& units, const ChunkShape& c) {
   using Kind = ChunkUnit::Kind;
@@ -42,14 +44,21 @@ inline std::vector<mqb::prefill::Unit> unit_facts(const Mistral5Desc& d, const s
     if (units[u].kind == Kind::End) continue;
     const Block& b = d.blocks[units[u].block];
     if (units[u].kind == Kind::Mixer) {   // the recurrent block goes over its rows about ten times
-      const bool delta = b.mixer == Mixer::Delta;
-      f.macs = C * H * (delta ? d.delta.conv_n() + d.delta.gate_n() : 3 * d.q_n()) / c.cards;
-      f.bytes = C * H * 2 * d.streams * 4 + (delta ? 10 * C * d.delta.conv_n() * 2 / c.cards : 0);
+      f.bytes = C * H * 2 * d.streams * 4;
+      if (b.mixer == Mixer::Delta) {
+        f.macs = C * H * (d.delta.conv_n() + d.delta.gate_n()) / c.cards;
+        f.bytes += 10 * C * d.delta.conv_n() * 2 / c.cards;
+      } else {
+        f.macs = 2 * C * H * d.q_n();
+        f.bytes += c.cache;
+        if (c.cards > 1) f.alone = mqb::fiber::UbersMeerFiber::layer_card(b.mixer_at, uint32_t(c.cards));
+      }
       f.sends = C * H * 2;
     } else if (units[u].kind == Kind::Experts) {   // 4-bit products run at half a bf16 one's rate
       f.macs = 4 * C * d.experts.top * d.experts.hidden * d.experts.inter / c.cards;
       f.sends = C * d.experts.hidden * 2;
-      if (c.ahead) f.ahead = ++layers;
+      f.waits = false;   // its rows were read in front of the mixer
+      f.ahead = ++layers;
     } else {
       f.macs = 2 * C * H * (b.feed == Feed::Experts ? d.experts.shared_inter : d.dense_inter) / c.cards;
       f.bytes = C * H * 2 * d.streams * 2;

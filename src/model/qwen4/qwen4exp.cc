@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "common/json_reflect.h"
+#include "mqb/loader/config_check.h"
 
 namespace model {
 namespace {
@@ -59,19 +60,12 @@ Qwen4ExpDesc make_qwen4exp() {
   return d;
 }
 
-[[noreturn]] void bad(const Qwen4ExpDesc& d, const std::string& what) {
-  throw std::runtime_error("config.json: " + what + " - " + d.name + " (model/qwen4/qwen4exp.h) is not written for it");
-}
+mqb::loader::ConfigCheck check_of(const Qwen4ExpDesc& d) { return {d.name, "model/qwen4/qwen4exp.h"}; }
 
-const common::json::Value* num_of(const common::json::Value& c, const char* key) {
-  const common::json::Value* v = c.find(key);
-  return v && v->is_number() ? v : nullptr;
-}
-
-uint32_t need_u32(const Qwen4ExpDesc& d, const common::json::Value& c, const char* key) {
+uint32_t need_u32(const mqb::loader::ConfigCheck& bad, const common::json::Value& c, const char* key) {
   const common::json::Value* v = c.find(key);
   if (!v || !v->is_number() || v->num() < 0 || v->num() != std::floor(v->num()) || v->num() > 4294967295.0)
-    bad(d, std::string("'") + key + "' is missing or not a non-negative integer");
+    bad(std::string("'") + key + "' is missing or not a non-negative integer");
   return uint32_t(v->num());
 }
 
@@ -116,97 +110,50 @@ struct DenseKeys {
   uint32_t intermediate_size;
 };
 
-// The text config: `text_config` (the checkpoints) or the top level (a text-only export).
-const common::json::Value& text_of(const Qwen4ExpDesc& d, const common::json::Value& c) {
-  if (!c.is_object()) bad(d, "not a JSON object");
-  const common::json::Value* t = c.find("text_config");
-  if (t) {
-    if (!t->is_object()) bad(d, "'text_config' is not an object");
-    return *t;
-  }
-  return c;
-}
-
-bool is_qsa_type(const std::string& s) {
-  return s == "full_attention" || s == "qwen_sparse_attention" || s == "indexed_attention";
-}
-
-// layer_types: `layers` entries, each 'linear_attention' or a QSA spelling; the kinds (1: QSA) in order.
-std::vector<uint8_t> layer_kinds(const Qwen4ExpDesc& d, const common::json::Value& t, uint32_t layers) {
-  const common::json::Value* lt = t.find("layer_types");
-  if (!lt || !lt->is_array() || lt->arr().size() != layers)
-    bad(d, "'layer_types' is not a list of num_hidden_layers (" + std::to_string(layers) + ") entries");
-  std::vector<uint8_t> k;
-  for (uint32_t l = 0; l < layers; ++l) {
-    const common::json::Value& v = lt->arr()[l];
-    if (!v.is_string() || (!is_qsa_type(v.str()) && v.str() != "linear_attention"))
-      bad(d, "'layer_types'[" + std::to_string(l) + "] is " + (v.is_string() ? "'" + v.str() + "'" : "not a string") +
-                 ", not 'linear_attention' or 'full_attention'");
-    k.push_back(is_qsa_type(v.str()));
-  }
-  return k;
-}
-// layer_types: the descriptor's kinds, entry for entry.
-void check_layer_types(const Qwen4ExpDesc& d, const common::json::Value& t, uint32_t layers) {
-  const std::vector<uint8_t> k = layer_kinds(d, t, layers);
-  for (uint32_t l = 0; l < layers; ++l)
-    if (k[l] != d.qsa_layer[l])
-      bad(d, "'layer_types'[" + std::to_string(l) + "] is " + (k[l] ? "a QSA layer" : "'linear_attention'") +
-                 ", the descriptor's layer " + std::to_string(l) + " is " + (d.is_qsa(l) ? "QSA" : "GDN"));
-}
+// layer_types' names; the kinds are Qwen4ExpDesc::qsa_layer's (1: QSA).
+constexpr std::array kLayers = std::to_array<mqb::loader::LayerName<uint8_t>>(
+    {{"linear_attention", 0}, {"full_attention", 1}, {"qwen_sparse_attention", 1}, {"indexed_attention", 1}});
 
 // ple_layer_ids: absent or [] (no PLE layer) or one entry, one-indexed; returns it zero-indexed, or kNoPle.
-uint32_t ple_layer_of(const Qwen4ExpDesc& d, const common::json::Value& t) {
+uint32_t ple_layer_of(const mqb::loader::ConfigCheck& bad, const common::json::Value& t) {
   const common::json::Value* v = t.find("ple_layer_ids");
   if (!v || v->is_null() || (v->is_array() && v->arr().empty())) return Qwen4ExpDesc::kNoPle;
   if (!v->is_array() || v->arr().size() > 1)
-    bad(d, "'ple_layer_ids' lists " + (v->is_array() ? std::to_string(v->arr().size()) : std::string("no")) +
-               " layers; this engine runs one per-layer embedding layer at most");
+    bad("'ple_layer_ids' lists " + (v->is_array() ? std::to_string(v->arr().size()) : std::string("no")) +
+            " layers; this engine runs one per-layer embedding layer at most");
   const common::json::Value& x = v->arr()[0];
   if (!x.is_number() || x.num() < 1 || x.num() != std::floor(x.num()))
-    bad(d, "'ple_layer_ids'[0] is not a one-indexed layer");
+    bad("'ple_layer_ids'[0] is not a one-indexed layer");
   return uint32_t(x.num()) - 1;
 }
 
 void check_ple_ids(const Qwen4ExpDesc& d, const common::json::Value& t) {
-  const uint32_t l = ple_layer_of(d, t);
+  const mqb::loader::ConfigCheck bad = check_of(d);
+  const uint32_t l = ple_layer_of(bad, t);
   if (l != d.ple_layer)
-    bad(d, d.has_ple() ? "'ple_layer_ids' is not [" + std::to_string(d.ple_layer + 1) +
-                             "] (one PLE layer, one-indexed: layer_idx " + std::to_string(d.ple_layer) + ")"
-                       : std::string("'ple_layer_ids' names a layer; the descriptor has no PLE layer"));
-}
-
-double rope_theta_of(const common::json::Value& t, double* partial) {
-  double theta = 0;
-  *partial = -1;
-  if (const common::json::Value* rp = t.find("rope_parameters"); rp && rp->is_object()) {
-    if (const common::json::Value* v = num_of(*rp, "rope_theta")) theta = v->num();
-    if (const common::json::Value* v = num_of(*rp, "partial_rotary_factor")) *partial = v->num();
-  }
-  if (theta == 0)
-    if (const common::json::Value* v = num_of(t, "rope_theta")) theta = v->num();
-  if (const common::json::Value* v = num_of(t, "partial_rotary_factor")) *partial = v->num();
-  return theta;
+    bad(d.has_ple() ? "'ple_layer_ids' is not [" + std::to_string(d.ple_layer + 1) +
+                          "] (one PLE layer, one-indexed: layer_idx " + std::to_string(d.ple_layer) + ")"
+                    : std::string("'ple_layer_ids' names a layer; the descriptor has no PLE layer"));
 }
 
 // The GDN gated norm's activation: output_gate_type, else hidden_act (transformers' Qwen4 family); sigmoid or silu.
-bool gate_silu_of(const Qwen4ExpDesc& d, const common::json::Value& t) {
+bool gate_silu_of(const mqb::loader::ConfigCheck& bad, const common::json::Value& t) {
   std::string g = "silu";
   if (const common::json::Value* h = t.find("hidden_act"); h && h->is_string()) g = h->str();
   if (const common::json::Value* v = t.find("output_gate_type"); v && !v->is_null()) {
-    if (!v->is_string()) bad(d, "'output_gate_type' is not a string");
+    if (!v->is_string()) bad("'output_gate_type' is not a string");
     g = v->str();
   }
   if (g != "sigmoid" && g != "silu")
-    bad(d, "'output_gate_type' (else 'hidden_act') is '" + g + "': the output gate is sigmoid or silu");
+    bad("'output_gate_type' (else 'hidden_act') is '" + g + "': the output gate is sigmoid or silu");
   return g == "silu";
 }
 
-uint32_t eos_of(const Qwen4ExpDesc& d, const common::json::Value& t) {
+uint32_t eos_of(const mqb::loader::ConfigCheck& bad, const common::json::Value& t) {
   const common::json::Value* v = t.find("eos_token_id");
   if (v && v->is_array() && !v->arr().empty() && v->arr()[0].is_number()) return uint32_t(v->arr()[0].num());
   if (v && v->is_number()) return uint32_t(v->num());
-  bad(d, "'eos_token_id' is missing (the PLE's EOS, M:1086)");
+  bad("'eos_token_id' is missing (the PLE's EOS, M:1086)");
 }
 
 }  // namespace
@@ -336,16 +283,13 @@ std::string q4_model_name(const Qwen4ExpDesc& d) {
 }
 
 void check_qwen4exp_config(const Qwen4ExpDesc& d, const common::json::Value& c) {
-  const common::json::Value& t = text_of(d, c);
-  const auto fail = [&](const std::string& what) { bad(d, what); };
+  const mqb::loader::ConfigCheck bad = check_of(d);
+  const common::json::Value& t = bad.text(c);
   if (&t != &c) {   // the checkpoints: a ConditionalGeneration wrapper around the text model
-    common::json::expect(c, WrapperKeys{.model_type = d.model_type}, fail);
-    const common::json::Value* archs = c.find("architectures");
-    if (!archs || !archs->is_array() || archs->arr().empty() || !archs->arr()[0].is_string() ||
-        archs->arr()[0].str() != d.architecture)
-      bad(d, "architectures[0] is not '" + d.architecture + "'");
+    common::json::expect(c, WrapperKeys{.model_type = d.model_type}, bad);
+    bad.architecture(c, d.architecture);
   }
-  if (&t == &c || t.find("model_type")) common::json::expect(t, TextType{d.model_type + "_text"}, fail);
+  if (&t == &c || t.find("model_type")) common::json::expect(t, TextType{d.model_type + "_text"}, bad);
   common::json::expect(
       t,
       TextKeys{.num_hidden_layers = d.layers, .hidden_size = d.hidden, .hc_count = d.hc, .hc_lowrank = d.hc_low,
@@ -356,33 +300,34 @@ void check_qwen4exp_config(const Qwen4ExpDesc& d, const common::json::Value& c) 
                .num_key_value_heads = d.kv_heads, .head_dim = d.head_dim, .indexer_n_heads = d.idx_heads,
                .indexer_head_dim = d.idx_dim, .indexer_kv_heads = 1, .indexer_budget = d.idx_budget,
                .indexer_compress_ratio = d.idx_compress, .mtp_num_hidden_layers = d.mtp_layers},
-      fail);
-  if (gate_silu_of(d, t) != d.gate_silu)
-    bad(d, std::string("'output_gate_type' (else 'hidden_act') gives the ") + (d.gate_silu ? "sigmoid" : "silu") +
-               " output gate, the descriptor's is " + (d.gate_silu ? "silu" : "sigmoid"));
+      bad);
+  if (gate_silu_of(bad, t) != d.gate_silu)
+    bad(std::string("'output_gate_type' (else 'hidden_act') gives the ") + (d.gate_silu ? "sigmoid" : "silu") +
+            " output gate, the descriptor's is " + (d.gate_silu ? "silu" : "sigmoid"));
   if (d.model_type == "qwen4") {   // the dense family: none of the experts' or the PLE's keys
     for (const char* k : kDenseAbsent)
       if (const common::json::Value* v = t.find(k); v && !v->is_null())
-        bad(d, std::string("'") + k + "' is set: the dense Qwen4 has no experts and no per-layer embedding");
-    if (!d.dense()) bad(d, "a qwen4 config describes a dense model; the descriptor has experts");
-    common::json::expect(t, DenseKeys{.intermediate_size = d.dense_inter}, fail);
+        bad(std::string("'") + k + "' is set: the dense Qwen4 has no experts and no per-layer embedding");
+    if (!d.dense()) bad("a qwen4 config describes a dense model; the descriptor has experts");
+    common::json::expect(t, DenseKeys{.intermediate_size = d.dense_inter}, bad);
   } else {
-    if (d.dense()) bad(d, "a " + d.model_type + " config describes a MoE model; the descriptor is dense");
+    if (d.dense()) bad("a " + d.model_type + " config describes a MoE model; the descriptor is dense");
     common::json::expect(t,
                          MoeKeys{.num_experts = d.experts, .num_experts_per_tok = d.top_k,
                                  .moe_intermediate_size = d.moe_inter, .shared_expert_intermediate_size = d.shared_inter},
-                         fail);
+                         bad);
     if (d.experts == 0 || d.top_k == 0 || d.top_k > d.experts)
-      bad(d, "'num_experts' is 0 or below 'num_experts_per_tok'");
+      bad("'num_experts' is 0 or below 'num_experts_per_tok'");
     check_ple_ids(d, t);
   }
-  check_layer_types(d, t, d.layers);
+  mqb::loader::check_layer_kinds(t.find("layer_types"), "layer_types", d.layers, kLayers,
+                                 [&](uint32_t l) { return d.qsa_layer[l]; }, bad);
   // The family's invariants (the Qwen4 configuration classes' and the engine's), each by its key.
-  if (d.idx_budget % d.idx_compress != 0) bad(d, "'indexer_budget' is not a multiple of 'indexer_compress_ratio'");
-  if (d.rope_dims > d.idx_dim) bad(d, "the RoPE dims exceed 'indexer_head_dim'");
-  if (d.hc < 2) bad(d, "'hc_count' is below 2 (the hyper-connections need two streams or more)");
+  if (d.idx_budget % d.idx_compress != 0) bad("'indexer_budget' is not a multiple of 'indexer_compress_ratio'");
+  if (d.rope_dims > d.idx_dim) bad("the RoPE dims exceed 'indexer_head_dim'");
+  if (d.hc < 2) bad("'hc_count' is below 2 (the hyper-connections need two streams or more)");
   if (d.mtp_layers > 0 && d.idx_compress < 4)
-    bad(d, "'indexer_compress_ratio' is below the MTP's 4 verify rows (a verify list's rows stay within one block)");
+    bad("'indexer_compress_ratio' is below the MTP's 4 verify rows (a verify list's rows stay within one block)");
   // index_share_for_mtp_iteration is accepted either way: it changes only which blocks a draft step attends; the verify
   // pass selects afresh, so the output is the same.
   if (d.has_ple()) {
@@ -391,37 +336,33 @@ void check_qwen4exp_config(const Qwen4ExpDesc& d, const common::json::Value& c) 
                                  .ple_embed_dim = d.ple_e(), .ple_conv_kernel_size = d.ple_conv_taps,
                                  .make_ngram_vocab_size_divisible_by = d.ple_pad,
                                  .ngram_vocab_size_base = uint32_t(d.ple_base)},
-                         fail);
+                         bad);
     if (d.ple_layer >= d.layers || d.is_qsa(d.ple_layer))
-      bad(d, "'ple_layer_ids' names a QSA layer or none of the model's; the PLE runs on a linear-attention layer");
+      bad("'ple_layer_ids' names a QSA layer or none of the model's; the PLE runs on a linear-attention layer");
     if (const common::json::Value* s = t.find("seed"); s && (!s->is_number() || uint64_t(s->num()) != d.ple_seed))
-      bad(d, "'seed' is not " + std::to_string(d.ple_seed) + " (the PLE hash's)");
+      bad("'seed' is not " + std::to_string(d.ple_seed) + " (the PLE hash's)");
     else if (!s && d.ple_seed != 1234)
-      bad(d, "'seed' is absent (the class default 1234), the descriptor says " + std::to_string(d.ple_seed));
-    if (eos_of(d, t) != d.ple_eos) bad(d, "'eos_token_id' is not " + std::to_string(d.ple_eos) + " (the PLE's EOS)");
+      bad("'seed' is absent (the class default 1234), the descriptor says " + std::to_string(d.ple_seed));
+    if (eos_of(bad, t) != d.ple_eos) bad("'eos_token_id' is not " + std::to_string(d.ple_eos) + " (the PLE's EOS)");
   }
   const common::json::Value* eps = t.find("rms_norm_eps");
-  if (!eps || !eps->is_number() || float(eps->num()) != d.rms_eps) bad(d, "'rms_norm_eps' is not 1e-6");
-  if (const common::json::Value* rp = t.find("rope_parameters"); rp && rp->is_object())
-    if (const common::json::Value* ty = rp->find("rope_type"); ty && (!ty->is_string() || ty->str() != "default"))
-      bad(d, "'rope_parameters.rope_type' is " + (ty->is_string() ? "'" + ty->str() + "'" : std::string("not a string")) +
-                 ", only 'default' is implemented");
-  double partial = -1;
-  const double theta = rope_theta_of(t, &partial);
-  if (theta != d.rope_theta) bad(d, "'rope_theta' is " + std::to_string(theta) + ", not " + std::to_string(d.rope_theta));
+  if (!eps || !eps->is_number() || float(eps->num()) != d.rms_eps) bad("'rms_norm_eps' is not 1e-6");
+  const auto [theta, partial] = bad.rope(t);
+  if (theta != d.rope_theta) bad("'rope_theta' is " + std::to_string(theta) + ", not " + std::to_string(d.rope_theta));
   if (partial != double(d.rope_dims) / double(d.head_dim))
-    bad(d, "'partial_rotary_factor' is " + std::to_string(partial) + ", the descriptor's RoPE covers " +
-               std::to_string(d.rope_dims) + " of " + std::to_string(d.head_dim) + " dims (0.25)");
+    bad("'partial_rotary_factor' is " + std::to_string(partial) + ", the descriptor's RoPE covers " +
+            std::to_string(d.rope_dims) + " of " + std::to_string(d.head_dim) + " dims (0.25)");
 }
 
 Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& forms) {
   const Qwen4ExpDesc& fn = qwen4exp();
   Qwen4ExpDesc d = fn;
-  const common::json::Value& t = text_of(d, config);
+  const mqb::loader::ConfigCheck whole = check_of(fn);
+  const common::json::Value& t = whole.text(config);
   {   // the family member: the wrapper's model_type, or the text-only export's without its "_text"
     const common::json::Value* mt = (&t != &config ? config : t).find("model_type");
     const Q4Type* q = mt && mt->is_string() ? q4_type_of(mt->str()) : nullptr;
-    if (!q) bad(d, "'model_type' is not qwen4_exp, qwen4_moe or qwen4 (or their _text forms)");
+    if (!q) whole("'model_type' is not qwen4_exp, qwen4_moe or qwen4 (or their _text forms)");
     d.model_type = q->wrapper;
     d.architecture = q->architecture;
     // The name in messages and in the shape set: the family's one published model (Qwen4-27B, Qwen4-35B-A3B), or
@@ -432,34 +373,35 @@ Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& for
       d.gdn_intra_i8 = true;
     }
   }
+  const mqb::loader::ConfigCheck bad = check_of(d);
   // Every width from the config (Flash-Next's descriptor supplies the keys a config may leave out and the
   // engine's choices: the split-K cells, the PLE dilation = ngram).
-  d.hidden = need_u32(d, t, "hidden_size");
-  d.hc = need_u32(d, t, "hc_count");
-  d.hc_low = need_u32(d, t, "hc_lowrank");
-  d.vocab = need_u32(d, t, "vocab_size");
+  d.hidden = need_u32(bad, t, "hidden_size");
+  d.hc = need_u32(bad, t, "hc_count");
+  d.hc_low = need_u32(bad, t, "hc_lowrank");
+  d.vocab = need_u32(bad, t, "vocab_size");
   if (d.vocab != fn.vocab) d.vocab_used = d.vocab;   // the tokenizer's count is Flash-Next's only at its vocabulary
-  d.trained_max_len = need_u32(d, t, "max_position_embeddings");
-  d.gdn_k_heads = need_u32(d, t, "linear_num_key_heads");
-  d.gdn_v_heads = need_u32(d, t, "linear_num_value_heads");
-  d.gdn_head = need_u32(d, t, "linear_key_head_dim");
-  d.conv_taps = need_u32(d, t, "linear_conv_kernel_dim");
-  d.q_heads = need_u32(d, t, "num_attention_heads");
-  d.kv_heads = need_u32(d, t, "num_key_value_heads");
-  d.head_dim = need_u32(d, t, "head_dim");
-  double partial = -1;
-  if (const double theta = rope_theta_of(t, &partial); theta > 0) d.rope_theta = theta;   // absent: the check refuses
+  d.trained_max_len = need_u32(bad, t, "max_position_embeddings");
+  d.gdn_k_heads = need_u32(bad, t, "linear_num_key_heads");
+  d.gdn_v_heads = need_u32(bad, t, "linear_num_value_heads");
+  d.gdn_head = need_u32(bad, t, "linear_key_head_dim");
+  d.conv_taps = need_u32(bad, t, "linear_conv_kernel_dim");
+  d.q_heads = need_u32(bad, t, "num_attention_heads");
+  d.kv_heads = need_u32(bad, t, "num_key_value_heads");
+  d.head_dim = need_u32(bad, t, "head_dim");
+  const auto [theta, partial] = bad.rope(t);
+  if (theta > 0) d.rope_theta = theta;   // absent: the check refuses
   if (partial > 0) d.rope_dims = uint32_t(std::lround(partial * d.head_dim));
-  d.idx_heads = need_u32(d, t, "indexer_n_heads");
-  d.idx_dim = need_u32(d, t, "indexer_head_dim");
-  d.idx_budget = need_u32(d, t, "indexer_budget");
-  d.idx_compress = need_u32(d, t, "indexer_compress_ratio");
-  d.gate_silu = gate_silu_of(d, t);
+  d.idx_heads = need_u32(bad, t, "indexer_n_heads");
+  d.idx_dim = need_u32(bad, t, "indexer_head_dim");
+  d.idx_budget = need_u32(bad, t, "indexer_budget");
+  d.idx_compress = need_u32(bad, t, "indexer_compress_ratio");
+  d.gate_silu = gate_silu_of(bad, t);
   if (d.model_type == "qwen4") {   // the dense family: every layer's MLP at intermediate_size, no PLE
-    d.dense_inter = need_u32(d, t, "intermediate_size");
+    d.dense_inter = need_u32(bad, t, "intermediate_size");
     if (d.dense_inter == 0 || d.dense_inter % 256 != 0)
-      bad(d, "'intermediate_size' is " + std::to_string(d.dense_inter) + ", not a positive multiple of 256 (int4 "
-                 "groups of 64 over the down projection's 4 split-K slices)");
+      bad("'intermediate_size' is " + std::to_string(d.dense_inter) + ", not a positive multiple of 256 (int4 "
+              "groups of 64 over the down projection's 4 split-K slices)");
     d.experts = d.top_k = d.moe_inter = d.shared_inter = 0;
     const bool qwen38_cells = d.hidden == 5120 && d.dense_inter == 17408;   // Qwen3.8-27B's gate||up / down
     d.dense_gu_s = qwen38_cells ? 8 : 1;
@@ -467,37 +409,37 @@ Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& for
     d.ple_layer = Qwen4ExpDesc::kNoPle;
   } else {
     d.dense_inter = 0;
-    d.experts = need_u32(d, t, "num_experts");
-    d.top_k = need_u32(d, t, "num_experts_per_tok");
-    d.moe_inter = need_u32(d, t, "moe_intermediate_size");
-    d.shared_inter = need_u32(d, t, "shared_expert_intermediate_size");
-    d.ple_layer = ple_layer_of(d, t);
+    d.experts = need_u32(bad, t, "num_experts");
+    d.top_k = need_u32(bad, t, "num_experts_per_tok");
+    d.moe_inter = need_u32(bad, t, "moe_intermediate_size");
+    d.shared_inter = need_u32(bad, t, "shared_expert_intermediate_size");
+    d.ple_layer = ple_layer_of(bad, t);
   }
   if (d.has_ple()) {
-    d.ngram = need_u32(d, t, "ngram_size");
+    d.ngram = need_u32(bad, t, "ngram_size");
     d.ple_dilation = d.ngram;
-    d.ple_heads = (d.ngram - 1) * need_u32(d, t, "heads_per_ngram");
-    if (d.ple_heads == 0 || need_u32(d, t, "ple_embed_dim") % d.ple_heads != 0)
-      bad(d, "'ple_embed_dim' is not a whole number of dims for each of the (ngram_size - 1) x heads_per_ngram heads");
-    d.ple_dim = need_u32(d, t, "ple_embed_dim") / d.ple_heads;
-    d.ple_conv_taps = need_u32(d, t, "ple_conv_kernel_size");
-    d.ple_pad = need_u32(d, t, "make_ngram_vocab_size_divisible_by");
-    d.ple_eos = eos_of(d, t);
-    d.ple_base = need_u32(d, t, "ngram_vocab_size_base");
+    d.ple_heads = (d.ngram - 1) * need_u32(bad, t, "heads_per_ngram");
+    if (d.ple_heads == 0 || need_u32(bad, t, "ple_embed_dim") % d.ple_heads != 0)
+      bad("'ple_embed_dim' is not a whole number of dims for each of the (ngram_size - 1) x heads_per_ngram heads");
+    d.ple_dim = need_u32(bad, t, "ple_embed_dim") / d.ple_heads;
+    d.ple_conv_taps = need_u32(bad, t, "ple_conv_kernel_size");
+    d.ple_pad = need_u32(bad, t, "make_ngram_vocab_size_divisible_by");
+    d.ple_eos = eos_of(bad, t);
+    d.ple_base = need_u32(bad, t, "ngram_vocab_size_base");
     if (const common::json::Value* s = t.find("seed"); s && s->is_number()) d.ple_seed = uint64_t(s->num());
   } else {
     d.ngram = d.ple_dilation = d.ple_heads = d.ple_dim = d.ple_conv_taps = d.ple_pad = d.ple_eos = 0;
     d.ple_base = d.ple_seed = 0;
   }
-  if (t.find("mtp_num_hidden_layers")) d.mtp_layers = need_u32(d, t, "mtp_num_hidden_layers");
+  if (t.find("mtp_num_hidden_layers")) d.mtp_layers = need_u32(bad, t, "mtp_num_hidden_layers");
   // the loader reads mtp.layers.0 only: a second head layer would leave every draft step on the first
-  if (d.mtp_layers > 1) bad(d, "'mtp_num_hidden_layers' is above 1 (the engine runs one MTP layer)");
-  const uint32_t n = need_u32(d, t, "num_hidden_layers");
+  if (d.mtp_layers > 1) bad("'mtp_num_hidden_layers' is above 1 (the engine runs one MTP layer)");
+  const uint32_t n = need_u32(bad, t, "num_hidden_layers");
   if (d.has_ple() && n < d.ple_layer + 1)
-    bad(d, "'num_hidden_layers' is " + std::to_string(n) + ": a checkpoint (or a synthetic prefix) keeps the PLE layer " +
-               std::to_string(d.ple_layer));
+    bad("'num_hidden_layers' is " + std::to_string(n) + ": a checkpoint (or a synthetic prefix) keeps the PLE layer " +
+            std::to_string(d.ple_layer));
   d.layers = n;
-  d.qsa_layer = layer_kinds(d, t, n);
+  d.qsa_layer = mqb::loader::layer_kinds(t.find("layer_types"), "layer_types", n, kLayers, bad);
   if (d.model_type == fn.model_type &&
       (d.hidden != fn.hidden || d.idx_heads != fn.idx_heads || d.experts != fn.experts || d.q_heads != fn.q_heads ||
        d.layers > fn.layers || !d.has_ple() || d.gate_silu))

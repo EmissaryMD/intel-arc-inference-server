@@ -48,6 +48,7 @@
 #include "check.h"
 #include "kernels/kernels.h"
 #include "kernels/muse_kref.h"
+#include "kernels/step_codes.h"
 
 namespace {
 using namespace muse_kref;
@@ -481,7 +482,7 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
       // NaN where no block has been written: a reduce that reads a block its row does not have shows
       void* d_acc = filled32(dev, acc_bytes, 0xFFFFFFFFu);
       void* d_ms = filled32(dev, ms_bytes, 0xFFFFFFFFu);
-      void* d_xq = dev.filled(size_t(M) * qn * 2, 0xA5);
+      const StepCodes codes(dev, M, qn);
       l0::Kernel kd = mods.kernel(bin, shared ? "attention_step_fp32_shared" : "attention_step_fp32");
       kd.group_size(shared ? 32u * M : 32u);
       kd.arg_ptr(0, a.ctrl);
@@ -521,7 +522,7 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
         kr.arg_ptr(1, d_acc);
         kr.arg_ptr(2, d_ms);
         kr.arg_ptr(3, d_g);
-        kr.arg_ptr(4, d_xq);
+        codes.bind(kr, 4);
         dev.run(kr, 1, M);
       } else {
         void* d_out = dev.filled(size_t(M) * qn * 2, 0xA5);
@@ -541,7 +542,7 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
         kq.arg_ptr(1, d_am);
         kq.arg(2, 2 * qh);
         kq.arg(3, qn);
-        kq.arg_ptr(4, d_xq);
+        codes.bind(kq, 4);
         dev.run(kq, qn / 256, M);
         // the gated output, word for word where the cache fixes it; zeros in the rows past the list
         const std::vector<uint16_t> out = dev.down<uint16_t>(d_out, size_t(M) * qn);
@@ -567,7 +568,9 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
           }
         same(t, got_am, want_am, std::string(name) + ": maxima");
       }
-      const std::vector<uint16_t> gx = dev.down<uint16_t>(d_xq, size_t(M) * qn);
+      size_t wrong = 0;
+      const std::vector<uint16_t> gx = codes.values(dev, &wrong);
+      t.fail(std::string(name) + ": the activation's group sums", wrong, size_t(M) * qn / 256);
       for (uint32_t m = 0; m < M; ++m) {
         if (m < n && !row_fixed[m]) {
           st.skipped += qn;

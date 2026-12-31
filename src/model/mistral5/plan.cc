@@ -1,40 +1,28 @@
 #include "model/mistral5/plan.h"
 
-#include <algorithm>
-#include <array>
 #include <format>
-#include <map>
-#include <mutex>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
-#include "common/enum_reflect.h"
 #include "model/mistral5/limits.h"
 #include "model/mistral5/prompt.h"
 #include "model/mistral5/taps.h"
-#include "mqb/experts/host_room.h"
-#include "mqb/experts/profile.h"
-#include "mqb/fiber/ubers_meer_fiber.h"
+#include "mqb/experts/start.h"
+#include "mqb/loader/encodings/gptq.h"
+#include "mqb/loader/once.h"
 
 namespace model::mistral5 {
 namespace {
 
 std::string dir(const Model& m) { return m.checkpoint ? m.checkpoint->dir() : std::string(); }
 
-// The weights of a card with every expert on it, from the table over the checkpoint's headers: read once, since a start
-// plans dozens of copies until one fits.
+// The weights of a card with every expert on it, from the table over the checkpoint's headers.
 size_t weight_bytes(const Model& m, uint32_t rank) {
-  static std::mutex mutex;
-  static std::map<std::tuple<std::string, uint32_t, uint32_t, bool>, size_t> all;
-  const std::lock_guard lock(mutex);
-  size_t& n = all[{dir(m), rank, m.cards, m.dims.draft}];
-  if (n == 0) {
+  return mqb::loader::once(m.checkpoint, [](const auto& files, const Mistral5Desc& d, bool draft, uint32_t rank, uint32_t cards) {
     Weights w;
-    const mqb::experts::Tier whole = mqb::experts::whole(m.dims.d.expert_blocks(), m.dims.d.experts.count);
-    n = table_of(w, m.dims.d, m.dims.draft, whole, {rank, m.cards}, m.checkpoint).bytes(mqb::loader::Place::Card);
-  }
-  return n;
+    const mqb::experts::Tier whole = mqb::experts::whole(d.expert_blocks(), d.experts.count);
+    return table_of(w, d, draft, whole, {rank, cards}, files).bytes(mqb::loader::Place::Card);
+  }, m.dims.d, m.dims.draft, rank, m.cards);
 }
 size_t expert_bytes(const Model& m) { return mqb::blocks::LatentExperts().bytes(m.dims.experts()).both(); }
 size_t routed_bytes(const Model& m) { return expert_bytes(m) * m.dims.d.expert_blocks() * m.dims.d.experts.count; }
@@ -47,50 +35,34 @@ FamilyCard::Memory with_all(const Model& m, uint32_t rank) {
   FamilyCard::Memory a;
   a.weights = weight_bytes(m, rank) + mqb::experts::table_bytes(d.expert_blocks() + (s.draft_here() ? 1 : 0), d.experts.count);
   a.kv = size_t(m.pool_pages) * mqb::mnemosyne::kKvPage * s.kv_row_bytes() + size_t(s.requests) * s.table_pages() * kU32;
-  a.state = gs::bytes(state_sizes(s, rows)) + gs::bytes(StepSizes::of(s, rows)) + (s.draft ? DraftHead::bytes(s) : 0) + landing_bytes(m);
-  a.scratch = Prompt::bytes(s);
+  a.state = gs::bytes(state_sizes(s, rows)) + gs::bytes(StepSizes::of(s, rows)) + (s.draft ? DraftHead::bytes(s) : 0);
+  a.scratch = Prompt::bytes(s) + mqb::speculation::TappedSteps::bytes(s.step_taps(rows));
   return a;
 }
-size_t total(const FamilyCard::Memory& a) { return a.weights + a.kv + a.state + a.scratch; }
 
 mqb::experts::Budget budget(const Model& m, std::span<const size_t> bytes) {
   const Mistral5Desc& d = m.dims.d;
   mqb::experts::Budget b;
   b.experts = d.experts.count;
   b.first.assign(d.expert_blocks(), 0);
+  b.apart = m.cards > 1;   // a sparse attention lies whole on one card
   const size_t each = expert_bytes(m), layers = d.expert_blocks(), routed = routed_bytes(m);
   b.read_routed = each * layers * d.experts.top;
   b.read_other = weight_bytes(m, 0) - routed;   // every other weight is read by every token
-  for (uint32_t r = 0; r < m.cards; ++r) b.add(bytes[r], total(with_all(m, r)) - routed, each * layers, 0, each);
+  for (uint32_t r = 0; r < m.cards; ++r) b.add(bytes[r], with_all(m, r).on_card() - routed, each * layers, 0, each);
   return b;
 }
 
-struct Filling {
-  const Model& m;
-  size_t host_free;
-  std::vector<uint32_t> routed = m.checkpoint ? mqb::experts::routing_profile(dir(m), m.dims.d.expert_blocks(), m.dims.d.experts.count)
-                                              : std::vector<uint32_t>();
-  std::string forced = mqb::experts::placement_given();
-  const std::vector<uint32_t>* profile() const { return routed.empty() ? nullptr : &routed; }
-  mqb::experts::Tier tier(const mqb::experts::Budget& b, uint32_t rank) const { return mqb::experts::fill(b, rank, profile(), forced); }
-  size_t embedding() const { return size_t(m.dims.d.vocab) * m.dims.d.hidden * kBf16; }
-  size_t in_host(const mqb::experts::Budget& b) const {
-    size_t n = 0;
-    for (uint32_t r = 0; r < m.cards; ++r) n += tier(b, r).host_bytes([&](uint32_t) { return expert_bytes(m); });
-    return n;
-  }
-  bool holds(const mqb::experts::Budget& b) const { return mqb::experts::host_fits(embedding() + in_host(b), host_free); }
-};
+mqb::experts::Start start_of(const Model& m, size_t host_free) {
+  const Mistral5Desc& d = m.dims.d;
+  return mqb::experts::Start({.settings = &*kMistral5.experts, .dir = dir(m), .experts = d.experts.count,
+                              .each = std::vector<size_t>(d.expert_blocks(), expert_bytes(m)),
+                              .beside = {{"the embedding", size_t(d.vocab) * d.hidden * kBf16}}, .host_free = host_free,
+                              .requests = m.dims.requests, .max_len = m.dims.max_len, .pages = m.pool_pages,
+                              .pages_most = m.dims.requests * mqb::mnemosyne::kv_pages(m.dims.max_len)});
+}
 
 }  // namespace
-
-size_t landing_bytes(const Model& m) {
-  size_t n = 0;
-  for (const LandingAsk& l : Crossings::ask(m.dims.d, m.step_rows(), m.dims.requests, m.dims.draft, m.cards).landings)
-    n += mqb::fiber::UbersMeerFiber::mailbox_bytes(
-        std::array{mqb::fiber::UbersMeerFiber::Box{"", l.rows, size_t(l.turns) * l.rows * l.row_bytes, l.counter_bytes, l.own_bytes}}, m.cards);
-  return n;
-}
 
 Model model_of(std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const Mistral5Desc& d, const CopyAsk& ask, uint32_t cards) {
   Model m;
@@ -98,24 +70,22 @@ Model model_of(std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const 
   m.cards = cards;
   m.pool_pages = ask.pool_pages;
   m.weights_cache = ask.weights_cache;
-  m.host_experts = kMistral5.experts->host;
-  for (const CopyAsk::Option& x : ask.options) {
-    if (x.name != "host-experts") continue;
-    const auto v = common::enum_parse<mqb::experts::HostMode>(x.value);
-    if (!v) throw std::invalid_argument(std::format("host-experts: '{}' is none of auto, gpu, cpu", x.value));
-    m.host_experts = *v;
+  m.host_experts = mqb::experts::host_mode(*kMistral5.experts, ask.options);
+  uint32_t hadamard = 0;
+  if (m.checkpoint && m.checkpoint->config().find("quantization_config")) {   // the gated delta in int4
+    (void)mqb::loader::QuantConfig::parse(m.checkpoint->config());
+    hadamard = mqb::loader::input_hadamard(m.checkpoint->config());
   }
   m.dims = {.d = d, .at = {0, cards}, .requests = ask.requests, .max_len = ask.max_len,
             .prompt_rows = ask.chunk_rows, .draft = mqb::speculation::wants_head(ask.drafter),
-            .trees = ask.draft_trees};
+            .trees = ask.draft_trees, .step_rows = ask.step_rows, .hadamard = hadamard, .tap_layers = {ask.taps.layers.begin(), ask.taps.layers.end()}, .tap_window = ask.taps.window,
+            .tap_kept = ask.taps.row_bytes / cards,
+            .cut = mqb::prefill::cut_of(kMistral5, cards, mqb::prefill::Pass::L0, ask.deterministic)};
   return m;
 }
 
 FamilyCard::Memory least(const Model& m, uint32_t rank) {
-  FamilyCard::Memory a = with_all(m, rank);
-  const size_t routed = routed_bytes(m), ring = mqb::experts::kAheadBuffers * mqb::experts::ahead_buffer(m.dims.d.experts.count, 0, expert_bytes(m));
-  if (routed > ring) a.weights -= routed - ring, a.host = routed - ring;
-  return a;
+  return mqb::experts::least(with_all(m, rank), routed_bytes(m), m.dims.d.experts.count, expert_bytes(m));
 }
 
 mqb::experts::Segment segment(const Model& m) {
@@ -129,51 +99,26 @@ mqb::experts::Segment segment(const Model& m) {
     };
     for (uint32_t l = 0; l < s.sparse_layers(); ++l) add(Dims::kLayer);
     if (s.draft_here()) add(Dims::kDraftLayer);
+    if (s.tap_kept) t.push_back(s.tap_kept * mqb::mnemosyne::kKvPage);
   }
   return mqb::experts::segment_of(cards);
 }
 
 Settled settle(const Model& m, std::span<const size_t> bytes, size_t host_free) {
-  const Filling f{m, host_free};
+  const mqb::experts::Start start = start_of(m, host_free);
   mqb::experts::Budget b = budget(m, bytes);
   Settled s;
-  // The K/V pool may grow into the experts' memory up to every request at its longest; experts leave the cards only for the
-  // pages of one request at its longest and for every request's first positions.
-  if (f.forced.empty() && kMistral5.experts->lends(mqb::experts::Memory::Pool)) {
-    const mqb::experts::Segment seg = segment(m);
-    const uint32_t longest = mqb::mnemosyne::kv_pages(m.dims.max_len);
-    const uint32_t first = std::max(longest, mqb::experts::pages_first(m.dims.requests, m.dims.max_len));
-    if (const uint32_t n = mqb::experts::loans(b, seg, m.pool_pages, m.dims.requests * longest, first,
-                                               [&](const mqb::experts::Budget& left) { return f.holds(left); })) {
-      s.segment = seg.pages;
-      s.borrow = n;
-      b = mqb::experts::with_segments(b, seg.bytes, n);
-    }
-  }
-  for (uint32_t r = 0; r < m.cards; ++r) {
-    if (b.cards[r].room.bytes == 0 && f.forced.empty())
-      throw std::runtime_error(std::format("{}: card {} has {:.2f} GB for its share, less than the plan's least", kMistral5.name, r, bytes[r] / 1e9));
-    s.tier.push_back(f.tier(b, r));
-  }
-  mqb::experts::check_host_fits(std::array{mqb::experts::Pinned{"the embedding", f.embedding()},
-                                           mqb::experts::Pinned{"the experts that do not fit the cards", f.in_host(b)}}, host_free);
+  s.pool = start.grow(b, segment(m));
+  s.tier = start.tiers(b);
+  start.check_host(b);
   return s;
 }
 
 AtWidth at_width(const Model& m, std::span<const size_t> bytes, size_t host_free) {
   if (m.dims.prompt_rows > kPromptRowsMost) return {.fits = false};
-  const Filling f{m, host_free};
-  mqb::experts::Budget b = budget(m, bytes);
-  AtWidth w{.fits = f.holds(b), .whole = mqb::experts::all_held(b)};
-  for (const mqb::experts::Budget::Card& c : b.cards) w.fits = w.fits && c.room.bytes > 0;
-  // a step beside the experts the idle prompt scratch holds
-  if (kMistral5.experts->lends(mqb::experts::Memory::Prompt))
-    for (uint32_t r = 0; r < m.cards; ++r)
-      if (b.cards[r].room.bytes > 0) b.cards[r].room.bytes += Prompt::bytes(m.of(r));
-  const std::vector<uint32_t>* const counts = f.profile();
-  w.step_ms = mqb::experts::token_ms(b.read_other, b.read_routed,
-                                     f.tier(b, 0).share(counts ? std::span<const uint32_t>(*counts) : std::span<const uint32_t>()), false);
-  return w;
+  std::vector<size_t> lent;
+  for (uint32_t r = 0; r < m.cards; ++r) lent.push_back(Prompt::bytes(m.of(r)));
+  return start_of(m, host_free).at_width(budget(m, bytes), lent, false);
 }
 
 }  // namespace model::mistral5

@@ -28,8 +28,12 @@ std::vector<ListWords> DraftHead::words(const mqb::speculation::StepList& list) 
   return {{s.draft_words(s.words), s.draft_words(s.words_host), sizeof(DraftWords)}};
 }
 
-std::shared_ptr<void> DraftHead::record(const mqb::speculation::StepList& list, l0::CmdList& into) {
-  record_draft(card_, list, into);
+std::shared_ptr<void> DraftHead::layer(const mqb::speculation::StepList& list, l0::CmdList& into) {
+  record_draft(card_, list, DraftHalf::Layer, into);
+  return nullptr;
+}
+std::shared_ptr<void> DraftHead::head(const mqb::speculation::StepList& list, l0::CmdList& into) {
+  record_draft(card_, list, DraftHalf::Head, into);
   return nullptr;
 }
 

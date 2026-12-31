@@ -19,11 +19,8 @@ namespace model::q38 {
 
 using mqb::blocks::Control;
 using mqb::mnemosyne::kMaxPassParts;
-using mqb::prefill::PrefillBackend;
 
 namespace {
-// The chunks in flight on `cards` cards: the settings' (prompt.exchange), one on one card.
-constexpr uint32_t lanes_of(uint32_t cards) { return cards > 1 ? kQwen38.prompt.exchange.at(cards).lanes : 1; }
 constexpr uint32_t kSizedLanes = kTpPrefillChunks;   // model::q38::tp_pf_device_sizes sums so many lanes' buffers
 constexpr uint32_t kProjectPad = 255;   // a wide projection reads its rows padded to 256
 
@@ -41,11 +38,13 @@ Prompt::Prompt(Share& share)
       kc_(share.ctx),
       s_(share.ctx, share.kept.max_len, *d_.card, d_.chunk_rows, d_.max_len),
       sums_int8_(d_.cards > 1 &&
-                 Fiber::sums_int8(kQwen38.prompt.exchange, d_.cards, d_.pass == PrefillBackend::L0Int8)),
+                 Fiber::sums_int8(kQwen38.prompt.exchange, d_.cards, d_.pass == mqb::prefill::Pass::L0Int8)),
       sums_({.cards = d_.cards, .width = d_.whole->hidden, .rows = d_.chunk_rows,
              .form = sums_int8_ ? Fiber::Form::Int8 : Fiber::Form::Bf16, .to = mqb::fiber::UbersMeerSums::Type::F32}),
       named_{d_.whole->hidden, d_.chunk_rows, 2 * d_.whole->layers, sums_int8_},
       last_rows_(share.ctx, l0::MemKind::Device, (size_t(d_.requests) + 1) * d_.hidden_row()),
+      // about 180 MB each on one card, so a call makes no more than its walks have points
+      images_(share.ctx, {.bytes = q38::image_bytes(share), .images = room_of(d_).images, .sets = 1, .apart = true}, image_memory_),
       ends_(d_.requests) {
   l0::Context& ctx = share.ctx;
   const bool shared = d_.cards > 1;
@@ -55,20 +54,19 @@ Prompt::Prompt(Share& share)
                                 std::to_string(d_.cards));
   const uint32_t cap = d_.chunk_rows;
   const TpPfDeviceSizes z = tp_pf_device_sizes(*d_.card, cap, d_.step_head);
-  for (uint32_t i = 0; i < lanes_of(d_.cards); ++i) {
+  for (uint32_t i = 0; i < mqb::prefill::lanes_of(kQwen38, d_.cards); ++i) {
     Lane& l = lanes_.emplace_back();
     if (shared) {
       if (i > 0) l.resid = device(ctx, z.resid_b, 4096);
       l.own = device(ctx, z.own / kSizedLanes, 4096);
       l.own_b = device(ctx, z.own_b / kSizedLanes, 4096);
       l.land = device(ctx, z.land / kSizedLanes, 4096);
-      l.ids = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(cap) * 4);
     }
     l.words = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, kMaxPassParts * (1 + kHeadPasses) * sizeof(Control));
     std::memset(l.words->ptr(), 0, l.words->size());
     if (d_.media) {
       l.positions = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, qwen_vision::RowStage::positions(cap, kMaxPassParts) * 12);
-      l.media = std::make_unique<qwen_vision::RowStage>(ctx, cap, kMaxPassParts, d_.whole->hidden);
+      l.media = std::make_unique<qwen_vision::RowStage>(ctx, cap, kMaxPassParts);
     }
   }
   if (d_.step_head) {
@@ -93,7 +91,6 @@ Prompt::Prompt(Share& share)
 
 void Prompt::bind(l0::CmdList& list) {
   cx_.emplace(share_.ctx, list);
-  if (d_.cards > 1) cx_->set_phase_waits(false);   // a phase's end may wait for a crossing that is not recorded yet
 }
 
 // What the products read beside the weights as they were loaded: a||b's dense copy, the SiLU epilogues' table, the int8
@@ -101,7 +98,7 @@ void Prompt::bind(l0::CmdList& list) {
 void Prompt::rewrite_weights() {
   mqb::prefill::Context now(share_.ctx);
   const Weights& m = share_.weights;
-  const bool i8 = d_.pass == PrefillBackend::L0Int8;
+  const bool i8 = d_.pass == mqb::prefill::Pass::L0Int8;
   std::vector<std::pair<mqb::blocks::LinearId, mqb::blocks::Matrix>> int4;   // the layers' in turn
   for (const mqb::blocks::LayerDesc& l : d_.card->layer_descs())
     for (const mqb::blocks::LinearId id : l.kind == mqb::blocks::LayerKind::GDN
@@ -131,12 +128,12 @@ void Prompt::rewrite_weights() {
 size_t Prompt::bytes_of(const Shape& d) {
   const ModelDesc& c = *d.card;
   const bool shared = d.cards > 1;
-  const uint32_t lanes = lanes_of(d.cards);
+  const uint32_t lanes = mqb::prefill::lanes_of(kQwen38, d.cards);
   model::q38::PrefillScratchSizes s = model::q38::PrefillScratchDims::sizes(d.kv_rows(), c, d.chunk_rows);
   const model::q38::PrefillScratchSizes one = model::q38::PrefillScratchDims::sizes(d.max_len, c, d.chunk_rows);
   size_t n = s.eager() + s.slab + one.pf_split + (d.kv == mqb::mnemosyne::KvCache::Int8 ? one.kv8_raw : 0) +
              model::q38::route_slab_bytes(c, 0, c.layers) + (size_t(d.requests) + 1) * d.hidden_row();
-  if (d.pass == PrefillBackend::L0Int8) {
+  if (d.pass == mqb::prefill::Pass::L0Int8) {
     const uint32_t k = model::q38::prefill_int8_max_k(c);
     n += mqb::prefill::int8_scratch_sizes(k, d.chunk_rows).total() + model::q38::int8_scale_bytes(c) +
          mqb::prefill::int8_f32_rows_bytes(k, d.chunk_rows);
@@ -167,12 +164,9 @@ mqb::prefill::Room Prompt::room_of(const Shape& d) {
 }
 
 mqb::speculation::TappedPrompts::Facts Prompt::taps_of(const Shape& d) {
-  const auto pass = d.pass == PrefillBackend::L0Int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0;
-  return {.rows = d.tap_rows(), .window = d.window, .cut = mqb::prefill::cut_of(kQwen38, d.cards, pass, d.prompt_alike),
+  return {.rows = d.tap_rows(), .window = d.window, .cut = mqb::prefill::cut_of(kQwen38, d.cards, d.pass, d.prompt_alike),
           .room = room_of(d), .past = kProjectPad};
 }
-
-size_t Prompt::image_bytes() const { return room_of(d_).images * q38::image_bytes(share_); }
 
 Prompt::Crossings Prompt::crossings() const {
   if (d_.cards == 1) return {};
@@ -194,7 +188,7 @@ void* Prompt::buffer(uint32_t lane, uint32_t buffer) const {
 void Prompt::begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::Run> runs) {
   runs_ = runs;
   base_ = mqb::prefill::starts(plan);
-  snapshots_.clear();
+  images_.begin(plan);
   ends_.begin(runs);
   taps_.begin(plan);
   stage_walk(plan, 0);
@@ -207,6 +201,7 @@ void Prompt::walked(const mqb::prefill::Plan& plan, uint32_t walk, uint32_t) {
 void Prompt::end(const mqb::prefill::Plan&, std::span<const uint32_t> rows) {
   for (size_t k = 0; k < runs_.size(); ++k)
     if (runs_[k].last && rows[k] == runs_[k].ids.size()) ends_.put(runs_[k].request, base_[k] + rows[k]);
+  images_.end();
 }
 
 bool Prompt::tails(const mqb::prefill::Plan& plan, uint32_t walk) const {
@@ -220,34 +215,27 @@ void Prompt::stage_walk(const mqb::prefill::Plan& plan, uint32_t walk) {
   const mqb::prefill::Walk w = plan.walks[walk];
   passes_.clear();
   passes_.resize(w.chunks);
-  uint32_t image = 0;
-  for (uint32_t h = 0; h < w.chunks; ++h) stage_chunk(plan.chunks[w.chunk0 + h], image);
+  for (uint32_t h = 0; h < w.chunks; ++h) stage_chunk(plan.chunks[w.chunk0 + h]);
 }
 
 // A chunk's ids, a block of words a part, its image rows, where its taps go and where its snapshot points are kept.
-// `image`: the images the walk's chunks before it take.
-void Prompt::stage_chunk(const mqb::prefill::Chunk& chunk, uint32_t& image) {
+void Prompt::stage_chunk(const mqb::prefill::Chunk& chunk) {
   const Lane& l = lane_of(chunk);
   Pass& p = passes_.at(chunk.index);
   if (d_.cards > 1) p.steps = chunk_units(named_.units, splits(chunk));
   const size_t n = chunk.parts.size();
   if (n > kMaxPassParts) throw std::logic_error("Qwen3.8-27B: a chunk of more parts than its words hold");
-  p.media.resize(n), p.taps.resize(n), p.state_at.resize(n), p.image.resize(n);
+  p.taps.resize(n), p.state_at.resize(n), p.image.resize(n);
   if (l.media) l.media->begin(l.positions->as<uint32_t>());
-  mqb::prefill::chunk_ids(chunk, runs_, base_, ids(l));
+  auto point = images_.points(chunk).begin();
   for (size_t j = 0; j < n; ++j) {
     const mqb::prefill::Part& t = chunk.parts[j];
     Control* const words = l.words->as<Control>() + j;
     words->pos = t.pos;
     words->n_active = t.rows;
-    if (l.media) p.media[j] = l.media->stage(share_.requests[t.request].media.get(), t.pos, t.rows, t.row0);
     p.taps[j] = {.dst = taps_.at(chunk, t), .sites = &sites_, .n_taps = uint32_t(d_.taps.size()), .r0 = t.tap0};
     if (t.snap) {
-      if (image == images_.size())
-        images_.push_back(std::make_unique<l0::Mem>(share_.ctx, l0::MemKind::Host, q38::image_bytes(share_)));
-      uint8_t* const to = p.image[j] = images_[image]->as<uint8_t>();
-      std::erase_if(snapshots_, [&](const Snapshot& s) { return s.image == image; });
-      snapshots_.push_back({t.request, t.pos + t.rows, image++});
+      uint8_t* const to = p.image[j] = images_.at(*point++);
       p.state_at[j] = [this, to, &r = share_.requests[t.request]](uint32_t gdn) {
         const size_t state = share_.gdn_bytes() / d_.card->gdn_layers, ring = share_.ring_bytes() / d_.card->gdn_layers;
         cx_->copy(to + gdn * state, r.gdn + gdn * state, state);
@@ -260,7 +248,7 @@ void Prompt::stage_chunk(const mqb::prefill::Chunk& chunk, uint32_t& image) {
                       .ctrl = words,
                       .slot = &slots_[t.request],
                       .taps = p.taps[j].dst ? &p.taps[j] : nullptr,
-                      .media = l.media ? &p.media[j] : nullptr,
+                      .pos3 = l.media ? l.media->stage(share_.requests[t.request].media.get(), t.pos, t.rows) : nullptr,
                       .state_at = t.snap ? &p.state_at[j] : nullptr});
   }
   // One prompt that ends with the chunk's last row needs that row alone of the last halves.
@@ -269,25 +257,6 @@ void Prompt::stage_chunk(const mqb::prefill::Chunk& chunk, uint32_t& image) {
     p.last = Pass::Last::Every;
   else if (ends == 1)
     p.last = Pass::Last::HeadRow;
-}
-
-uint8_t* Prompt::snapshot(uint32_t request, uint32_t pos) const {
-  for (const Snapshot& s : snapshots_)
-    if (s.request == request && s.pos == pos) return images_[s.image]->as<uint8_t>();
-  return nullptr;
-}
-
-// One span over the chunk's images. They are memories of their own, each made when a call first needs it (about 180 MB on
-// one card), so a save that reads what lies between two of them is waited for too.
-Prompt::Image Prompt::image(const mqb::prefill::Chunk& chunk) const {
-  uint8_t *from = nullptr, *to = nullptr;
-  for (uint8_t* im : pass_of(chunk).image) {
-    if (!im) continue;
-    uint8_t* const end = im + images_[0]->size();
-    from = from ? std::min(from, im) : im;
-    to = std::max(to, end);
-  }
-  return {from, size_t(to - from)};
 }
 
 Prompt::Staged Prompt::staged(const mqb::prefill::Chunk& chunk, const mqb::prefill::Part& part) const {
@@ -332,7 +301,7 @@ bool Prompt::unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) {
 
 void Prompt::whole_chunk(const mqb::prefill::Chunk& chunk) {
   model::q38::PersistentBuffers& kept = share_.kept;
-  step_pass(*cx_, kc_, s_, share_.weights, kept.max_len, pass_of(chunk).runs, kept.gdn_state, kept.conv_ring,
+  step_pass(*cx_, kc_, s_, share_.weights, kept.max_len, chunk, pass_of(chunk).runs, kept.gdn_state, kept.conv_ring,
                 kept.kv_k, kept.kv_v, kept.kv_lay, d_.pass, int8_.get());
   norm_parts(chunk);
   if (d_.step_head) head_kv(chunk);
@@ -376,7 +345,7 @@ void Prompt::shared_step(const mqb::prefill::Chunk& chunk, const ChunkUnit& step
   const bool last = u + 1 == named_.units;
   const bool tapped = u % 2 == 0 && !sites_.empty() && !sites_[u / 2].empty();
   TpUnitIo io;
-  io.ids = ids(l);
+  io.chunk = &chunk;
   io.resid = resid(l);
   io.own = l.own->as<float>();
   io.own_b = l.own_b->as<uint16_t>();
@@ -496,9 +465,9 @@ void Prompt::head_kv(const mqb::prefill::Chunk& chunk) {
     }
     const uint32_t* const pages = share_.requests[t.request].pages;
     if (d_.cards == 1)
-      step_mtp_kv(*cx_, kc_, s_, m, words, t.pos, t.rows, normed_of(t, j), kv, pages, ids(l) + t.row0, /*normed=*/true);
+      step_mtp_kv(*cx_, kc_, s_, m, words, t.pos, t.rows, normed_of(t, j), kv, pages, chunk.ids + t.row0, /*normed=*/true);
     else
-      step_tp_mtp_kv(*cx_, kc_, s_, m, *d_.whole, passes, *head_slab_, ids(l) + t.row0, t.pos, t.rows,
+      step_tp_mtp_kv(*cx_, kc_, s_, m, *d_.whole, passes, *head_slab_, chunk.ids + t.row0, t.pos, t.rows,
                          normed_of(t, j), kv, pages);
   }
 }

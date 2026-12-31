@@ -14,6 +14,9 @@
 //   - a walk that ends between two units, one that ends inside a unit, a crossing whose event or word never comes: the
 //     call fails within its bound, its requests are lost and the next call is right
 //   - the start's call, and its request reset
+//   - all of it again with the prompts' ids brought by the host while the cards read them; a read that fails: thrown before
+//     a snapshot point behind it is stored, and the next call is right; what is warmed for the next call, and how much of a
+//     waiting prompt
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -63,6 +66,7 @@ class PromptCopy final : public mqb::prefill::Copy {
   }
   uint32_t cards() const override { return uint32_t(units_.size()); }
   mqb::prefill::PromptUnits& units(uint32_t card) override { return *units_.at(card); }
+  std::span<l0::Context* const> contexts() const override { return cards_; }
   Fiber::Exchange& exchange() override { return *exchange_; }
   Fiber::Lists& lists() override { return lists_; }
   uint32_t pos(uint32_t request) const override { return at.at(request); }
@@ -159,6 +163,7 @@ struct Form {
   uint32_t images = kImages;
   model::KvForm kv = model::KvForm::Bf16;
   model::Wait waits = model::Wait::Word;
+  bool host_rows = false;   // the host brings the prompts' ids
 };
 constexpr uint32_t kTwoLanes = 2;
 mqb::prefill::Cut cut_of(const Form& f) {
@@ -177,7 +182,7 @@ std::vector<uint32_t> prompt_ids(uint32_t n, uint32_t seed) {
 
 struct Bench {
   Bench(std::span<l0::Context* const> cards, const Form& f, uint32_t max_len = 80)
-      : family({.images = f.images}),
+      : family({.images = f.images, .host_rows = f.host_rows ? &rows : nullptr}),
         model(f.kv),
         copy(cards, family, {.max_len = max_len, .requests = kRequests, .pool_pages = kPages, .kv = f.kv}),
         prompt(cards, copy, kTwoLanes, f.waits),
@@ -212,6 +217,7 @@ struct Bench {
     CHECK(c.text == right);
   }
 
+  small::IdRows rows;
   small::SmallFamily family;
   small::SmallText model;
   small::Copy copy;
@@ -466,6 +472,47 @@ void failures(std::span<l0::Context* const> cards, const Form& f) {
       CHECK_EQ(ze_null::to_lose(card, kind), 0u);
     }
 }
+// The host's rows: what the calls ask of their source.
+void rows_from_host(std::span<l0::Context* const> cards, const Form& f) {
+  Bench b(cards, f);
+  const std::vector<uint32_t> ids = prompt_ids(70, 9);
+  using Asked = small::IdRows::Asked;
+  {   // two calls: behind the first one's last chunk the second one's rows are warmed
+    Chat c = b.start(1);
+    const std::array first{mqb::prefill::Run{.request = 1, .ids = std::span(ids).first(24), .ahead = std::span(ids).subspan(24)}};
+    b.read({.runs = first});
+    CHECK(b.rows.warmed == (std::vector<Asked>{{1, 24, 46}}));
+    const std::array rest{mqb::prefill::Run{.request = 1, .ids = std::span(ids).subspan(24), .last = true}};
+    b.read({.runs = rest});
+    CHECK(b.rows.warmed.size() == 1 && b.rows.taken == (std::vector<Asked>{{1, 0, 24}, {1, 24, 46}}));
+    b.goes_on(c, ids);
+  }
+  // a prompt that waits: its first call's rows, no more than its request's share of half the cache
+  const uint32_t share = uint32_t(small::IdRows::kCached) / 2 / kPromptRequests;
+  CHECK(b.xmx.expect(ids, 10) != nullptr && b.xmx.expect(ids, 65) != nullptr && b.xmx.expect(ids, 70) == nullptr);
+  CHECK(b.rows.expected == (std::vector<Asked>{{0, 10, std::min({share, b.xmx.facts().most_rows, 60u})}, {0, 65, 5}}));
+  // a row that cannot be read
+  for (const uint32_t at : {3u, 40u, 69u}) {
+    b.start(0), b.start(3);
+    b.prompt.lost.clear();
+    b.rows.lost = ids[at];
+    const uint32_t bad = uint32_t(std::ranges::find(ids, ids[at]) - ids.begin());
+    const std::vector<uint32_t> points{kBlock, 3 * kBlock};
+    const std::array run{mqb::prefill::Run{.request = 0, .ids = ids, .last = true, .snaps = points}};
+    std::string why;
+    try {
+      b.read({.runs = run, .stored = [&](uint32_t, uint32_t point) { CHECK(point <= bad); }});
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    CHECK(why.contains("a row cannot be read"));
+    CHECK(b.prompt.lost == std::vector<uint32_t>{0});
+    b.rows.lost = UINT32_MAX;
+    Chat c = b.start(0);
+    b.read({.runs = run});
+    b.goes_on(c, ids);
+  }
+}
 }  // namespace
 
 int main() {
@@ -489,6 +536,11 @@ int main() {
         late_in_place(cards, {.joined = joined, .split = split});
         taps(cards, {.joined = joined, .split = split});
         failures(cards, {.joined = joined, .split = split, .waits = joined ? model::Wait::Event : model::Wait::Word});
+        const Form brought{.joined = joined, .split = split, .host_rows = true};
+        reads(cards, brought);
+        snapshots(cards, brought);
+        failures(cards, brought);
+        rows_from_host(cards, brought);
       }
     std::printf("small_family_prompt_test: %u card%s OK\n", n, n == 1 ? "" : "s");
   }

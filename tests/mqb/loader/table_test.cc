@@ -1,6 +1,7 @@
 // A small model's table over a checkpoint written here, loaded on the driver that is not there: every tensor of the file
 // in one place on one card, each once over two; the same bytes from a cache's miss and its hit; a tensor nobody names and
-// one that is not there refused by name; a buffer computed from tensors reads those its line names and no other.
+// one that is not there refused by name; a buffer computed from tensors reads those its line names and no other; int4 weights
+// that are stored for turned rows go to a line that takes them, and any other rotation, line or checkpoint is refused by name.
 #include <unistd.h>
 
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include "safetensors_writer.h"
 #include "mqb/loader/filled.h"
 #include "mqb/loader/load.h"
+#include "mqb/loader/once.h"
 
 namespace fs = std::filesystem;
 namespace ld = mqb::loader;
@@ -186,7 +188,99 @@ std::string computed(const std::string& dir, const std::array<ld::Line<Computed,
   c = {};   // before its context
   return out;
 }
+
+// The rotation a checkpoint names for its int4 weights: the slots of a line that takes it, or what refuses it.
+constexpr ld::Way kTurned[] = {{.in = ld::Encoding::Gptq, .out = ld::Form::Tiles, .hadamard = true}};
+constexpr ld::Way kTurnedBf16[] = {{.in = ld::Encoding::Gptq, .out = ld::Form::Bf16Tiles, .making = ld::Making::Bf16OfInt4, .hadamard = true}};
+struct Two {
+  ld::Slot in, out;
+};
+std::string turned(const std::string& dir, uint32_t K, std::span<const ld::Way> ways, uint32_t cards = 1) {
+  struct Of {
+    uint32_t K = 0;
+  };
+  const std::array lines = std::to_array<ld::Line<Two, Of>>({
+      {.to = &Two::in, .from = "a.in", .ways = ways, .split = ld::Split::Inputs, .dims = [](const Of& o) { return ld::Dims{.K = o.K, .N = {32}}; }},
+      {.to = &Two::out, .from = "a.gate", .ways = kTurnedBf16, .dims = [](const Of& o) { return ld::Dims{.K = o.K, .N = {16}}; }},
+  });
+  Two w;
+  try {
+    ld::Table t(ld::Checkpoint::open(dir), {0, cards});
+    t.add(w, lines, Of{K});
+    t.close();
+  } catch (const std::runtime_error& e) {
+    return e.what();
+  }
+  CHECK_EQ(w.in.hadamard, w.out.hadamard);
+  return std::to_string(w.in.hadamard);
+}
+void rotations(const fs::path& root) {
+  const auto files = [&](const std::string& name, uint32_t K, const std::string& rotation, bool int4 = true) {
+    Tensors t;
+    for (const auto& [part, N] : {std::pair{"a.in", 32u}, std::pair{"a.gate", 16u}}) {
+      if (!int4) {
+        t[std::string(part) + ".weight"] = {"BF16", {N, K}, random_bytes(size_t(N) * K * 2)};
+        continue;
+      }
+      t[std::string(part) + ".qweight"] = {"I32", {K / 8, N}, random_bytes(size_t(K / 8) * N * 4)};
+      t[std::string(part) + ".scales"] = {"F16", {K / 64, N}, random_bytes(size_t(K / 64) * N * 2)};
+    }
+    const std::string dir = written(root / name, t);
+    std::ofstream(fs::path(dir) / "config.json") << "{\"quantization_config\": {\"bits\": 4" << (rotation.empty() ? "" : ", \"input_rotation\": {" + rotation + "}")
+                                                 << "}}";
+    return dir;
+  };
+  const std::string right = R"("kind": "block_hadamard", "block": 128, "normalised": true, "order": "sylvester", "stored": "W R", "runtime": "x R")";
+  const auto with = [&](std::string from, const std::string& to) { return std::string(right).replace(right.find(from), from.size(), to); };
+  CHECK(turned(files("silent", 256, ""), 256, kTurned).contains("a.in is int4, and quantization_config.input_rotation does not say"));
+  const std::string good = files("turned", 256, right);
+  CHECK_EQ(turned(good, 256, kTurned), std::string("128"));
+  CHECK_EQ(turned(good, 256, kTurned, 2), std::string("128"));
+  CHECK(turned(good, 256, kTiles).contains("a.in is stored for turned rows"));
+  CHECK(turned(files("cut", 128, right), 128, kTurned, 2).contains("no whole blocks"));   // a card's 64 inputs of a block of 128
+  CHECK(turned(files("none", 256, right, false), 256, kTurned).contains("holds none"));
+  CHECK(turned(files("kind", 256, with("block_hadamard", "random")), 256, kTurned).contains("input_rotation.kind is 'random'"));
+  CHECK(turned(files("order", 256, with("sylvester", "natural")), 256, kTurned).contains("input_rotation.order is 'natural'"));
+  CHECK(turned(files("wide", 256, with("\"block\": 128", "\"block\": 256")), 256, kTurned).contains("input_rotation.block is not 128"));
+  CHECK(turned(files("large", 256, with("true", "false")), 256, kTurned).contains("input_rotation.normalised is not true"));
+  CHECK(turned(files("short", 256, "\"kind\": \"block_hadamard\""), 256, kTurned).contains("input_rotation.order is '(none)'"));
+}
 }  // namespace
+
+// An answer is worked out once for a checkpoint and its facts, again for others and once the folder was closed, and never kept
+// where it was refused.
+void kept_answers(const std::string& a, const std::string& b) {
+  static int made = 0;
+  const auto ask = [](const std::shared_ptr<const ld::Checkpoint>& files, uint32_t fact) {
+    return ld::once(files, [](const auto& f, uint32_t n) {
+      ++made;
+      if (n == 9) throw std::runtime_error("refused");
+      return (f ? f->dir() : std::string("none")) + std::to_string(n);
+    }, fact);
+  };
+  auto of_a = std::make_shared<const ld::Checkpoint>(a + "/");
+  const auto of_b = std::make_shared<const ld::Checkpoint>(b + "/");
+  for (int i = 0; i < 2; ++i) {
+    CHECK(ask(of_a, 1) == of_a->dir() + "1");
+    CHECK(ask(of_a, 2) == of_a->dir() + "2");
+    CHECK(ask(of_b, 1) == of_b->dir() + "1");
+    CHECK(ask(nullptr, 1) == "none1");
+  }
+  CHECK_EQ(made, 4);
+  of_a = std::make_shared<const ld::Checkpoint>(a + "/");
+  CHECK(ask(of_a, 1) == of_a->dir() + "1" && ask(nullptr, 1) == "none1");
+  CHECK_EQ(made, 5);
+  for (int i = 0; i < 2; ++i) {
+    bool refused = false;
+    try {
+      ask(of_a, 9);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    CHECK(refused);
+  }
+  CHECK_EQ(made, 7);
+}
 
 int main() {
   unsetenv("B70_REQUIRE_GPU_LOCK");
@@ -202,7 +296,9 @@ int main() {
     CHECK(sums(good, cards, cache, c) == plain);   // read
   }
   t["layers.0.extra"] = {"BF16", {4}, random_bytes(8)};
-  CHECK(refusal(written(root / "extra", t)).contains("layers.0.extra"));
+  const std::string extra = written(root / "extra", t);
+  CHECK(refusal(extra).contains("layers.0.extra"));
+  kept_answers(good, extra);
   t.erase("layers.0.extra");
   t.erase("layers.1.k_proj.scales");
   CHECK(refusal(written(root / "short", t)).contains("layers.1.k_proj.scales"));
@@ -215,6 +311,7 @@ int main() {
   CHECK(computed(both, kNamed, nullptr) == want);
   CHECK(computed(both, kUnnamed, "two.*").contains("reads two.bias, which its line does not name"));
   CHECK(computed(both, kNamed, "two.*").contains("two.bias is skipped"));
+  rotations(root);
   fs::remove_all(root);
   std::printf("loader_table_test OK\n");
   return 0;

@@ -2,11 +2,14 @@
 """A small Mistral 5 Nano with random weights, in the release's layout: params.json, two consolidated shards with their index,
 the cut-down tekken.json of tests/tokenizer.
 
-    python3 -m tools.oracle.nemochonk_make_tiny OUT [--seed 0]
+    python3 -m tools.oracle.nemochonk_make_tiny OUT [--seed 0] [--int4]
 
 Every block kind (M-, M, *E, ME) with two sparse mixers, whose selection keeps 64 positions, and an MTP layer. Experts 3 and
 11 of every mixture share a router row and a bias, so their keys tie. The selection's scores tie at zero by themselves: a
 key no head's query points to scores exactly 0.
+
+--int4: an export of it, the gated delta's linears in int4 for turned rows (nemochonk_facts.turned), its value heads 64 wide so that
+each linear reads whole blocks of R.
 """
 from __future__ import annotations
 
@@ -18,7 +21,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from .nemochonk_facts import expected
+from .dequant import turn
+from .nemochonk_facts import DELTA, blocks, expected, turned
 
 PATTERN = "M-M*EMEM*EM-"
 TEKKEN = Path(__file__).resolve().parents[2] / "tests" / "tokenizer" / "mistral5_tekken.json"
@@ -49,9 +53,26 @@ def params(vocab: int) -> dict:
     }
 
 
-def make(out: Path, seed: int = 0) -> Path:
+INT4 = {"bits": 4, "group_size": 64, "sym": True, "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq",
+        "input_rotation": {"kind": "block_hadamard", "block": 128, "normalised": True, "order": "sylvester", "stored": "W R",
+                           "runtime": "x R"}}
+
+
+def to_int4(w: torch.Tensor, block: int) -> dict[str, torch.Tensor]:
+    """W [N, K] as an export holds it: W R in codes around 8, a scale for 64 columns of an output."""
+    t = turn(w.float(), block).T.unflatten(0, (-1, 64))            # [K / 64, 64, N]
+    scale = (t.abs().amax(1) / 7).to(torch.float16)
+    q = (torch.round(t / scale.float()[:, None]).clamp(-8, 7) + 8).long().flatten(0, 1).unflatten(0, (-1, 8))
+    word = (q << (4 * torch.arange(8))[:, None]).sum(1)
+    return {"qweight": torch.where(word >= 1 << 31, word - (1 << 32), word).int(), "scales": scale,
+            "qzeros": torch.full((w.shape[1] // 64, w.shape[0] // 8), 0x77777777, dtype=torch.int32)}
+
+
+def make(out: Path, seed: int = 0, int4: bool = False) -> Path:
     g = torch.Generator().manual_seed(seed)
     p = params(json.loads(TEKKEN.read_text())["config"]["default_vocab_size"])
+    if int4:
+        p["gdp"]["v_head_dim"] = 64
     t, want = {}, expected(p)
     for name, (dtype, shape) in want.items():
         if name.endswith("qscale_weight"):
@@ -82,6 +103,10 @@ def make(out: Path, seed: int = 0) -> Path:
         if scale in want:
             amax = t[name].float().view(*want[scale][1], -1).abs().amax(-1)
             t[scale] = torch.exp2(torch.ceil(torch.log2(amax / 448)))
+    if int4:
+        p["quantization_config"] = INT4
+        for name in (f"layers.{mixer}.attention.{w}" for kind, mixer, _ in blocks(PATTERN) if kind[0] == "M" for w in DELTA):
+            t.update({f"{name}.{k}": v for k, v in to_int4(t.pop(f"{name}.weight"), turned(p)).items()})
     out.mkdir(parents=True, exist_ok=True)
     names, half = sorted(t), len(t) // 2
     shards = {f"consolidated-0000{i + 1}-of-00002.safetensors": part for i, part in enumerate((names[:half], names[half:]))}
@@ -98,5 +123,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", type=Path)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--int4", action="store_true")
     a = ap.parse_args()
-    print(make(a.out, a.seed))
+    print(make(a.out, a.seed, a.int4))

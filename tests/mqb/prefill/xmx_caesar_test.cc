@@ -12,6 +12,7 @@
 #include "check.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/prefill/prefill_chunks.h"
+#include "mqb/prefill/order_rules.h"
 #include "mqb/prefill/xmx_caesar.h"
 
 namespace {
@@ -57,6 +58,8 @@ struct Units final : mqb::prefill::PromptUnits {
   bool* hang = nullptr;   // with throw_in: the lists do not end behind that call, which does not throw
   int calls = 0;
   bool tailed = false;
+  uint32_t alone = 0;  // of so many cards one computes every fifth layer's first unit alone (0: units alike)
+  uint32_t places = 0; // ... every third unit computes experts, which this card copies ahead into so many places
   bool cuts = false;   // cut everywhere (Chunk::cuts) a chunk has units more, and a walk of two is faster with them
   mqb::prefill::Room room(mqb::prefill::Pass) const override { return space; }
   void say(const std::string& s) { log->push_back("c" + std::to_string(card) + " " + s); }
@@ -77,8 +80,18 @@ struct Units final : mqb::prefill::PromptUnits {
   }
   // Short units whose rows take long to cross, long ones between them; cut, a long one is two.
   std::vector<mqb::prefill::Unit> units(const mqb::prefill::Chunk& c) const override {
-    if (!cuts) return mqb::prefill::units_alike(kUnits, {});
     constexpr uint64_t kUs = 60'000'000, kCopied = 8'600;   // about a microsecond's multiply-adds, and bytes over the link
+    if (alone) {   // numbers of one or two binary digits at 2,048 rows, which a typical walk keeps as they are
+      std::vector<mqb::prefill::Unit> all = mqb::prefill::units_alike(120, {.sends = (uint64_t(1) << 21) * c.rows / 2048});
+      for (uint32_t u = 0; u < all.size(); ++u) {
+        const bool one = u % 15 == 6;
+        all[u].macs = (one ? uint64_t(3) << 35 : uint64_t(1) << 34) / 2048 * c.rows;
+        if (one) all[u].alone = u / 15 % alone;
+        if (u % 3 == 1) all[u].ahead = u / 3 + 1;
+      }
+      return all;
+    }
+    if (!cuts) return mqb::prefill::units_alike(kUnits, {});
     std::vector<mqb::prefill::Unit> all;
     for (uint32_t u = 0; u < 8; ++u) {
       const uint32_t left = u + 1;
@@ -89,10 +102,10 @@ struct Units final : mqb::prefill::PromptUnits {
     }
     return all;
   }
+  uint32_t copies_ahead(const mqb::prefill::Plan&, uint32_t) const override { return places; }
   bool tails(const mqb::prefill::Plan&, uint32_t) const override { return tailed; }
   void tail(const mqb::prefill::Chunk& c, At&) override { say("tail " + name(c)); }
   Image image(const mqb::prefill::Chunk&) const override { return {const_cast<Units*>(this), 1}; }
-  void landed(const mqb::prefill::Chunk& c) override { say("landed " + name(c)); }
   void walked(const mqb::prefill::Plan&, uint32_t walk, uint32_t ran) override {
     say("walked " + std::to_string(walk) + " " + std::to_string(ran));
   }
@@ -393,10 +406,10 @@ void walks(uint32_t cards) {
       CHECK(c.where("c0 unit 0.0 " + std::to_string(u)) < c.where("c0 unit 0.1 " + std::to_string(u)));
     CHECK(c.where("c0 unit 0.1 0") < c.where("c0 unit 0.0 2"));
     CHECK(c.where("c0 unit 0.1 2") < c.where("c0 taps 1536"));
-    CHECK(c.where("c0 taps 1536") < c.where("c0 landed 0.1"));
+    CHECK(c.where("c0 taps 1536") < c.where("storing 3"));
     CHECK(c.where("c0 image free") < c.where("c0 unit 0.0 0"));   // before a chunk writes over a request's state
     CHECK_EQ(c.count("image free"), size_t(2 * cards));   // asked for every chunk
-    CHECK(c.where("c0 landed 0.1") < c.where("c0 walked 0 2"));
+    CHECK(c.where("storing 3") < c.where("c0 walked 0 2"));
     CHECK(c.where("c0 walked 0 2") < c.where("c0 end"));
     CHECK_EQ(x.head(3), 1003u);
     CHECK_EQ(c.count("head 3"), size_t(cards));
@@ -425,6 +438,36 @@ void walks(uint32_t cards) {
     const mqb::prefill::Run alone{.request = 0, .ids = {ids.data(), 64}};   // one chunk has nobody to wait beside
     x.read({.runs = {&alone, 1}});
     CHECK(x.last_plan().chunks[0].cuts == mqb::prefill::Cuts::None);
+  }
+  // units of one card: the walk has the order of the typical one, by its own units; bound by the places of the read
+  // ahead where a card copies experts, by the fewest where several do
+  for (const uint32_t places : {0u, 2u, 4u}) {
+    if (cards == 1) break;
+    Copy c(cards, 2, room);
+    for (Units& u : c.us) u.alone = cards;
+    c.us.back().places = places;
+    if (places) c.us.front().places = 5;
+    mqb::prefill::XMXCaesar x(c, apart(2, 2048), whole, mqb::prefill::Pass::L0);
+    const mqb::prefill::Run run{.request = 0, .ids = ids};
+    x.read({.runs = {&run, 1}});
+    const std::span<const mqb::prefill::Chunk> chunks = x.last_plan().chunks;
+    const auto forms = [&](std::span<const mqb::prefill::Chunk> of) {
+      std::vector<std::vector<mqb::prefill::Unit>> all;
+      for (const mqb::prefill::Chunk& ch : of) all.push_back(c.us[0].units(ch));
+      return std::array{all, all, all};
+    };
+    const mqb::prefill::Typical near = mqb::prefill::typical(chunks, room.rows, whole);
+    const mqb::prefill::Order like = mqb::prefill::order(forms(near.chunks), 2, cards, places);
+    std::vector<uint32_t> took;
+    for (const std::string& s : c.log)
+      if (s.starts_with("c0 unit 0.")) took.push_back(uint32_t(s[10] - '0'));
+    CHECK(took == mqb::prefill::order_like(forms(chunks), 2, cards, places, like).steps);
+    CHECK(x.last_orders().size() == 1 && x.last_orders()[0].steps == took);
+    CHECK(places || took == like.steps);   // which is faster for it than turns
+    std::vector<std::vector<mqb::prefill::Unit>> bound;
+    for (const mqb::prefill::Chunk& ch : chunks) bound.push_back(c.us[0].units(ch));
+    CHECK_EQ(mqb::prefill::test::problem(bound, 2, places, took), std::string());
+    if (places < 4) CHECK_EQ(mqb::prefill::test::problem(bound, 2, 2, took).empty(), places == 2);
   }
   {   // tails behind every chunk's units, the taps behind the tails
     Copy c(cards, 2, room);
@@ -458,8 +501,8 @@ void walks(uint32_t cards) {
       CHECK(c.where(card + " unit 0.0 2") < c.where(card + " taps 0 "));
       CHECK(c.where(card + " taps 0 ") < c.where(card + " done"));
     }
-    CHECK(c.where("c0 unit 0.1 0") < c.where("c0 landed 0.0"));   // chunk 1 has begun ...
-    CHECK(c.where("c0 landed 0.0") < c.where("c0 unit 0.1 2"));   // ... and its last unit follows the host's step
+    CHECK(c.where("c0 unit 0.1 0") < c.where("storing 0"));   // chunk 1 has begun ...
+    CHECK(c.where("storing 0") < c.where("c0 unit 0.1 2"));   // ... and its last unit follows the host's step
     CHECK(r.rows.at(0) >= 1536 && r.rows.at(0) < 3000 && r.rows.at(0) % 512 == 0);
     CHECK_EQ(c.count("unit 0.5"), 0u);
     CHECK_EQ(c.count("end"), size_t(cards));

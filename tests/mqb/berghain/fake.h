@@ -121,6 +121,7 @@ struct Drafters final : mqb::berghain::Drafters {
   std::vector<double> stated;          // by request: what the odds stated are of the true ones
   std::vector<uint32_t> checked_, kept_;   // by request, over all calls
   double factor = 1;
+  double search = 0;                   // the host's ms in one look at every place's odds
   uint32_t drafts = 0, behind = 0, went = 0, dropped = 0, trees = 0;   // calls; trees: checked() of nodes with branches
   std::mt19937_64 rng{7};
   Drafters(Fake& fake, uint32_t requests)
@@ -296,6 +297,7 @@ inline uint32_t Cards::head(Request r) {
 
 inline std::span<const double> Drafters::expect(uint32_t source, Request r) {
   const Inside inside;
+  f.clock.now += search / double(facts_.size() * q.size());
   expect_.clear();
   double odds = stated[r];
   for (uint32_t j = 0; j < facts_[source].most; ++j) expect_.push_back(odds *= q[r]);

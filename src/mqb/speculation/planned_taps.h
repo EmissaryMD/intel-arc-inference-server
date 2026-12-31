@@ -42,6 +42,7 @@ class PlannedTaps final : public Taps {
     uint32_t max_len = 0, requests = 1;
     uint32_t first_len = 0;   // 0: max_len
     std::unique_ptr<BlockHead> block{};
+    PositionRows positions{};
   };
   explicit PlannedTaps(Facts f) : f_(std::move(f)) {
     for (const model::LandingAsk& l : f_.landings) landings_.emplace_back().rows = l.rows;
@@ -58,6 +59,7 @@ class PlannedTaps final : public Taps {
     return nullptr;
   }
   BlockHead* block_head() override { return f_.block.get(); }
+  PositionRows position_rows() const override { return f_.positions; }
   uint32_t max_len() const override { return f_.max_len; }
   uint32_t first_len() const override { return f_.first_len != 0 ? f_.first_len : f_.max_len; }
   uint32_t requests() const override { return f_.requests; }

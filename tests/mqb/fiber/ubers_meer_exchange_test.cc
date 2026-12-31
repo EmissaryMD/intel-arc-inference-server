@@ -204,10 +204,10 @@ std::vector<uint32_t> turns(uint32_t chunks, uint32_t lanes, uint32_t n, uint32_
   return out;
 }
 // Order `draw` of a walk of a model's units: 0 the rule's, at the cuts these are; from 1 on one the facts allow.
-std::vector<uint32_t> steps_of(const Units& units, uint32_t lanes, uint32_t draw) {
-  if (draw != 0) return mqb::prefill::test::allowed(units, lanes, draw);
+std::vector<uint32_t> steps_of(const Units& units, uint32_t lanes, uint32_t draw, uint32_t places = 0) {
+  if (draw != 0) return mqb::prefill::test::allowed(units, lanes, places, draw);
   const std::array<Units, mqb::prefill::kCuts> forms{units, units, units};
-  return mqb::prefill::order(forms, lanes).steps;
+  return mqb::prefill::order(forms, lanes, 1, places).steps;   // their units are alike on every card
 }
 constexpr uint32_t kDraws = 6;
 
@@ -784,10 +784,12 @@ uint32_t inkling_walks() {
 // unit's fold slot, which crosses. A whole chunk's unit has both, or the residual apart where it is cut. A block in two
 // parts leaves rows in the scratch, a mixer's and the experts' apart; an int3 layer's sends the rotation's words between
 // them. The slices and the x rows are kept by their sender. The layer's route rows are one buffer of the card for every
-// chunk, and so is the experts' buffer that a layer read ahead takes from the layer two before: `ahead`.
+// chunk, and so is the place that a layer's experts, read ahead, take from the layer `places` before; 0: none is
+// read ahead.
 struct Qwen4Walk {
   uint32_t cards = 2, chunks = 2, rows = 512;
-  bool int3 = false, ahead = false, pf_int8 = false;
+  uint32_t places = 0;
+  bool int3 = false, pf_int8 = false;
   mqb::prefill::Cuts cuts = mqb::prefill::Cuts::None;
 };
 constexpr uint32_t kQwen4Layers = 6;
@@ -803,8 +805,7 @@ S qwen4_split(const Qwen4Walk& w, uint32_t chunk) {
 }
 model::qwen4::ChunkShape qwen4_shape(const Qwen4Walk& w, uint32_t chunk) {
   const S split = qwen4_split(w, chunk);
-  return {.pos = chunk * w.rows, .rows = split.rows(), .split = split.split(), .cuts = w.cuts, .scratch = model::qwen4::kPfC,
-          .ahead = w.ahead};
+  return {.pos = chunk * w.rows, .rows = split.rows(), .split = split.split(), .cuts = w.cuts, .scratch = model::qwen4::kPfC};
 }
 Units qwen4_facts(const Qwen4Walk& w) {
   const model::Qwen4ExpDesc d = qwen4_desc(w);
@@ -929,8 +930,8 @@ std::string qwen4_replay(const Qwen4Walk& w, const std::vector<uint32_t>& steps)
           if (moe) cells(out, qc::kLayerRoutes, routes, every, true, v(kState, u, 0));
           if (!moe || w.int3 || w.pf_int8) scratch(out, kMixerRows, true);
           if (moe) scratch(out, kExpertRows, true);
-          if (moe && w.ahead && u >= 4 && through[u - 4] < w.chunks)
-            why = "a layer's experts are asked for while a chunk still reads the layer two before";
+          if (moe && w.places && u >= 2 * w.places && through[u - 2 * w.places] < w.chunks)
+            why = "a layer's experts are asked for while a chunk still reads the layer whose place they take";
         }
         if (first) {
           rec.launch(card, std::move(out));
@@ -971,10 +972,10 @@ uint32_t qwen4_walks() {
         for (const bool pf_int8 : {false, true})
           for (const Cuts cuts : {Cuts::None, Cuts::Crossings, Cuts::All})
             for (const uint32_t n : {64u, 72u, 512u}) {   // 64 rows: whole chunks; 72: split ones and whole ones
-              const Qwen4Walk w{cards, chunks, n, int3, true, pf_int8, cuts};
+              const Qwen4Walk w{cards, chunks, n, n == 512 ? 5u : 2u, int3, pf_int8, cuts};
               const Units facts = qwen4_facts(w);
               for (uint32_t draw = 0; draw < kDraws; ++draw) {
-                const std::string why = qwen4_replay(w, steps_of(facts, 4, draw));
+                const std::string why = qwen4_replay(w, steps_of(facts, 4, draw, w.places));
                 if (!why.empty()) {
                   std::fprintf(stderr, "Qwen4 engine, %u cards, %u chunks, int3 %d, int8 pass %d, cuts %u, %u rows, order %u: %s\n",
                                cards, chunks, int3, pf_int8, uint32_t(cuts), n, draw, why.c_str());
@@ -986,7 +987,7 @@ uint32_t qwen4_walks() {
   // orders the facts forbid: blocks in two parts with the chunks' units in turn - another chunk's first part writes the
   // scratch between a chunk's two; and a chunk so far ahead that it asks for experts the one behind still reads
   for (const bool int3 : {false, true}) {
-    const Qwen4Walk w{.int3 = int3, .ahead = true, .cuts = Cuts::All};
+    const Qwen4Walk w{.places = 2, .int3 = int3, .cuts = Cuts::All};
     const uint32_t n = uint32_t(qwen4_facts(w)[0].size());
     CHECK(!qwen4_replay(w, turns(2, 4, n, 0)).empty());
     CHECK(!qwen4_replay(w, turns(2, 4, n, 24)).empty());
@@ -1000,15 +1001,31 @@ void qwen4_plain_order() {
   using mqb::prefill::Cuts;
   for (const bool int3 : {false, true})
     for (const uint32_t chunks : {1u, 2u, 3u, 4u}) {
-      Qwen4Walk w{.chunks = chunks, .int3 = int3, .ahead = true};
+      Qwen4Walk w{.chunks = chunks, .places = 2, .int3 = int3};
       const Units none = qwen4_facts(w);
       w.cuts = Cuts::Crossings;
       const Units crossings = qwen4_facts(w);
       const std::array<Units, mqb::prefill::kCuts> forms{none, crossings, crossings};
-      const mqb::prefill::Order o = mqb::prefill::order(forms, 4);
+      const mqb::prefill::Order o = mqb::prefill::order(forms, 4, 2, w.places);
       const Units& taken = o.cuts == Cuts::None ? none : crossings;
       CHECK(o.steps == turns(chunks, 4, uint32_t(taken[0].size()), 1));
     }
+}
+// Over the whole model the two places of the read ahead bind no order of the chunks in flight: they stand within two layers.
+void qwen4_places() {
+  using mqb::prefill::Cuts;
+  for (const bool int3 : {false, true})
+    for (const uint32_t chunks : {2u, 4u})
+      for (const uint32_t rows : {512u, 4096u}) {
+        model::Qwen4ExpDesc d = model::qwen4exp();
+        d.forms.routed_bits.assign(d.layers, int3 ? 3 : 4);
+        std::array<Units, mqb::prefill::kCuts> forms;
+        for (uint32_t c = 0; c < mqb::prefill::kCuts; ++c)
+          for (uint32_t h = 0; h < chunks; ++h)
+            forms[c].push_back(model::qwen4::unit_facts(d, {.pos = 65536 + h * rows, .rows = rows,
+                                                            .split = model::qwen4::tp_cut(d, 2, rows).split(), .cuts = Cuts(c), .scratch = rows}));
+        CHECK_EQ(mqb::prefill::order(forms, 4, 2, 2).us, mqb::prefill::order(forms, 4, 2, 0).us);
+      }
 }
 uint32_t muse_walks() {
   uint32_t walks = 0;
@@ -1143,6 +1160,7 @@ int main() {
   walks += inkling_walks();
   walks += qwen4_walks();
   qwen4_plain_order();
+  qwen4_places();
   std::printf("ubers_meer_exchange_test: %u walks OK\n", walks);
   return 0;
 }

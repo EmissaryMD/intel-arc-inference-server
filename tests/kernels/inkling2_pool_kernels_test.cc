@@ -1,16 +1,14 @@
 // Inkling's kernels for several requests on the KV page pool, each against its one-request build, bitwise, at one card's
-// heads (24 q / 8 kv) and at a tp card's (12 q / 4 kv; the prompt pass's PAIR forms, no deep verify there):
+// heads (24 q / 8 kv) and at a tp card's (12 q / 4 kv; the prompt pass's PAIR forms):
 //   * a request's own forms (_PAGED: the full visits through its page table) against the contiguous builds - one
 //     request with an identity page table and with a scattered one: the decode prep (bf16, int8 cache), the decode
-//     attention (F, F_KV8 at 1..8 rows), the prompt prep and the bound prompt flash forms (PAIR, KV8 / I8S), the deep
-//     verify;
+//     attention (F, F_KV8 at 1..8 rows), the prompt prep and the bound prompt flash forms (PAIR, KV8 / I8S);
 //   * the row step's forms (_ROWS: rows of several requests, the row table) against each request's rows run alone:
 //     the decode prep (window ring, full bf16 / int8), the output convolution, the experts' finish, the convolution
 //     histories' commit - three requests at different positions, runs of 3, 2 and 1 rows, a run crossing a page; and
 //     steps of 16 rows (runs of 8, 5 and 3) and 12 (7, 4 and 1);
-//   * the row step's attention (the prompt flash's row form on DPAS: window, F, F_KV8): bitwise each request's run as
-//     a row step alone, and within q's and P's bf16 rounding of the one-request decode attention (cosine); attention_step_window's
-//     row form (_ROWS) and o_proj's with the output convolution (attn_post's _ROWS) bitwise the one-request builds.
+//   * attention_step_window's row form (_ROWS) and o_proj's with the output convolution (attn_post's _ROWS) bitwise the
+//     one-request builds;
 //   * attention_step_window's row build (window, F, F_KV8; steps of 2 .. the requests' rows, a lone request's list among them):
 //     every row bitwise the one-request decode attention of its request's rows.
 // inkling2_pool_kernels_test --prep-against <kernel dir>: the prompt pass's prep (one card and a tp card: a full visit
@@ -495,8 +493,7 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
           split = 1;
         }
       }
-    // the row step's form (the prompt flash's verify form over the row table, on DPAS): every request's rows in one
-    // launch, bitwise each request's run as a row step alone, and within the f32 rounding of the one-request build
+    // the row step's form: every request's rows in one launch, bitwise each request's rows in the one-request build
     {
       const auto tab = page_table(false);
       std::vector<uint8_t> pk, pv, psk, psv;
@@ -520,69 +517,7 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         }
       }
       auto kc = g.up(pk), vc = g.up(pv), ks = g.up(psk), vs = g.up(psv), pages = g.up(tab);
-      const auto rows_form = (TP ?
-          kernels::attention::tp_prompt_window(window) : kernels::attention::prompt_window(window)) +
-                             (kv8 ? "_KV8_PAIR_ROWS" : "_PAIR_ROWS");
       const uint32_t ring_stride = kRing * KW;
-      // the requests `sel` as one row step: a work-group a run and one past the runs (returns); out [rows][q_n]
-      const auto step = [&](const std::vector<uint32_t>& sel) {
-        std::vector<Req> part_reqs;
-        std::vector<std::vector<float>> sq, sr, sg, ss;
-        for (const uint32_t i : sel) {
-          part_reqs.push_back(reqs[i]);
-          sq.push_back(q[i]); sr.push_back(rel[i]); sg.push_back(gate[i]); ss.push_back(sinks[i]);
-        }
-        uint32_t n = 0;
-        for (const Req& r : part_reqs) n += r.rows;
-        auto ctrl = g.control(0, n);
-        auto qd = g.up(concat(sq)), rd = g.up(concat(sr)), gd = g.up(concat(sg)), sd = g.up(concat(ss));
-        auto rowd = g.up(row_table(part_reqs));
-        auto part = g.up(std::vector<float>(size_t(kParts) * n * Q * (HD + 2)));
-        auto out = g.up(std::vector<uint16_t>(size_t(n) * S::QN));
-        const uint32_t runs = uint32_t(sel.size()) + 1;
-        if (kv8)
-          g.run(rows_form, "attention_prompt_window", kernels::attention::kPromptWindowGroup, runs, KV, kParts,
-              qd.ptr(), kc.ptr(), vc.ptr(),
-                ks.ptr(), vs.ptr(), out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), part.ptr(),
-                rowd.ptr(), ring_stride, pages.ptr());
-        else if (window)
-          g.run(rows_form, "attention_prompt_window", kernels::attention::kPromptWindowGroup, runs, KV, kParts,
-              qd.ptr(), kc.ptr(), vc.ptr(),
-                out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), part.ptr(), rowd.ptr(), ring_stride);
-        else
-          g.run(rows_form, "attention_prompt_window", kernels::attention::kPromptWindowGroup, runs, KV, kParts,
-              qd.ptr(), kc.ptr(), vc.ptr(),
-                out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), part.ptr(), rowd.ptr(), ring_stride,
-                pages.ptr());
-        g.run(rows_form, "attention_prompt_window_merge", HD, Q, n, 1, part.ptr(), out.ptr(), ctrl.ptr(), kParts, sd.ptr(),
-              gd.ptr());
-        return g.down<uint16_t>(out, size_t(n) * S::QN);
-      };
-      std::vector<uint32_t> all(reqs.size());
-      for (uint32_t i = 0; i < all.size(); ++i) all[i] = i;
-      const auto got = step(all);
-      uint32_t r0 = 0;
-      double worst = 0, dot = 0, nx = 0, ny = 0;
-      for (uint32_t i = 0; i < reqs.size(); ++i) {
-        const auto alone = step({i});
-        CHECK(std::equal(alone.begin(), alone.end(), got.begin() + size_t(r0) * S::QN));
-        // the one-request build's values: q and P rounded to bf16 for the DPAS, the key spans merged - within a few
-        // bf16 ulp of the larger magnitude, the outputs' cosine 1 to 1e-6
-        for (size_t e = 0; e < want[i].size(); ++e) {
-          const float x = std::bit_cast<float>(uint32_t(got[size_t(r0) * S::QN + e]) << 16),
-                      y = std::bit_cast<float>(uint32_t(want[i][e]) << 16);
-          const float big = std::max(std::fabs(x), std::fabs(y));
-          if (big > 0) worst = std::max(worst, double(std::fabs(x - y)) / std::ldexp(1.0, std::ilogb(big) - 7));
-          dot += double(x) * y;
-          nx += double(x) * x;
-          ny += double(y) * y;
-        }
-        r0 += reqs[i].rows;
-      }
-      const double cosine = dot / std::sqrt(nx * ny);
-      std::printf("%s decode attention %s: the row step's DPAS form bitwise each run alone; against the one-request "
-                  "build max %.1f bf16 ulp, cosine 1 - %.2e\n", card, form, worst, 1 - cosine);
-      CHECK(1 - cosine < 1e-6);
       // the row step's decode form (attention_step_window BATCH_ROWS): every request's rows in one launch, a work-group a run (grid
       // z: the runs and one past them, which returns) - bitwise each request's rows in the one-request build
       uint32_t n = 0;
@@ -906,62 +841,6 @@ void test_prompt(Gpu& g) {
     const auto want = pass(false, page_table(true));
     for (const bool identity : {true, false}) CHECK(pass(true, page_table(identity)) == want);
     std::printf("%s prompt prep%s and its flash forms: _PAGED bitwise the contiguous builds\n", card, kv.c_str());
-    // the deep verify (the split flash on Control), 5 rows at depth 6000 crossing page 2 -> 3 (one card's heads)
-    if (!TP) {
-      constexpr uint32_t vpos = 6142, m = 5;
-      std::vector<uint8_t> vk(base.size());
-      std::vector<uint8_t> vs_(base_s.size());
-      if (kv8) {
-        fill_codes(vk, 31);
-        auto* h = reinterpret_cast<uint16_t*>(vs_.data());
-        for (size_t j = 0; j < vs_.size() / 2; ++j) h[j] = uint16_t(0x2000 + (j * 41) % 512);
-      } else {
-        std::vector<uint16_t> k(vk.size() / 2);
-        fill(k, 31, 1.f);
-        std::memcpy(vk.data(), k.data(), vk.size());
-      }
-      std::vector<float> vq(m * S::QN), vrel(m * Q * REL), vgate(m * S::QN);
-      fill(vq, 32, .25f); fill(vrel, 33, .25f); fill(vgate, 34, 1.f);
-      auto ctrl = g.control(vpos, m);
-      auto qd = g.up(vq), rd = g.up(vrel), gd2 = g.up(vgate);
-      const auto verify = [&](bool paged, const std::vector<uint32_t>& tab) {
-        std::vector<uint8_t> ck = vk, cs = vs_;
-        if (paged) {
-          ck.assign(size_t(kPoolPages) * kPage * row_bytes, 0);
-          cs.assign(size_t(kPoolPages) * kPage * KV * 2, 0);
-          scatter(ck, vk, tab, slot, kCapPages * kPage, row_bytes);
-          scatter(cs, vs_, tab, slot, kCapPages * kPage, KV * 2);
-        }
-        auto kc = g.up(ck), ks = g.up(cs);
-        auto pages = g.up(std::vector<uint32_t>(tab.begin() + slot * kCapPages, tab.end()));
-        auto out = g.up(std::vector<uint16_t>(size_t(m) * S::QN));
-        auto part = g.up(std::vector<float>(size_t(kParts) * 8 * Q * (HD + 2)));
-        const std::string fv = kernels::attention::prompt_window(false) + (kv8 ? "_KV8_PAIR_VERIFY" : "_PAIR_VERIFY") +
-            (paged ? "_PAGED" : "");
-        const void* pg = pages.ptr();
-        if (kv8 && paged)
-          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
-              kc.ptr(), kc.ptr(), ks.ptr(),
-                ks.ptr(), out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr(), pg);
-        else if (kv8)
-          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
-              kc.ptr(), kc.ptr(), ks.ptr(),
-                ks.ptr(), out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr());
-        else if (paged)
-          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
-              kc.ptr(), kc.ptr(), out.ptr(),
-                ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr(), pg);
-        else
-          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
-              kc.ptr(), kc.ptr(), out.ptr(),
-                ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr());
-        g.run(fv, "attention_prompt_window_merge", HD, Q, m, 1, part.ptr(), out.ptr(), ctrl.ptr(), kParts, sd.ptr(), gd2.ptr());
-        return g.down<uint16_t>(out, size_t(m) * S::QN);
-      };
-      const auto vwant = verify(false, page_table(true));
-      for (const bool identity : {true, false}) CHECK(verify(true, page_table(identity)) == vwant);
-      std::printf("deep verify%s: _PAGED bitwise the contiguous build\n", kv.c_str());
-    }
   }
 }
 

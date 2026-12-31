@@ -353,15 +353,9 @@ TowerDesc tower_desc(const std::string& dir, const mqb::media_tower::ImageTower&
     rope->text("rope_type", "default");
     rope->number("rope_theta", t.theta);
   }
-  const common::json::Value* types = v.find("layer_types");
-  if (types == nullptr || !types->is_array() || types->arr().size() != t.layers)
-    v.refuse("layer_types", "names no type for each of the " + std::to_string(t.layers) + " layers");
-  for (const common::json::Value& type : types->arr()) {
-    const std::string name = type.is_string() ? type.str() : "";
-    if (name != "full_attention" && name != "window_attention")
-      v.refuse("layer_types", "holds a layer_type \"" + name + "\" that is neither full_attention nor window_attention");
-    d.full_attn.push_back(name == "full_attention");
-  }
+  static constexpr std::array kLayers =
+      std::to_array<mqb::loader::LayerName<bool>>({{"full_attention", true}, {"window_attention", false}});
+  d.full_attn = v.layer_kinds(t.layers, kLayers);
   return d;
 }
 

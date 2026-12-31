@@ -48,7 +48,7 @@ struct Case {
   const char* kernel;
   uint32_t gx, gy, gz;   // work-groups, of the size the binary requires
   // the arguments: p a zeroed buffer of its own, s the state words, L the rounds, 0 / 1 that number, m a Control with
-  // `rows` active, h the header of a prompt chunk with `rows` routed rows
+  // `rows` active, h the header of a prompt chunk with `rows` routed rows, r the stride of a step's rows of codes (32)
   std::string args;
   uint32_t rows;
   bool sure = true;   // false: a binary of this name may hold no kernel that waits
@@ -99,7 +99,7 @@ std::optional<std::vector<Case>> waits_of(const std::string& v) {
     if (v.starts_with("residual_step_fp32_M") && M <= 16)
       return std::vector{Case{Wait::Word, v, "residual_step_fp32_post_a_tp", kMuseHidden / 256, M, 1, "p1ppp" "sL" "0pp", M, false}};
     if (v.starts_with("residual_step_fp32_post_row_M"))
-      return std::vector{Case{Wait::Word, v, "residual_step_fp32_post_row_tp", 1, M, 1, "pppp" "sL" "0pppp", M}};
+      return std::vector{Case{Wait::Word, v, "residual_step_fp32_post_row_tp", 1, M, 1, "pppp" "sL" "0ppppppr", M}};
     if (v == "embedding_int4_offset_sum_row_TP")
       return std::vector{Case{Wait::Word, v, "embedding_int4_offset_sum_row", 1, 16, 1, "pppp" "sL" "0", 16}};
     if (v == "embedding_int4_offset_TP")
@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
         } else if (a == 's') k->arg_ptr(at++, state.ptr());
         else if (a == 'm') k->arg_ptr(at++, control.ptr());
         else if (a == 'h') k->arg_ptr(at++, header.ptr());
-        else k->arg<uint32_t>(at++, a == 'L' ? kRounds : uint32_t(a - '0'));
+        else k->arg<uint32_t>(at++, a == 'L' ? kRounds : a == 'r' ? 32u : uint32_t(a - '0'));
       }
       list.launch(*k, c.gx, c.gy, c.gz);
       list.close();

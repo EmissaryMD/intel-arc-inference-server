@@ -35,11 +35,9 @@ class Prompt final : public mqb::prefill::PromptUnits {
   // Where a step's row 0 leaves its answers, which a prompt's head writes too.
   struct Head {
     void *ctrl, *ctrl_host, *part, *logits, *argmax_part;
-    bool wide_lists;
   };
-  using Media = std::vector<std::shared_ptr<const mqb::media_tower::Placed>>;
   // `pages`: the requests' page table on the card; `media`: each request's image rows as they are when a call begins.
-  Prompt(const Dims& s, Device& dev, Weights& w, const Head& head, void* pages, const Media& media);
+  Prompt(const Dims& s, Device& dev, Weights& w, const Head& head, void* pages, const Sizes& size);
   void bind(l0::CmdList& list) { list_ = &list; }
   // The staging of a drafter's rows of a copy like `s`.
   static mqb::speculation::TappedPrompts::Facts taps_of(const Dims& s);
@@ -59,12 +57,7 @@ class Prompt final : public mqb::prefill::PromptUnits {
  private:
   using Fiber = mqb::fiber::UbersMeerFiber;
   using Rows = Fiber::Rows;
-  // A chunk in flight has a lane of these.
-  struct Lane {
-    std::unique_ptr<l0::Mem> ctrl, ids, h, xq, part, q, g, attn;
-    std::unique_ptr<l0::Mem> xq_i8, xs, xsum;   // l0-int8: the int8 activations, their rows' scales, their group sums
-    std::unique_ptr<l0::Mem> peer, wire;        // several cards: the others' partial sums; int8 sums: this card's packed
-  };
+  using Lane = LaneOf<Buffer>;
   // One request's rows of a chunk: [row0, row0 + rows) of it at positions from `pos`.
   struct Run {
     uint32_t request = 0, pos = 0, rows = 0, row0 = 0;
@@ -73,19 +66,14 @@ class Prompt final : public mqb::prefill::PromptUnits {
   struct Tap {
     uint32_t row0 = 0, rows = 0, at = 0;   // the chunk's rows, their first row in the lane's staging
   };
-  struct Picture {
-    uint32_t row = 0;
-    std::span<const uint16_t> rows{};
-  };
   struct LastRow {
     uint32_t request = 0, row = 0;
   };
   // What begin() staged for a chunk of the plan.
   struct Chunk {
-    uint32_t ids = 0, ctrl = 0;   // its first id and its first Control in the host's staging
+    uint32_t ctrl = 0;   // its first Control in the host's staging
     std::vector<Run> runs{};
     std::vector<Tap> taps{};
-    std::vector<Picture> images{};
     std::vector<LastRow> last{};
     // The requests [first, second) whose rings it writes so far round that it meets the window of a snapshot point, or
     // of the call's start: a save reads the window where it lies.
@@ -94,31 +82,25 @@ class Prompt final : public mqb::prefill::PromptUnits {
   struct Unit;   // one unit's launches
 
   void make_tables();
+  // The feed-forward's activation: SiLU in fp32 by the gate's bf16 word, over the weight's gate columns, then up's.
+  mqb::blocks::Gate silu() const { return {.table = all_.silu->ptr(), .f32 = true, .lie = mqb::blocks::Gate::Lie::Halves}; }
   const Chunk& staged_chunk(const mqb::prefill::Chunk& chunk) const { return chunks_.at(walk0_.at(chunk.walk) + chunk.index); }
-  uint32_t lane_of(const mqb::prefill::Chunk& chunk) const { return chunk.index % uint32_t(lanes_.size()); }
-  // Twice the lanes' chunks: when a chunk takes a slot, the one that had it has ended on every card.
-  uint32_t image_slot(const mqb::prefill::Chunk& chunk) const { return chunk.index % (2 * uint32_t(lanes_.size())); }
 
   const Dims& s_;
   Device& dev_;
   Weights& w_;
   Head head_;
   void* pages_;
-  const Media& media_;
   l0::CmdList* list_ = nullptr;
   mqb::fiber::UbersMeerSums sums_{{}};      // the partial sums' rows on their way between the cards
   cross::Crossings named_;
 
   std::vector<Lane> lanes_;
   mqb::speculation::TappedPrompts taps_;    // the rows a drafter reads
-  std::unique_ptr<l0::Mem> wide_k_, wide_v_;   // a global layer's K and V of one request in bf16
-  std::unique_ptr<l0::Mem> silu_, sigmoid_;    // their values of every bf16 word
-  std::unique_ptr<l0::Mem> unpacked_;          // `l0`: a linear's bf16 weights where it has no copy
-  std::unique_ptr<l0::Mem> last_rows_;         // [requests][hidden]: the activation row a request's head reads
+  PromptOf<Buffer> all_;
 
-  mqb::prefill::HostStage ids_host_, ctrl_host_, images_host_;
+  mqb::prefill::HostStage ctrl_host_;
   std::unique_ptr<l0::Mem> head_ctrl_host_;
-  size_t image_bytes_ = 0;                     // a slot's
   std::vector<Chunk> chunks_;
   std::vector<uint32_t> walk0_;
 };

@@ -233,25 +233,31 @@ def test_chunked_prefill_equals_hf():
 
 
 def test_indexer_cache_bitwise():
-    """the port's cached block keys vs transformers' per-query recomputation - the selection
-    masks, the QSA attention output and the recorded 512th / 513th gap, rows 2047..2060 (each (p + 1) % 4
+    """the port's cached block keys vs transformers' own - the block scores bit for bit, the selections (of blocks with
+    equal scores at the cut either takes any: the tiny's are 0 for many), the QSA attention output where the same blocks
+    were chosen and the recorded 512th / 513th gap, rows 2047..2060 (each (p + 1) % 4
     == 0 there: 2047, 2051, 2055, 2059), in one prefill and as cached decode steps across the boundary."""
     hf, (pm, _, _, tc) = hf_model(BF), port_model(BF)
     L = tc.layer_types.index("indexed_attention")
     ids = rand_ids(2061, seed=3)
 
+    def seen(lists):   # [rows][W] positions, -1 behind the last: which of the ids each row reads
+        m = torch.zeros(lists.shape[0], len(ids) + 1, dtype=torch.bool)
+        return m.scatter_(1, torch.where(lists < 0, len(ids), lists).long(), True)[:, :-1]
+
     def capture(model):
         st = {"mask": [], "attn": [], "in": []}
         a = model.model.layers[L].self_attn
-        h1 = a.indexer.register_forward_hook(lambda _m, _a, o: st["mask"].append(o.detach()[0, 0].clone()))
+        h1 = a.indexer.register_forward_hook(lambda _m, _a, o: st["mask"].append(seen(o.detach()[0])))
         h2 = a.register_forward_hook(lambda _m, _a, o: st["attn"].append(o[0].detach()[0].clone()))
-        h3 = a.indexer.register_forward_pre_hook(lambda _m, args: st["in"].append((args[0].detach().clone(), args[1])))
+        h3 = a.indexer.register_forward_pre_hook(
+            lambda _m, _a, kw: st["in"].append((kw["hidden_states"].detach().clone(), kw["position_embeddings"])), with_kwargs=True)
         return st, (h1, h2, h3)
     for mode in ("prefill", "decode"):
         res = {}
         for name, model in (("hf", hf), ("port", pm)):
             st, hs = capture(model)
-            rec = ref.Recorder(model, tc) if name == "port" else None
+            rec = ref.Recorder(model, tc, want_scores=True) if name == "port" else None
             if mode == "prefill":
                 drive(model, ids, [])
             else:
@@ -261,15 +267,13 @@ def test_indexer_cache_bitwise():
             if rec is not None:
                 rec.remove()
                 res["gap"] = rec.tensors()[f"qsa.gap.L{L}"]
-                res["sel"] = rec.tensors()[f"qsa.sel.L{L}"]
+                res["sel"], res["score"] = rec.tensors()[f"qsa.sel.L{L}"], rec.tensors()[f"qsa.score.L{L}"]
             if mode == "prefill":
                 masks, attn = st["mask"][0], st["attn"][0]
             else:
                 masks = [m[0] for m in st["mask"][1:]]
                 attn = torch.cat(st["attn"][1:])
-                width = max(m.shape[0] for m in masks)
-                masks = torch.stack([torch.cat([m, m.new_zeros(width - m.shape[0])]) for m in masks])
-                masks = torch.cat([torch.zeros(2045, width, dtype=masks.dtype), masks])
+                masks = torch.cat([torch.zeros(2045, len(ids), dtype=torch.bool), torch.stack(masks)])
                 attn = torch.cat([torch.zeros(2045, attn.shape[-1], dtype=attn.dtype), attn])
             res[name] = (masks, attn)
             if name == "hf" and mode == "prefill":
@@ -277,9 +281,17 @@ def test_indexer_cache_bitwise():
         rows = list(range(2047, 2061))
         mh, ah = res["hf"]
         mp, ap = res["port"]
+        tied = 0
         for r in rows:
-            assert torch.equal(mp[r, : r + 1], mh[r, : r + 1]), f"{mode}: row {r}'s selection differs"
-            assert torch.equal(ap[r], ah[r]), f"{mode}: row {r}'s attention output differs"
+            if torch.equal(mp[r, : r + 1], mh[r, : r + 1]):
+                assert torch.equal(ap[r], ah[r]), f"{mode}: row {r}'s attention output differs"
+                continue
+            n = (r + 1) // 4
+            score = res["score"][r - 2061][:n]
+            other = {int(x) // 4 for x in (mp[r] != mh[r]).nonzero()}
+            assert n > 512 and max(other) < n and all(score[b] == score.topk(512).values[-1] for b in other), \
+                f"{mode}: row {r}'s selection differs by more than equal scores at the cut"
+            tied += 1
         sel_rows = mh[:, :2061].sum(-1)
         assert int(sel_rows[2050]) == 2051 and int(sel_rows[2051]) == 2048, (int(sel_rows[2050]), int(sel_rows[2051]))
         gap = res["gap"]
@@ -292,10 +304,10 @@ def test_indexer_cache_bitwise():
             sel = res["sel"]
             assert sel.shape == (2061 - 2051, 512)
             for j, r in enumerate(range(2051, 2061)):
-                chosen = sorted(set(mh[r, : r + 1].nonzero().flatten().tolist()) - set(range(4 * ((r + 1) // 4), r + 1)))
+                chosen = sorted(set(mp[r, : r + 1].nonzero().flatten().tolist()) - set(range(4 * ((r + 1) // 4), r + 1)))
                 blocks = sorted({c // 4 for c in chosen})
                 assert sel[j].tolist() == blocks, f"row {r}: recorded blocks differ from the mask's"
-        print(f"  {mode}: rows 2047..2060 selections and attention bitwise; row 2050 sees 2051, row 2051 2048; "
+        print(f"  {mode}: rows 2047..2060 selections and attention bitwise, {tied} but for equal scores at the cut; row 2050 sees 2051, row 2051 2048; "
               f"gaps {[f'{float(x):.3g}' for x in gap[-10:]]}")
 
 
@@ -510,7 +522,8 @@ def test_indexer_gaps_small_budget():
     gap = rec.tensors()[f"qsa.gap.L{L}"]
     cap = []
     ix = hf.model.layers[L].self_attn.indexer
-    h = ix.register_forward_pre_hook(lambda _m, args: cap.append((args[0].detach().clone(), args[1])))
+    h = ix.register_forward_pre_hook(
+        lambda _m, _a, kw: cap.append((kw["hidden_states"].detach().clone(), kw["position_embeddings"])), with_kwargs=True)
     with torch.no_grad():
         hf(input_ids=torch.tensor([ids]), use_cache=False)
     h.remove()
@@ -636,8 +649,10 @@ def test_int3_experts():
     f32 ulp before the bf16 cast."""
     import shutil
     import importlib.util as _ilu
-    _spec = _ilu.spec_from_file_location("gptq_experts_test",
-                                         os.path.join(_HERE, "..", "quantize", "qwen4exp", "gptq_experts.py"))
+    tool = os.environ.get("GPTQ_EXPERTS", "")
+    if not os.path.exists(tool):
+        _skip("GPTQ_EXPERTS does not name the export tool's gptq_experts.py")
+    _spec = _ilu.spec_from_file_location("gptq_experts_test", tool)
     ge = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(ge)
     d0 = os.path.join(TMP, "i4-ours")
@@ -1029,6 +1044,42 @@ def test_run_resumes_from_checkpoint():
         assert x.metadata() == y.metadata()
 
 
+def test_forced_int4_choice():
+    """`forced --selection int4`: the first sparse attention's blocks are the 128 best of the engine's int4 scores, equal ones
+    the lower first, near what the fp32 scores choose and not the same; its layers before are bit for bit fp32's. Read
+    in chunks, whose fp32 sums end in other last bits, it chooses the same but for a few."""
+    import subprocess
+    from safetensors import safe_open
+    snap, d = os.path.join(TMP, "int4-choice"), os.path.join(TMP, "int4-choice-forced")
+    tc, _ = mk.make(snap, hidden=128, layer_types="lllq", experts=8, topk=2, indexer_budget=512)
+    os.makedirs(d, exist_ok=True)
+    for name, n, seed in (("p.prompt.ids", 900, 61), ("p.force.ids", 8, 62)):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(" ".join(map(str, rand_ids(n, seed=seed, vocab=tc.vocab_size))) + "\n")
+    got = {}
+    for arm, more in (("fp32", []), ("int4", ["--selection", "int4"]), ("chunks", ["--selection", "int4", "--chunk", "250"])):
+        out = os.path.join(d, arm)
+        r = subprocess.run([sys.executable, os.path.join(_HERE, "qwen4exp_ref.py"), "forced", snap, "--dir", d, "--out", out] + more,
+                           capture_output=True, text=True, env=dict(os.environ))
+        assert r.returncode == 0, r.stderr[-2000:] + r.stdout[-2000:]
+        with safe_open(os.path.join(out, "p.golden.safetensors"), "pt") as h:
+            assert h.metadata()["selection"] == ("fp32" if arm == "fp32" else "int4")
+            got[arm] = {k: h.get_tensor(k) for k in h.keys()}
+    kept = {}
+    for arm in ("int4", "chunks"):
+        sel, score = got[arm]["qsa.sel.L3"], got[arm]["qsa.score.L3"]
+        same = 0
+        for j in range(sel.shape[0]):
+            n = int((score[j] >= 0).sum())
+            best = torch.sort(score[j, :n], descending=True, stable=True).indices[:128]
+            assert torch.equal(best.sort().values.to(torch.int32), sel[j])
+            same += len(set(sel[j].tolist()) & set(got["fp32" if arm == "int4" else "int4"]["qsa.sel.L3"][j].tolist()))
+        kept[arm] = same / sel.numel()
+    assert 0.8 < kept["int4"] < 1.0 and kept["chunks"] > 0.99, kept
+    assert torch.equal(got["int4"]["H.L2"], got["fp32"]["H.L2"])
+    print(f"  int4 keeps {kept['int4']:.3f} of the fp32 scores' blocks; read in chunks {kept['chunks']:.3f} of its own")
+
+
 def test_cli_kv8():
     """`kv8`: the three arms over 2060 ids (across the QSA cut) with a continuation;
     the int8 arm's attention reads kv8_fq's K / V (it moves the logits), the bf16 arm is the plain forward."""
@@ -1210,7 +1261,7 @@ def test_cli_image():
 TESTS = [test_fp32_dequant, test_fp32_state_dump, test_run_resumes_from_checkpoint, test_expected_names_tiny, test_real_names, test_hc_chain, test_ple_ids, test_sigmoid_gate, test_v_head_map,
          test_streamed_equals_hf_bf16, test_streamed_equals_hf_fp32, test_chunked_prefill_equals_hf,
          test_indexer_cache_bitwise, test_indexer_gaps_small_budget, test_layers_truncation, test_route_ties, test_int4_experts, test_fused_experts,
-         test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8, test_families_streamed_equal_hf,
+         test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8, test_forced_int4_choice, test_families_streamed_equal_hf,
          test_image_prompt_equals_hf_bf16, test_image_prompt_equals_hf_fp32, test_cli_image, test_int3_experts, test_int8_linears]
 
 

@@ -8,12 +8,11 @@
 // The binary's name gives its form: _KV8 the int8 cache, _T<n>_ its key blocks (the partial table's TGT), _Q12KV4_ a
 // tp card's half heads (every arm the first binary's heads).
 //   probe_ink_attn_depth pf<rows> <visits> <depths,...> <binary> [<binary> ...]
-// the prompt flash (attention_prompt_window, a full visit's PAIR form) over a <rows>-row turn at each depth; a *_VERIFY
-// binary walks the keys in 32 spans from the Control block (the deep verify's form), then attention_prompt_window_merge.
+// the prompt flash (attention_prompt_window, a full visit's PAIR form) over a <rows>-row turn at each depth.
 //   probe_ink_attn_depth rows<R>x<N> <visits> <depths,...> <binary> [<binary> ...]
 // a row step's attention: R requests of N rows each, every request's first row at the depth, each on its own pages
 // (full visits) or ring (a binary with W1024: the window visits); a attention_step_window_M<R N>_..._ROWS binary (decode + reduce,
-// a work-group a run) or a attention_prompt_window_..._ROWS one (the DPAS row form over 32 spans, then the merge). The
+// a work-group a run). The
 // outputs are compared with arm 0's as the largest difference of a value in bf16 ulp of the larger magnitude.
 // With one request (rows1x<N>) a attention_step_window_M<N>_..._PAGED binary is a request's own verify build on its page table
 // (an _RS2 one: its rows over grid z in two), what a lone verify runs without the row table.
@@ -71,7 +70,7 @@ void seed(l0::Context& ctx, l0::CmdList& imm, void* dst, size_t bytes, uint32_t 
 
 struct Arm {
   std::string binary;
-  bool kv8 = false, verify = false;
+  bool kv8 = false;
   uint32_t tgt = 32;
   std::unique_ptr<l0::Module> module;
   std::unique_ptr<l0::Mem> part, out;
@@ -83,7 +82,7 @@ struct Arm {
 int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_t>& depths,
               const std::vector<std::string>& binaries) {
   constexpr uint32_t kPage = 2048, kRing = 4096;
-  const uint32_t kSpans = std::getenv("SPANS") ? uint32_t(std::stoul(std::getenv("SPANS"))) : 32;   // the DPAS form's
+  constexpr uint32_t kBlocks = 32;
   const uint32_t M = R * N;
   if (R < 1 || N < 1 || N > 8 || M > 16) fail("rows: N 1..8 rows a request, at most 16 rows");
   const uint32_t pages = (*std::max_element(depths.begin(), depths.end()) + N + kPage - 1) / kPage;
@@ -93,7 +92,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
   auto imm = l0::CmdList::immediate(ctx);
   struct RowArm {
     std::string binary;
-    bool kv8 = false, window = false, flash = false, plain = false;
+    bool kv8 = false, window = false, plain = false;
     uint32_t row_split = 1;
     std::unique_ptr<l0::Module> module;
     std::unique_ptr<l0::Mem> part, out;
@@ -112,10 +111,9 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
     arm.row_split = arm.binary.find("_RS2") != std::string::npos ? 2 : 1;
     arm.kv8 = arm.binary.find("_KV8") != std::string::npos;
     arm.window = arm.binary.find("_W1024") != std::string::npos;
-    arm.flash = arm.binary.starts_with("attention_prompt_window");
     (arm.window ? anyw : arm.kv8 ? any8 : anyf) = true;
     arm.module = std::make_unique<l0::Module>(ctx, kernels::path(arm.binary));
-    arm.part = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kQ) * std::max(kSpans, 32u) * M * (kHd + 2) * 4);   // attention_step_window: 32 blocks
+    arm.part = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kQ) * kBlocks * M * (kHd + 2) * 4);
     arm.out = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(M) * kQ * kHd * 2);
   }
   // Each visit's own pool (R requests x `pages` pages, request r's at r x pages) or rings (R x 4096 rows).
@@ -168,59 +166,34 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
     for (uint32_t v = 0; v < visits; ++v) {
       void* kc = (arm.window ? kw : arm.kv8 ? k8 : k16)[v]->ptr();
       void* vc = (arm.window ? vw : arm.kv8 ? v8 : v16)[v]->ptr();
-      auto& f = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "attention_prompt_window" : "attention_step_window"));
+      auto& f = arm.kernels.emplace_back(arm.module->kernel("attention_step_window"));
       uint32_t i = 0;
-      if (arm.flash) {
-        f.group_size(16 * 2 * 3);
-        f.arg_ptr(i++, q.ptr());
-      } else {
-        f.group_size(128);
-        f.arg_ptr(i++, ctrl);
-        f.arg_ptr(i++, q.ptr());
-      }
+      f.group_size(128);
+      f.arg_ptr(i++, ctrl);
+      f.arg_ptr(i++, q.ptr());
       f.arg_ptr(i++, kc);
       f.arg_ptr(i++, vc);
       if (arm.kv8) {
         f.arg_ptr(i++, ks[v]->ptr());
         f.arg_ptr(i++, vs[v]->ptr());
       }
-      if (arm.flash) {
-        f.arg_ptr(i++, arm.out->ptr());
-        f.arg_ptr(i++, ctrl);
-        f.arg_ptr(i++, relq.ptr());
-        f.arg_ptr(i++, rel_table.ptr());
-        f.arg_ptr(i++, sinks.ptr());
-        f.arg_ptr(i++, gate.ptr());
-        f.arg_ptr(i++, arm.part->ptr());
-      } else {
-        f.arg_ptr(i++, arm.part->ptr());
-        f.arg_ptr(i++, relq.ptr());
-        f.arg_ptr(i++, rel_table.ptr());
-      }
+      f.arg_ptr(i++, arm.part->ptr());
+      f.arg_ptr(i++, relq.ptr());
+      f.arg_ptr(i++, rel_table.ptr());
       if (!arm.plain) {
         f.arg_ptr(i++, rows);
         f.arg(i++, ring_stride);
       }
       if (!arm.window) f.arg_ptr(i++, page_table.ptr());
-      if (arm.flash) arm.list->launch(f, R, kKv, kSpans);
-      else arm.list->launch(f, kKv, kSpans, arm.plain ? arm.row_split : R);
-      auto& red = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "attention_prompt_window_merge" : "attention_step_window_reduce"));
+      arm.list->launch(f, kKv, kBlocks, arm.plain ? arm.row_split : R);
+      auto& red = arm.kernels.emplace_back(arm.module->kernel("attention_step_window_reduce"));
       red.group_size(kHd);
-      if (arm.flash) {
-        red.arg_ptr(0, arm.part->ptr());
-        red.arg_ptr(1, arm.out->ptr());
-        red.arg_ptr(2, ctrl);
-        red.arg(3, kSpans);
-        red.arg_ptr(4, sinks.ptr());
-        red.arg_ptr(5, gate.ptr());
-      } else {
-        red.arg_ptr(0, ctrl);
-        red.arg_ptr(1, arm.part->ptr());
-        red.arg_ptr(2, arm.out->ptr());
-        red.arg_ptr(3, sinks.ptr());
-        red.arg_ptr(4, gate.ptr());
-        if (!arm.plain) red.arg_ptr(5, rows);
-      }
+      red.arg_ptr(0, ctrl);
+      red.arg_ptr(1, arm.part->ptr());
+      red.arg_ptr(2, arm.out->ptr());
+      red.arg_ptr(3, sinks.ptr());
+      red.arg_ptr(4, gate.ptr());
+      if (!arm.plain) red.arg_ptr(5, rows);
       arm.list->launch(red, kQ, M);
     }
     arm.list->close();
@@ -319,11 +292,10 @@ int main(int argc, char** argv) {
     Arm& arm = arms[a];
     arm.binary = argv[4 + a];
     arm.kv8 = arm.binary.find("_KV8") != std::string::npos;   // not the head shape's Q24KV8
-    arm.verify = arm.binary.ends_with("_VERIFY");
     const auto t = arm.binary.find("_T");
     if (!pf && t == std::string::npos) fail(arm.binary + ": no _T<n>_ in the name");
     if (!pf) arm.tgt = uint32_t(std::stoul(arm.binary.substr(t + 2)));
-    if (pf) arm.tgt = arm.verify ? 32 : 1;   // the partials' spans
+    if (pf) arm.tgt = 1;
     (arm.kv8 ? any8 : any16) = true;
     arm.module = std::make_unique<l0::Module>(ctx, kernels::path(arm.binary));
     arm.part = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kQ) * arm.tgt * M * (kHd + 2) * 4);
@@ -359,11 +331,10 @@ int main(int argc, char** argv) {
   std::memset(ctrl, 0, sizeof(*ctrl));
   ctrl->n_active = M;
 
-  const auto record = [&](Arm& arm, uint32_t depth) {   // one list: every visit's decode then reduce (pf: flash, merge)
+  const auto record = [&](Arm& arm, uint32_t depth) {   // one list: every visit's decode then reduce (pf: the flash)
     arm.kernels.clear();
     arm.list = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx));
     for (uint32_t v = 0; v < visits && pf; ++v) {
-      const uint32_t spans = arm.verify ? 32 : 1;
       auto& f = arm.kernels.emplace_back(arm.module->kernel("attention_prompt_window"));
       f.group_size(16 * 2 * 3);
       uint32_t i = 0;
@@ -375,29 +346,13 @@ int main(int argc, char** argv) {
         f.arg_ptr(i++, vs[v]->ptr());
       }
       f.arg_ptr(i++, arm.out->ptr());
-      if (arm.verify) {
-        f.arg_ptr(i++, ctrl);
-      } else {
-        f.arg(i++, depth);
-        f.arg(i++, M);
-      }
+      f.arg(i++, depth);
+      f.arg(i++, M);
       f.arg_ptr(i++, relq.ptr());
       f.arg_ptr(i++, table.ptr());
       f.arg_ptr(i++, sinks.ptr());
       f.arg_ptr(i++, gate.ptr());
-      if (arm.verify) f.arg_ptr(i++, arm.part->ptr());
-      arm.list->launch(f, (M + 15) / 16, kKv, spans);
-      if (arm.verify) {
-        auto& mg = arm.kernels.emplace_back(arm.module->kernel("attention_prompt_window_merge"));
-        mg.group_size(kHd);
-        mg.arg_ptr(0, arm.part->ptr());
-        mg.arg_ptr(1, arm.out->ptr());
-        mg.arg_ptr(2, ctrl);
-        mg.arg(3, spans);
-        mg.arg_ptr(4, sinks.ptr());
-        mg.arg_ptr(5, gate.ptr());
-        arm.list->launch(mg, kQ, M);
-      }
+      arm.list->launch(f, (M + 15) / 16, kKv, 1);
     }
     for (uint32_t v = 0; v < visits && !pf; ++v) {
       auto& dec = arm.kernels.emplace_back(arm.module->kernel("attention_step_window"));

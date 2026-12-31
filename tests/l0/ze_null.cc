@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -146,6 +147,7 @@ struct Fence {
 struct Answer {
   uint32_t arg = 0, word = 0, add = 0;
   uint32_t groups = 0;   // a launch of this many groups in x or fewer leaves nothing
+  std::optional<std::pair<uint32_t, uint32_t>> where;   // nor does one whose word here is 0 as it runs
   std::vector<std::pair<uint32_t, uint32_t>> from;
 };
 struct Phys {
@@ -163,6 +165,7 @@ struct Part {
 // The signals of a card's lists that are still to come before the one that is lost (ze_null::lose); 0: none is.
 struct Loss {
   uint32_t left[2] = {0, 0};   // by ze_null::Signal
+  uint32_t more[2] = {0, 0};   // lost right behind that one
 };
 
 // A thread that has given the cards work, a signal or bytes.
@@ -431,9 +434,9 @@ void fill(void* dst, const void* pattern, size_t pattern_size, size_t size, bool
   }
 }
 
-// B70_NULL_ANSWERS: "<launch>:<arg>.<word>[@<groups>]=<term>+<term>...;<launch>:...", a term being <arg>.<word> or a
-// number, a launch named by its entry, by <entry>/<number of arguments>, or by <binary's digest>/<entry>. "@<path>":
-// the text is in that file.
+// B70_NULL_ANSWERS: "<launch>:<arg>.<word>[@<groups>][?<arg>.<word>]=<term>+<term>...;<launch>:...", a term being
+// <arg>.<word> or a number, a launch named by its entry, by <entry>/<number of arguments>, or by <binary's
+// digest>/<entry>. "@<path>": the text is in that file.
 std::map<std::string, std::vector<Answer>> parse_answers(const std::string& text) {
   std::map<std::string, std::vector<Answer>> out;
   for (size_t at = 0; at < text.size();) {
@@ -446,6 +449,13 @@ std::map<std::string, std::vector<Answer>> parse_answers(const std::string& text
         std::sscanf(one.c_str() + colon + 1, "%u.%u@%u", &a.arg, &a.word, &a.groups) < 2) {
       std::fprintf(stderr, "ze_null: B70_NULL_ANSWERS is not understood: %s\n", one.c_str());
       std::abort();
+    }
+    if (const size_t asked = one.find('?', colon); asked < eq) {
+      auto& [arg, word] = a.where.emplace();
+      if (std::sscanf(one.c_str() + asked + 1, "%u.%u", &arg, &word) != 2) {
+        std::fprintf(stderr, "ze_null: B70_NULL_ANSWERS is not understood: %s\n", one.c_str());
+        std::abort();
+      }
     }
     for (size_t t = eq + 1; t < one.size();) {
       const size_t plus = std::min(one.find('+', t), one.size());
@@ -480,7 +490,7 @@ std::function<void()> answer_act(const Kernel& k, uint32_t groups) {
       return reinterpret_cast<uint32_t*>(b);
     };
     for (const Answer& a : answers) {
-      if (groups <= a.groups) continue;
+      if (groups <= a.groups || (a.where && *word(a.where->first, a.where->second) == 0)) continue;
       uint32_t v = a.add;
       for (const auto& [arg, w] : a.from) v += *word(arg, w);
       *word(a.arg, a.word) = v;
@@ -521,7 +531,9 @@ bool lost(uint32_t card, ze_null::Signal kind) {
   const auto it = losses.find(card);
   if (it == losses.end()) return false;
   uint32_t& left = it->second.left[size_t(kind)];
-  return left != 0 && --left == 0;
+  if (left == 0 || --left != 0) return false;
+  if (uint32_t& more = it->second.more[size_t(kind)]; more != 0) --more, left = 1;
+  return true;
 }
 void give(uint32_t card, Event* e) {
   if (e && !lost(card, ze_null::Signal::Event)) e->set = true;
@@ -1036,9 +1048,10 @@ void words(bool on) {
   const std::lock_guard lock(st().mu);
   st().words = on;
 }
-void lose(uint32_t card, Signal kind, uint32_t n) {
+void lose(uint32_t card, Signal kind, uint32_t n, uint32_t times) {
   const std::lock_guard lock(st().mu);
   st().losses[card].left[size_t(kind)] = n;
+  st().losses[card].more[size_t(kind)] = n == 0 || times == 0 ? 0 : times - 1;
 }
 uint32_t to_lose(uint32_t card, Signal kind) {
   const std::lock_guard lock(st().mu);

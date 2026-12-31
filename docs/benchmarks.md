@@ -25,12 +25,20 @@ Thinking is off and the drafter is on (`--spec auto`). A category's figure is th
 first to the last. **Score** is BetterBench's weighted mix (code 0.3, reasoning 0.2, prose 0.15, JSON 0.15, file edits 0.1,
 summaries 0.1).
 
+### Mistral 5 Nano
+
+| Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Two cards, `tp` | 157 | 162 | 184 | 199 | 129 | 171 | 118 | 132 | 165 |
+
+The model drafts with its own MTP layer, inside the checkpoint.
+
 ### Muse Glimmer 1.5 30B
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 172 | 198 | 240 | 250 | 94 | 218 | 69 | 98 | 225 |
-| Two cards, `tp` | 265 | 309 | 364 | 368 | 142 | 369 | 103 | 162 | 341 |
+| One card | 188 | 216 | 254 | 264 | 110 | 252 | 75 | 116 | 250 |
+| Two cards, `tp` | 294 | 339 | 393 | 412 | 180 | 382 | 114 | 172 | 363 |
 
 ### Qwen4-35B-A3B
 
@@ -91,8 +99,9 @@ rows with a 16-request cell and 8 in the others.
 
 | Model | Setup | 1 request | 2 | 4 | 8 | 16 |
 |---|---|---:|---:|---:|---:|---:|
-| Muse Glimmer 1.5 30B | One card | 126 | - | - | 322 | - |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | 193 | - | - | 470 | 529 |
+| Mistral 5 Nano | Two cards, `tp` | 163 | 243 | 316 | 371 | 453 |
+| Muse Glimmer 1.5 30B | One card | 134 | - | - | 354 | - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 208 | - | - | 515 | 593 |
 | Qwen4-35B-A3B | One card | 320 | 428 | 513 | 638 | - |
 | Qwen4-35B-A3B | Two cards, `tp` | 395 | - | - | 797 | 876 |
 | Qwen4-35B-A3B | Two cards, `replica` | 313 | 615 | 772 | 910 | - |
@@ -109,8 +118,9 @@ What one request sees, as medians at each level:
 
 | Model | Setup | Decode per request at 1 / 8 / 16 | First token at 1 / 8 / 16, ms |
 |---|---|---:|---:|
-| Muse Glimmer 1.5 30B | One card | 213 / 65 / - | 97 / 156 / - |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | 341 / 94 / 52 | 65 / 105 / 128 |
+| Mistral 5 Nano | Two cards, `tp` | 200 / 67 / 36 | 111 / 205 / 241 |
+| Muse Glimmer 1.5 30B | One card | 229 / 71 / - | 88 / 141 / - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 337 / 100 / 57 | 65 / 103 / 105 |
 | Qwen4-35B-A3B, int8 KV cache | One card | 411 / 103 / - | 58 / 86 / - |
 | Qwen4-35B-A3B | Two cards, `tp` | 489 / 133 / 76 | 47 / 66 / 88 |
 | Qwen4-35B-A3B W8A16, int8 KV cache | Two cards, `tp` | 389 / 97 / - | 61 / 87 / - |
@@ -126,14 +136,15 @@ What one request sees, as medians at each level:
 
 The prompt pass alone (`b70-decode --bench`: no drafter, no prefix cache). **int8** is the opt-in
 `--prefill-backend l0-int8` pass with `--kv-cache int8` (Muse Glimmer 1.5 keeps its own cache format and takes the first
-flag alone); **bf16** is the default pass.
+flag alone); **bf16** is the default pass, and the only one of Mistral 5 Nano.
 
 | Model | Setup | Pass | 4k prompt | 32k prompt |
 |---|---|---|---:|---:|
-| Muse Glimmer 1.5 30B | One card | bf16 | 2,109 | 1,881 |
-| Muse Glimmer 1.5 30B | One card | int8 | 3,722 | 3,054 |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | bf16 | 3,989 | 3,666 |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | int8 | 6,876 | 5,734 |
+| Mistral 5 Nano | Two cards, `tp` | bf16 | 7,283 | 7,362 |
+| Muse Glimmer 1.5 30B | One card | bf16 | 2,177 | 1,912 |
+| Muse Glimmer 1.5 30B | One card | int8 | 3,819 | 3,072 |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | bf16 | 4,056 | 3,678 |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | int8 | 6,993 | 5,740 |
 | Qwen4-35B-A3B | One card | bf16 | 11,101 | 9,915 |
 | Qwen4-35B-A3B | One card | int8 | 12,923 | 12,020 |
 | Qwen4-35B-A3B | Two cards, `tp` | bf16 | 16,344 | 17,914 |
@@ -151,8 +162,8 @@ flag alone); **bf16** is the default pass.
 | Qwen3.8-27B | Two cards, `tp` | bf16 | 3,852 | 3,337 |
 | Qwen3.8-27B | Two cards, `tp` | int8 | 6,508 | 5,322 |
 
-The context is sized for the prompt: `--max-len 65536` for W8A16's bf16 row, `--max-len 33280` for the
-others. A larger context can plan narrower prompt chunks and read a little slower: on two cards Qwen4-35B-A3B takes
+The context is sized for the prompt: `--max-len 65536` for W8A16's bf16 row, `--max-len 131072` for Mistral 5
+Nano, whose run holds the 120k prompt too, and `--max-len 33280` for the others. A larger context can plan narrower prompt chunks and read a little slower: on two cards Qwen4-35B-A3B takes
 8192-row chunks up to a 98k context and 4096-row chunks above it.
 
 Longer prompts on Inkling 2 Mini:
@@ -162,6 +173,9 @@ Longer prompts on Inkling 2 Mini:
 | One card | bf16 | 4,808 | 3,838 |
 | One card | int8 | 5,029 | 3,915 |
 | Two cards, `tp` | int8 | 8,397 | 6,817 |
+
+A 120k prompt on Mistral 5 Nano (two cards `tp`) reads at 6,831 t/s, and the answer after it decodes at 108 t/s without a
+drafter.
 
 A 1,039,547-token prompt on Qwen4-35B-A3B (two cards `tp`, `--kv-cache int8`) reads at 5,980 t/s, and the answer after
 it decodes at 113 t/s without a drafter.
@@ -175,6 +189,7 @@ The next tokens after a prompt of the given length, `b70-decode --bench`, one re
 
 | Model | Setup | KV cache | 4k | 32k | 128k | 512k |
 |---|---|---|---:|---:|---:|---:|
+| Mistral 5 Nano | Two cards, `tp` | FP8 | 113 | 110 | - | - |
 | Qwen4-35B-A3B | One card | bf16 | 144 | - | 132 | - |
 | Qwen4-35B-A3B | One card | int8 | 149 | - | - | 125 |
 | Qwen4-35B-A3B | Two cards, `tp` | bf16 | 191 | 181 | - | - |
@@ -263,6 +278,7 @@ The arguments per setup (`b70-serve` as in the README's [Run](../README.md#run) 
 
 | Setup | `b70-serve` and `b70-decode` arguments |
 |---|---|
+| Mistral 5 Nano | `urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound --parallel tp` |
 | Muse Glimmer 1.5, one card | `meta-models/Muse-Glimmer-1.5-30B-INT4 --parallel 1` |
 | Muse Glimmer 1.5, two cards | the same with `--parallel tp` |
 | Qwen4-35B-A3B, one card | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1 --n-gram-location ram` |
@@ -275,6 +291,6 @@ The arguments per setup (`b70-serve` as in the README's [Run](../README.md#run) 
 | Qwen3.8-27B, two cards | the same with `--parallel tp` or `--parallel replica` |
 
 Several requests add `--max-num-seqs 8` or `--max-num-seqs 16`. Everything else stays at its default: `--spec auto`
-takes the DFlash 2 drafter when it is downloaded, and the server's `spec:` startup line names the drafter in use. On the
+takes the DFlash 2 drafter when it is downloaded, on Mistral 5 Nano the model's own MTP layer, and the server's `spec:` startup line names the drafter in use. On the
 test system the default holds the n-gram table in host memory for Qwen4-35B-A3B on two cards and for Qwen3.8-Flash-Next
 with up to 8 requests; with 16 it stays on the drive.

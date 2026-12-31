@@ -21,7 +21,7 @@ loader, every kernel, the recorded command list and the decode loop. The referen
 implementation of each layer, on the same checkpoint. `tools/oracle/` produces the reference files
 ([its README](../tools/oracle/README.md)).
 
-Qwen3.8-27B, Muse Glimmer 1.5 and Inkling 2 Mini share one test, `family_judge_test`: it reads each prompt with the prompt
+Qwen3.8-27B, Muse Glimmer 1.5, Inkling 2 Mini and Mistral 5 Nano share one test, `family_judge_test`: it reads each prompt with the prompt
 pass, feeds the reference's tokens one at a time and holds every row of scores against the reference's row of the same
 context. It runs on one card (`_1_`) and on two (`_2_`). For Qwen3.8-27B the prompts are English prose, Python source,
 Chinese text with emoji and a prompt of 2,820 tokens (`tests/golden/prompts/{prose,code,cjk,long}.ids`).

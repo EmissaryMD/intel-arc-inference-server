@@ -41,7 +41,8 @@ namespace mqb::blocks {
 
 struct BatchRow {
   uint32_t pos = 0, kv_base = 0, src = 0, dst = 0, slot = 0;
-  uint32_t pend = 0;   // the slot's pending delta-net rows, count | parity << 8 (the deferred row build)
+  uint32_t pend = 0;   // the slot's pending delta-net rows, count | parity << 8 (the deferred row build); of a
+                       // model without such nets, 1 in a row its far form reads (model::ListRow::far; BROW_FAR)
   uint32_t pad[1] = {0};
   int32_t shift = 0;   // the row's rotary position is pos + shift on every axis (BROW_SHIFT; 0 for text)
 };

@@ -1131,3 +1131,7 @@ add_ocloc_kernel(experts_latent_E512_T10_L768_I2048_CPU SOURCE ${CMAKE_CURRENT_S
                  DEFINES ${_latent} CPU=1 DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(experts_latent_prompt_E512_T10_L768_I2048 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/experts/latent_prompt.cl
                  DEFINES ${_latent} DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
+# rows turned in front of a linear whose int4 weight is stored for them (mqb::blocks::HadamardRows)
+foreach(k 768 3072)
+  add_ocloc_kernel(experts_rotate_int3_x_D${k} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/experts/rotate_int3.cl DEFINES ROT_X=1 HIDDEN=${k})
+endforeach()

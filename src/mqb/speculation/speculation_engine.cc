@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <stdexcept>
 #include <string>
 
 #include "common/round_parts.h"
+#include "l0/cmdlist.h"
 #include "mqb/speculation/draft_pass.h"
 #include "mqb/speculation/odds.h"
 
@@ -46,6 +48,7 @@ struct Source {
   bool tabled = false;             // its tables are written
   std::vector<double> expect;
   std::vector<PassRows> rows;
+  std::map<std::vector<Request>, std::vector<PassRows>> stages;   // a step drafter's passes of a stage, by who drafts in it
   const Facts& f() const { return d->facts(); }
   const draft_tree::TreeNodes& offered(Request r) const { return trees.at(r) ? trees[r]->taken() : drafted.at(r).chain; }
 };
@@ -465,13 +468,25 @@ std::span<const PassRows> SpeculationEngine::passes(uint32_t source, std::span<c
   }
   uint32_t deepest = 0;
   for (const Ask& k : asks) deepest = std::max(deepest, k.depth);
+  // The rounds price many drafts before each one they make, and the same requests draft in most of their stages.
   std::vector<uint32_t> of;
+  std::vector<Request> who;
   for (uint32_t stage = 0; stage < deepest; ++stage) {
     of.clear();
+    who.clear();
     for (uint32_t i = 0; i < asks.size(); ++i)
-      if (asks[i].depth > stage) of.push_back(i);
-    for (const Planned& p : s_->place(x, asks, of))
-      x.rows.push_back({x.table.lists[p.list].rows, uint32_t(p.blocks.size()), 1});   // a stage drafts one id a request
+      if (asks[i].depth > stage) {
+        of.push_back(i);
+        who.push_back(asks[i].request);
+      }
+    auto at = x.stages.find(who);
+    if (at == x.stages.end()) {
+      std::vector<PassRows> rows;
+      for (const Planned& p : s_->place(x, asks, of))
+        rows.push_back({x.table.lists[p.list].rows, uint32_t(p.blocks.size()), 1});   // a stage drafts one id a request
+      at = x.stages.emplace(who, std::move(rows)).first;
+    }
+    x.rows.insert(x.rows.end(), at->second.begin(), at->second.end());
   }
   return x.rows;
 }
@@ -772,6 +787,23 @@ void SpeculationEngine::record_prompt(uint32_t card, const PromptTaps& taps, l0:
 void SpeculationEngine::points_over() {
   for (Source& x : s_->src)
     for (uint32_t c = 0; x.d && c < s_->n_cards(); ++c) x.d->part(c).points_over();
+}
+
+std::vector<std::shared_ptr<void>> record_step(StepHead& head, const StepList& list, l0::CmdList& into) {
+  std::vector<std::shared_ptr<void>> holds;
+  const StepHead::Handed h = head.handed(list);
+  const auto event = static_cast<ze_event_handle_t>(h.event);
+  if (head.layer_here()) {
+    holds.push_back(head.layer(list, into));
+    for (void* const to : h.out) into.copy(to, h.rows, h.bytes);
+    if (event) into.barrier_signal(event);
+  } else {
+    if (!event) throw std::logic_error("a drafting layer on another card, and no event behind its rows");
+    into.wait_event(event);
+    into.copy(h.rows, h.in, h.bytes);
+  }
+  holds.push_back(head.head(list, into));
+  return holds;
 }
 
 }  // namespace mqb::speculation

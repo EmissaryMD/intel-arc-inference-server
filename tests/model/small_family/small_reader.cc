@@ -81,16 +81,15 @@ bool rows_out(const ze_null::Launch& l) {
 
 class ReaderShare final : public model::ReaderCard, private mqb::prefill::PromptUnits {
  public:
-  ReaderShare(l0::Context& ctx, const model::CopyAsk& ask, const model::CardSeat& seat)
+  ReaderShare(l0::Context& ctx, const model::CardSeat& seat)
       : ctx_(ctx), first_(seat.rank * kReaderVocab / seat.cards), held_(kReaderVocab / seat.cards),
         module_(std::make_shared<l0::Module>(ctx, module_file())),
-        rows_(ctx, l0::MemKind::Device, kChunks * sizeof(ChunkRows)), files_(ask.requests) {}
+        rows_(ctx, l0::MemKind::Device, kChunks * sizeof(ChunkRows)) {}
 
   mqb::prefill::PromptUnits& prompt_units(const PromptLists& prompt) override {
     prompt_ = prompt.compute;
     return *this;
   }
-  void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override { files_.at(request) = std::move(rows); }
   Memory memory() const override { return {.scratch = kChunks * sizeof(ChunkRows)}; }
 
  private:
@@ -107,21 +106,20 @@ class ReaderShare final : public model::ReaderCard, private mqb::prefill::Prompt
         const mqb::prefill::Run& run = runs[p.run];
         if (p.pos != 0 || p.rows != run.ids.size()) throw std::logic_error("small reader: a run in several chunks");
         for (uint32_t i = 0; i < p.rows; ++i) {
-          w.in.at(p.row0 + i) = run.ids[i];
+          w.in.at(p.row0 + i) = chunk.ids[p.row0 + i];
           w.first[p.row0 + i] = i == 0;
           w.set[p.row0 + i] = run.sets.empty() ? -1 : run.sets[i];
         }
-        mqb::media_tower::rows_in(files_.at(p.request).get(), 0, p.rows, kReaderWidth,
-                       [&](uint32_t at, uint32_t n, std::span<const uint16_t> values) {
-                         for (uint32_t i = 0; i < n; ++i) w.in[p.row0 + at + i] = file_in(values[size_t(i) * kReaderWidth]);
-                       });
       }
       words_.push_back(host(w));
     }
     plan_ = &plan;
   }
   bool unit(const mqb::prefill::Chunk& chunk, uint32_t, At&) override {
-    launch("small_reader_rows", {words_.at(plan_->walks[chunk.walk].chunk0 + chunk.index)->ptr(), rows_at(chunk)});
+    auto* const w = words_.at(plan_->walks[chunk.walk].chunk0 + chunk.index)->as<ChunkWords>();
+    for (const mqb::prefill::FileRows& f : chunk.files)
+      for (uint32_t i = 0; i < f.rows; ++i) w->in.at(f.row + i) = file_in(static_cast<const uint16_t*>(f.values)[size_t(i) * kReaderWidth]);
+    launch("small_reader_rows", {w, rows_at(chunk)});
     return false;
   }
   ReadOut read(const mqb::prefill::Chunk& chunk, const mqb::prefill::Part& part, const mqb::prefill::Reads& reads) override {
@@ -165,7 +163,6 @@ class ReaderShare final : public model::ReaderCard, private mqb::prefill::Prompt
   const uint32_t first_, held_;
   std::shared_ptr<l0::Module> module_;
   l0::Mem rows_;
-  std::vector<std::shared_ptr<const mqb::media_tower::Placed>> files_;   // by request
   l0::CmdList* prompt_ = nullptr;
   const mqb::prefill::Plan* plan_ = nullptr;
   std::span<const mqb::prefill::Run> runs_{};
@@ -274,7 +271,7 @@ constexpr model::Settings kReaderSettings = [] {
   s.splits.v[2].reset();
   return s;
 }();
-constexpr model::PromptPass kPasses[] = {model::PromptPass::L0};
+constexpr mqb::prefill::Pass kPasses[] = {mqb::prefill::Pass::L0};
 
 }  // namespace
 
@@ -299,10 +296,10 @@ model::FamilyCard::Memory SmallReader::plan(const model::CheckpointFacts&, const
   return {.scratch = kChunks * sizeof(ChunkRows)};
 }
 std::vector<std::unique_ptr<model::FamilyCard>> SmallReader::cards(std::span<l0::Context* const> ctx,
-                                                                   const model::CheckpointFacts&, const model::CopyAsk& ask,
+                                                                   const model::CheckpointFacts&, const model::CopyAsk&,
                                                                    std::span<const model::CardSeat> seats) const {
   std::vector<std::unique_ptr<model::FamilyCard>> out;
-  for (size_t r = 0; r < seats.size(); ++r) out.push_back(std::make_unique<ReaderShare>(*ctx[r], ask, seats[r]));
+  for (size_t r = 0; r < seats.size(); ++r) out.push_back(std::make_unique<ReaderShare>(*ctx[r], seats[r]));
   return out;
 }
 std::unique_ptr<model::Routes> SmallReader::routes(const model::CheckpointFacts&, std::span<mqb::media_tower::Units* const>) const {

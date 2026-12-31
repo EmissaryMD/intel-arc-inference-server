@@ -72,9 +72,9 @@ std::vector<Timed> pass_ms(const model::Prices& prices, uint32_t kind, const spe
   return out;
 }
 
-std::vector<Timed> call_ms(const model::Prices& prices, model::PromptPass pass) {
+std::vector<Timed> call_ms(const model::Prices& prices, mqb::prefill::Pass pass) {
   std::vector<Timed> out;
-  for (const model::CallPrice& c : pass == model::PromptPass::L0Int8 ? prices.calls_l0_int8 : prices.calls_l0)
+  for (const model::CallPrice& c : pass == mqb::prefill::Pass::L0Int8 ? prices.calls_l0_int8 : prices.calls_l0)
     out.push_back({c.rows, 1, c.depth, c.ms});
   return out;
 }

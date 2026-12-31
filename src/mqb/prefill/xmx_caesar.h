@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "l0/context.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/prefill/call.h"
 #include "mqb/prefill/cut.h"
@@ -24,6 +25,8 @@ class Copy {
   virtual ~Copy() = default;
   virtual uint32_t cards() const = 0;
   virtual PromptUnits& units(uint32_t card) = 0;
+  // The cards' contexts: what a prompt's chunks read from the host is made in them. Empty: a copy whose units read nothing.
+  virtual std::span<l0::Context* const> contexts() const { return {}; }
   // The exchange between the cards over their prompt lists, and those lists.
   virtual fiber::UbersMeerFiber::Exchange& exchange() = 0;
   virtual fiber::UbersMeerFiber::Lists& lists() = 0;
@@ -74,7 +77,9 @@ class XMXCaesar {
   const Facts& facts() const;
   // What is wrong with a whole prompt and its images (ids.h); empty where it is read. Any thread may ask at any time.
   std::string refused(std::span<const uint32_t> prompt, const media_tower::Placed* media) const;
-  // A prompt that waits for its turn and will be read from `from` on (PromptUnits::expect).
+  // A prompt that waits for its turn and will be read from `from` on: the rows the host brings for its first call may start
+  // now, behind everything a call has asked for. Letting go the return ends what has not begun. Any thread, also while a
+  // call runs.
   std::shared_ptr<void> expect(std::span<const uint32_t> prompt, uint32_t from);
   // One call. Refused (std::invalid_argument, nothing taken) where refused() names a reason.
   Read read(const Call& call);
@@ -92,8 +97,9 @@ class XMXCaesar {
   void warm(std::span<const uint32_t> requests, uint32_t rows);
   // A test's stop inside the next call's walk.
   void stop_next(const fiber::UbersMeerFiber::WalkStop& stop);
-  // The last call's plan, for tests and profiles.
+  // The last call's plan, and the order of each of its walks, for tests and profiles.
   const Plan& last_plan() const;
+  std::span<const Order> last_orders() const;
 
  private:
   struct State;

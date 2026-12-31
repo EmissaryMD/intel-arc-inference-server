@@ -64,9 +64,8 @@ void MqbServed::draft_with(std::span<const Drafter> drafters, bool copies) {
     engine.unload(l.source);
     return true;
   });
-  const prefill::Pass pass = ask_.pass == model::PromptPass::L0Int8 ? prefill::Pass::L0Int8 : prefill::Pass::L0;
-  const prefill::Room room = copy_->prompt_copy().units(0).room(pass);
-  const prefill::Cut cut = prefill::cut_of(settings_, copy_->cards(), pass, ask_.deterministic);
+  const prefill::Room room = copy_->prompt_copy().units(0).room(ask_.pass);
+  const prefill::Cut cut = prefill::cut_of(settings_, copy_->cards(), ask_.pass, ask_.deterministic);
   for (const Drafter& d : drafters) {
     if (std::ranges::any_of(loaded_, [&](const Loaded& l) { return same(d, l.of); })) continue;
     loaded_.push_back({d, engine.load(*d.kind, drafter_load(d.path, d.most, ask_.draft_trees, cut, room))});

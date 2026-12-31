@@ -22,7 +22,7 @@
   // model's layers, and its mask is any id the tokenizer defines.
   "drafters": [
     { "kind": "dflash2", "hidden": 2304, "heads": [32, 8, 128], "inter": 6912, "taps": [5, 23, 41, 48], "block": 8,
-      "window": 2048, "window_at_most": true, "vocab": 201024, "live": 200058, "of_layers": 48, "softcap": 30,
+      "linear_inputs": null, "window": 2048, "window_at_most": true, "vocab": 201024, "live": 200058, "of_layers": 48, "softcap": 30, "automatic": true,
       // the checkpoints to download, the preferred first
       "repos": ["urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound",
                 "incoai/Inkling-2-Mini-DFlash2"] }
@@ -30,6 +30,20 @@
 
   "experts": null,
   "ngram": null,
+
+  // From this position on a row's full visits run their attention on the matrix unit, its queries and weights in two bf16 halves
+  // each, alone and beside other requests, on one card and on two. Nearer the start the other form costs less.
+  "far_steps": { "from": 16384, "source": { "basis": "estimate" } },
+
+  // An id whose row no request reads comes from the head's 2-bit copy and its 64 candidates, alone and beside other requests.
+  "short_head": {
+    "1": { "several": true, "source": { "basis": "estimate" } },
+    "2": { "several": true, "source": { "basis": "estimate" } }
+  },
+
+  // The activations the linears of a step read, where the model was trained on quantised ones: its checkpoint quantises the
+  // weights alone, as those of its drafters do.
+  "linear_inputs": null,
 
   "memory": {
     // The weights' card memory with the driver's compression (true) or without.
@@ -48,7 +62,13 @@
               "copies": "of 6,170 ids copied from a file into tool calls it got none wrong",
               "cache": { "form": "int8", "reason": "its attention multiplies the int8 keys and values" } },
 
-    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "int8_bf16_rows": null,
+    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    "delta_blocks": null,
+    "int8_bf16_rows": null,
+    // The experts' activation is a launch of its own in both passes.
+    "activation_in_product": { "1": { "l0": false, "l0_int8": false, "source": { "basis": "estimate" } },
+                               "2": { "l0": false, "l0_int8": false, "source": { "basis": "estimate" } } },
+    "sum_in_product": null,
 
     // The glue of a chunk (depth mixes, norms, controllers, routes), each card over its run of the rows.
     "row_split": {
@@ -69,7 +89,7 @@
     // before; the state is kept every 4,096 rows. margin: a next turn repeats a prompt up to its last message, the 2 ids
     // of the open answer before its end. width: the prompt scratch of a start that is asked for no other.
     "cut": {
-      "1": { "width": [{ "rows": 4096 }], "joined": true, "runs": 8, "block": 2048, "grid": 64, "stride": 4096,
+      "1": { "width": [{ "rows": 4096 }], "joined": true, "by_position": false, "runs": 8, "block": 2048, "grid": 64, "stride": 4096,
              "l0": { "multiple": 64, "margin": 8 },
              "l0_int8": { "multiple": 64, "margin": 8 },
              "source": { "basis": "estimate" } },
@@ -77,7 +97,7 @@
       // slack: up to 256 rows past a prompt's last whole chunk run inside it.
       "2": { "width": [{ "rows": 4096 }],
              "rows": [{ "from": 0, "rows": 2048 }, { "from": 8192, "rows": 16384 }], "slack": 256,
-             "joined": true, "runs": 16, "block": 2048, "grid": 64, "stride": 4096,
+             "joined": true, "by_position": false, "runs": 16, "block": 2048, "grid": 64, "stride": 4096,
              "l0": { "multiple": 64, "margin": 8 },
              "l0_int8": { "multiple": 64, "margin": 8 },
              "source": { "basis": "estimate" } }
@@ -195,5 +215,6 @@
 
   // The presence penalty of a sampled request that names none, against loops, with thinking off and on; `card`: the
   // values are the model card's; false: the model card names none.
-  "sampling": { "presence": { "thinking_off": 0.5, "thinking_on": 0.5, "card": false } }
+  // release: null, the checkpoint's generation_config.json says what ends an answer and what samples one.
+  "sampling": { "release": null, "presence": { "thinking_off": 0.5, "thinking_on": 0.5, "card": false } }
 }

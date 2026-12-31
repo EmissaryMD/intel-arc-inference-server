@@ -12,11 +12,13 @@
 #include <unordered_map>
 
 #include "mqb/chat/json_exact.h"
+#include "mqb/chat/text.h"
 
 namespace model::muse {
 namespace {
 
 using json = nlohmann::json;
+using mqb::chat::truthy;
 using ojson = nlohmann::ordered_json;
 
 const char* const kMuseEfforts = "must be one of low, medium, high, xhigh";
@@ -27,17 +29,6 @@ int effort_strength(std::string_view effort) {
   if (effort == "high") return 256;
   if (effort == "xhigh") return 512;
   return 0;
-}
-
-bool truthy(const ojson& v) {
-  if (v.is_null()) return false;
-  if (v.is_boolean()) return v.get<bool>();
-  if (v.is_number_integer()) return v.get<int64_t>() != 0;
-  if (v.is_number_unsigned()) return v.get<uint64_t>() != 0;
-  if (v.is_number_float()) return v.get<double>() != 0.0;
-  if (v.is_string()) return !v.get_ref<const std::string&>().empty();
-  if (v.is_array() || v.is_object()) return !v.empty();
-  return false;
 }
 
 bool is_sameas_false(const ojson& obj, const char* key) {

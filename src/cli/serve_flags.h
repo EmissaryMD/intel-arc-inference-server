@@ -6,7 +6,7 @@
 #include "cli/flags.h"
 #include "cli/n_gram_location.h"
 #include "cli/pipeline_args.h"   // cli::Parallel
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 
 namespace cli::serve {
 
@@ -169,7 +169,7 @@ struct Flags {
           "the prompt pass: bf16, or int8, which is faster and less exact. How much faster is the\n"
           "model's own (the table below); what it changes on the model served is printed at the\n"
           "start. A model whose int8 pass needs it also gets --kv-cache int8.",
-          "l0")]] Arg<mqb::prefill::PrefillBackend> prefill_backend;
+          "l0")]] Arg<mqb::prefill::Pass> prefill_backend;
   [[=Section("\n  Developer:\n"),
     =Help("auto|4k|8k|16k|N", "The prompt pass's chunk width. auto is the planner's pick for the model, context and\n"
                               "prompt pass; a width (4k, 8k, 16k, or rows) plans that scratch and is refused at startup\n"

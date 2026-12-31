@@ -7,6 +7,8 @@
 //     written out
 //   - a step's launches (the embedding, the recurrent layer and its gate, the writer over each cache form) against the
 //     launch written out: binary, entry, work-group, grid, every argument
+//   - the walk of a delta net of several updates a token (mqb/blocks/delta_product.h): a work-group a head, and where the
+//     build holds a binary that cuts a head between its value rows, one a piece, the launches around it as they were
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +40,7 @@
 #include "model/qwen38/attn.h"
 #include "mqb/blocks/attention.h"
 #include "model/qwen38/buffers.h"
+#include "mqb/blocks/delta_product.h"
 #include "mqb/blocks/embedding.h"
 #include "mqb/blocks/gated_delta.h"
 #include "mqb/prefill/block_calls.h"
@@ -217,10 +220,10 @@ struct Prompt {
 
   void walk(const std::string& name) {
     const bool one = q_heads == 24;
-    const auto now = [&](uint32_t pos, uint32_t C, const model::q38::KvLayer& kv, PrefillBackend b, const void* pages) {
+    const auto now = [&](uint32_t pos, uint32_t C, const model::q38::KvLayer& kv, mqb::prefill::Pass b, const void* pages) {
       return launches([&] { model::q38::attn_chunk(cx, kc, s, pos, C, q, kv, b, pages); });
     };
-    using enum PrefillBackend;
+    using enum mqb::prefill::Pass;
     const std::string eight = kernels::attention::pf_flash_attn_variant(q_heads, kv_heads);
     const std::string raw8 = kernels::attention::pf_flash_attn_kv8_raw_variant(q_heads, kv_heads);
     const std::string scored = kernels::attention::pf_flash_attn_kv8_raw_pair_i8s_variant(q_heads, kv_heads);
@@ -472,11 +475,12 @@ struct Step {
   auto launch() {
     return [this](l0::Kernel& k, uint32_t x, uint32_t y) { list.launch(k, x, y); };
   }
-  // A launch as a recorder writes it out.
+  // A launch as a recorder writes it out; `lanes` 0: the work-group the binary requires.
   void by_hand(const std::string& binary, const char* entry, uint32_t lanes, uint32_t x, uint32_t y,
                std::initializer_list<const void*> args) {
     l0::Kernel& k = find(binary, entry);
-    k.group_size(lanes);
+    if (lanes) k.group_size(lanes);
+    else k.own_group_size();
     uint32_t i = 0;
     for (const void* p : args) k.arg_ptr(i++, p);
     list.launch(k, x, y);
@@ -551,6 +555,55 @@ struct Step {
             });
     }
   }
+
+  void walks() {
+    constexpr uint32_t kHeads = 12, kRuns = 3, kRows = 7;
+    const mqb::blocks::DeltaProduct g{.heads = kHeads, .keys = 128, .values = 64, .updates = 3};
+    const std::string whole = "delta_product_H12_KD128_VD64_U3";
+    void *words = room.at(0), *runs = room.at(1 << 20), *path = room.at(2 << 20), *y = room.at(3 << 20), *weights = room.at(4 << 20);
+    void *out = room.at(5 << 20), *to = room.at(6 << 20), *gates = room.at(7 << 20);
+    const mqb::blocks::DeltaProduct::Rows r{room.at(8 << 20), room.at(9 << 20), room.at(10 << 20)};
+    const mqb::blocks::DeltaProduct::Memory m{room.at(11 << 20), room.at(12 << 20)};
+    const auto file = [&](uint32_t rows) {
+      return std::filesystem::path(::kernels::kernel_dir()) / (whole + "_R" + std::to_string(rows) + ".bin");
+    };
+    // value rows a work-group takes: the whole head's 64, then of a binary made here, which goes again
+    for (const uint32_t rows : {64u, 32u, 16u, 8u, 4u}) {
+      for (const uint32_t other : {32u, 16u, 8u, 4u}) std::filesystem::remove(file(other));
+      if (rows != 64) ze_null::make_binary(file(rows));
+      const std::string walk = rows == 64 ? whole : whole + "_R" + std::to_string(rows);
+      const uint32_t pieces = 64 / rows;
+      check("a delta net's launches, " + std::to_string(pieces) + " pieces a head",
+            [&] {
+              g.rows(kernel(), launch(), kRows, words, y, gates, weights, m, r);
+              g.walk(kernel(), launch(), kRuns, words, runs, nullptr, m, r, out);
+              g.keep(kernel(), launch(), kRuns, words, runs, nullptr, m, r);
+              g.gate(kernel(), launch(), kRows, out, y, weights, to);
+              g.walk(kernel(), launch(), kRuns, words, runs, path, m, r, nullptr);
+            },
+            [&] {
+              by_hand(whole, "delta_product_rows", 128, kHeads, kRows, {words, y, gates, weights, m.kept, r.raw, r.mixed, r.gates});
+              by_hand(walk, "delta_product_scan", 256 / pieces, kHeads * pieces, kRuns, {words, runs, nullptr, r.mixed, r.gates, m.state, out});
+              by_hand(whole, "delta_product_tail", 256, (g.channels() + 255) / 256, kRuns, {words, runs, nullptr, r.raw, m.kept});
+              by_hand(whole, "delta_product_out", 64, kHeads, kRows, {out, y, weights, to});
+              by_hand(walk, "delta_product_scan", 256 / pieces, kHeads * pieces, kRuns, {words, runs, path, r.mixed, r.gates, m.state, nullptr});
+            });
+      std::filesystem::remove(file(rows));
+    }
+    const std::string blocks = "delta_product_blocks_H12_KD128_VD64_U3_C16";
+    const mqb::blocks::DeltaProduct::Blocks b{16, 5, room.at(13 << 20), room.at(14 << 20)};
+    void* const spans = room.at(15 << 20);
+    CHECK(g.blocks_binary(16) == blocks && g.made_bytes(5, 16) == size_t(5) * kHeads * 3072 * 4 && g.made_bytes(0, 0) == 0);
+    check("a prompt's blocks through a delta net's state",
+          [&] {
+            g.prepare(kernel(), launch(), b, r);
+            g.walk_blocks(kernel(), launch(), kRuns, runs, spans, b, m, r, out);
+          },
+          [&] {
+            by_hand(blocks, "delta_product_blocks", 0, kHeads, b.n, {b.table, r.mixed, r.gates, b.made});
+            by_hand(blocks, "delta_product_walk", 0, 4 * kHeads, kRuns, {runs, spans, b.table, r.mixed, r.gates, b.made, m.state, out});
+          });
+  }
 };
 }  // namespace
 
@@ -560,6 +613,7 @@ int main() {
   ze_null::make_binaries();
   l0::Context ctx(0);
   Step{ctx}.all();
+  Step{ctx}.walks();
   {
     Prompt one{ctx, model::qwen38()};
     one.all("one card");

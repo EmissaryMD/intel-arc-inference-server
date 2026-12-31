@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/bf16.h"
+#include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/loader/filled.h"
 
 namespace model::mistral5 {
@@ -34,6 +35,11 @@ using DraftLine = mqb::loader::Line<DraftWeights, Of>;
 using ModelLine = mqb::loader::Line<Weights, Of>;
 
 constexpr Way kBf16[] = {{.in = Encoding::Plain, .out = Form::Bf16Tiles}};
+// The gated delta's products: bf16 as released, or int4 in groups of 64. Its few gates are read as the bf16 values their
+// int4 stands for.
+constexpr Way kDeltaWays[] = {{.in = Encoding::Plain, .out = Form::Bf16Tiles}, {.in = Encoding::Gptq, .out = Form::Tiles, .hadamard = true}};
+constexpr Way kGateWays[] = {{.in = Encoding::Plain, .out = Form::Bf16Tiles},
+                             {.in = Encoding::Gptq, .out = Form::Bf16Tiles, .making = Making::Bf16OfInt4, .hadamard = true}};
 constexpr Way kFp8[] = {{.in = Encoding::Qscale, .out = Form::FpTiles, .making = Making::RtnE4m3, .fp = ExpertFpFormat::Mxfp8}};
 constexpr Way kExperts[] = {{.in = Encoding::ExpertFp, .out = Form::FpTiles, .fp = ExpertFpFormat::Mxfp4}};
 constexpr Way kWiden[] = {{.in = Encoding::Plain, .out = Form::F32, .making = Making::Widen}};
@@ -166,12 +172,12 @@ constexpr std::array kRouted = part_of<kAlike.size() - 2, 2>(kAlike);
 
 constexpr std::array kOwn = std::to_array<BlockLine>({
     {.to = &BlockWeights::mix, .bytes_of = mix_bytes, .made = mix, .reads = scalar_names},
-    {.to = &BlockWeights::delta_in, .from = name(kBlock, "attention.wq|wk|wv|wo_gate"), .ways = kBf16, .split = Split::Outputs,
+    {.to = &BlockWeights::delta_in, .from = name(kBlock, "attention.wq|wk|wv|wo_gate"), .ways = kDeltaWays, .split = Split::Outputs,
      .dims = [](const Of& o) { return Sizes{.K = o.d->hidden, .N = {o.d->delta.q_n(), o.d->delta.k_n(), o.d->delta.v_n(), o.d->delta.gate_n()}}; },
      .when = kDelta},
-    {.to = &BlockWeights::delta_gates, .from = name(kBlock, "attention.w_decay|w_beta"), .ways = kBf16, .split = Split::Outputs,
+    {.to = &BlockWeights::delta_gates, .from = name(kBlock, "attention.w_decay|w_beta"), .ways = kGateWays, .split = Split::Outputs,
      .dims = [](const Of& o) { return Sizes{.K = o.d->hidden, .N = {o.d->delta.heads, o.d->delta.heads * o.d->delta.updates}}; }, .when = kDelta},
-    {.to = &BlockWeights::delta_out, .from = name(kBlock, "attention.wo"), .ways = kBf16, .split = Split::Inputs,
+    {.to = &BlockWeights::delta_out, .from = name(kBlock, "attention.wo"), .ways = kDeltaWays, .split = Split::Inputs,
      .dims = [](const Of& o) { return Sizes{.K = o.d->delta.gate_n(), .N = {o.d->hidden}}; }, .when = kDelta},
     // DeltaSmall's order
     {.to = &BlockWeights::delta_small, .from = name(kBlock, "attention.q_conv1d|k_conv1d|v_conv1d"), .ways = kWiden, .split = Split::Outputs,
@@ -266,13 +272,13 @@ mqb::loader::Table table_of(Weights& w, const Mistral5Desc& d, bool draft, const
   for (uint32_t b = 0; b < d.blocks.size(); ++b) {
     of.block = b;
     const Block& block = d.blocks[b];
-    of.sparse_here = block.mixer == Mixer::Sparse && sparse_card(block.mixer_at, at.cards) == at.rank;
+    of.sparse_here = block.mixer == Mixer::Sparse && mqb::fiber::UbersMeerFiber::layer_card(block.mixer_at, at.cards) == at.rank;
     if (block.mixer == Mixer::Sparse && !of.sparse_here) t.skip(std::format("blocks.{}.attention.*", b), "a sparse attention, on the other card");
     t.add(w.blocks[b], kCommon, of, b);
     t.add(w.blocks[b], kOwn, of, b);
     t.add(w.blocks[b], kRouted, of, block.feed_at, &residence);
   }
-  if (draft && at.rank + 1 == at.cards) {
+  if (draft && at.rank == mqb::fiber::UbersMeerFiber::drafter_card(at.cards)) {
     w.draft = std::make_unique<DraftWeights>();
     // a sparse attention with experts, which the block of that shape stands for
     for (of.block = 0; of.b().mixer != Mixer::Sparse || of.b().feed != Feed::Experts;) ++of.block;

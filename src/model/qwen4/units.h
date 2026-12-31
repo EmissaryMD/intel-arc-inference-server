@@ -11,7 +11,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 #include "l0/memory.h"
@@ -23,14 +22,12 @@
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/int8.h"
 #include "mqb/prefill/kernels.h"
+#include "mqb/prefill/state_images.h"
 #include "mqb/prefill/units.h"
 
 namespace model::qwen4 {
 
-// The chunks in flight: the lanes of the settings' exchange, one on one card.
-uint32_t lanes_of(const Model& m);
-// The images of a state that wait to be stored at once, and as many again that a save may still read.
-inline constexpr uint32_t kImages = 4;
+using mqb::prefill::kImages, mqb::prefill::state_images;   // of a call's snapshot points (Copy::images)
 // The most parts of a chunk: a request's rows, and one more behind each snapshot point.
 constexpr uint32_t parts_of(uint32_t requests) { return requests + kImages; }
 mqb::prefill::Room room_of(const Model& m, uint32_t prompt_rows);
@@ -49,24 +46,21 @@ class Units final : public mqb::prefill::PromptUnits {
   void* buffer(uint32_t lane, uint32_t buffer) const override;
 
   void begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::Run> runs) override;
-  std::shared_ptr<void> expect(std::span<const uint32_t> prompt, uint32_t from, uint32_t rows) override;
+  mqb::prefill::HostSource* host_rows() override;
   std::vector<mqb::prefill::Unit> units(const mqb::prefill::Chunk& chunk) const override;
+  uint32_t copies_ahead(const mqb::prefill::Plan& plan, uint32_t walk) const override;
   bool unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) override;
   bool tails(const mqb::prefill::Plan& plan, uint32_t walk) const override;
   void tail(const mqb::prefill::Chunk& chunk, At& at) override;
-  void recorded(const mqb::prefill::Chunk& chunk) override;
   Staged staged(const mqb::prefill::Chunk& chunk, const mqb::prefill::Part& part) const override;
-  Image image(const mqb::prefill::Chunk& chunk) const override;
-  void landed(const mqb::prefill::Chunk& chunk) override;
+  Image image(const mqb::prefill::Chunk& chunk) const override { return images_.image(chunk); }   // every card's part of it
   void walked(const mqb::prefill::Plan& plan, uint32_t walk, uint32_t ran) override;
   void end(const mqb::prefill::Plan& plan, std::span<const uint32_t> rows) override;
   void dropped() override;
   void head(uint32_t request) override;
 
-  // Request `request` begins anew: no prompt of it goes on.
-  void left(uint32_t request);
   // The image of request `r`'s state at `pos`, or null: the request stands there.
-  const uint8_t* image_of(uint32_t r, uint32_t pos) const;
+  const uint8_t* image_of(uint32_t r, uint32_t pos) const { return images_.of(r, pos); }
   size_t bytes() const;
   bool int8_mixers() const { return int8_ != nullptr; }   // the int8 pass's state of the four mixer linears is here
 
@@ -80,7 +74,7 @@ class Units final : public mqb::prefill::PromptUnits {
   // A chunk in flight, which its walk points into until the lane's next chunk.
   struct Lane {
     Q4Lane own;
-    mqb::experts::View ring;
+    std::optional<mqb::experts::View> ring;   // the experts copied to the card ahead of its layers
     std::vector<Q4PfRun> runs;
     std::vector<ChunkUnit> units;   // several cards
     std::optional<Q4ChunkWalk> walk;
@@ -93,11 +87,6 @@ class Units final : public mqb::prefill::PromptUnits {
     const uint8_t* dev;
     size_t at, bytes;
   };
-  struct Snap {
-    uint32_t part = 0, request = 0, pos = 0;   // the plan's part that ends there
-    uint32_t image = 0;                        // its place among the 2 x kImages
-    std::vector<StateCopy> copies;
-  };
   struct Head {
     uint32_t end = 0;        // the position behind the prompt
     bool int8_sums = false;  // the form its last chunk's sums crossed in
@@ -107,20 +96,9 @@ class Units final : public mqb::prefill::PromptUnits {
   uint32_t part0(const mqb::prefill::Chunk& c) const { return uint32_t(c.parts.data() - plan_->parts.data()); }
   ChunkShape shape(const mqb::prefill::Chunk& chunk) const;
   void open(const mqb::prefill::Chunk& c);
-  bool reads_ahead(const mqb::prefill::Walk& w) const;
-  bool ahead_ = true;   // the call's: some expert lies in host memory
   void bind_lane(uint32_t lane);
   std::vector<StateCopy> copies_of(uint32_t request, uint32_t pos);
-  uint8_t* image_at(uint32_t i) const;
-  // The one other card of the two: a rotated layer's whole form writes into its box.
-  uint32_t peer() const {
-    if (cards_ != kTpCards)
-      throw std::logic_error("Qwen4: a rotated layer's words cross between two cards");
-    return 1 - rank_;
-  }
   void lend();
-  // The scratch to the host's experts, unless a prompt goes on: its next call would take the scratch back at once.
-  void give_scratch();
 
   Card& card_;
   const uint32_t cards_, rank_, lanes_, rows_;
@@ -139,14 +117,11 @@ class Units final : public mqb::prefill::PromptUnits {
   const mqb::prefill::Plan* plan_ = nullptr;
   std::span<const mqb::prefill::Run> runs_;
   Q4PromptCard walks_;   // what every walk of the call is recorded with
-  mqb::prefill::HostStage ids_, words_;      // each chunk's ids; its Controls
-  std::vector<std::unique_ptr<qwen_vision::RowStage>> pictures_;   // [2 x lanes] a chunk's rotary positions and image rows
-  std::vector<uint32_t> chunk_ids_;         // [chunk]: its first id in ids_
-  std::vector<Snap> snaps_;                 // in the order of the parts
-  uint32_t image_set_ = 0;                  // the set of images the next snapshots take
-  uint32_t set_before_ = 0;                 // ... before the call
+  mqb::prefill::HostStage words_;            // each chunk's Controls
+  std::vector<std::unique_ptr<qwen_vision::RowStage>> pictures_;   // [2 x lanes] a chunk's rotary positions
+  mqb::prefill::StateImages images_;
+  std::vector<std::vector<StateCopy>> copies_;   // [the images' points]
   mqb::prefill::Ends<Head> heads_;
-  std::vector<bool> goes_on_;               // [request]: its prompt has rows left for a later call
 };
 
 }  // namespace model::qwen4

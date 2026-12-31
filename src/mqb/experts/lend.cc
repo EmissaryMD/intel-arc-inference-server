@@ -308,20 +308,25 @@ bool Lend::holds_all(uint32_t walk) const {
       if (const size_t row = size_t(i) * 2 * E_ + e; at[left][row] == host_[row] && !tier_->resident(i, e)) return false;
   return true;
 }
-bool Lend::reclaim(bool staged, uint32_t walk) {
+uint32_t Lend::left(bool staged, uint32_t walk) const {
   // the most a prefill of this kind leaves lent
   const uint32_t cap = most_left(staged, walk);
-  uint32_t level = std::min(level_, cap);
+  if (filling_ && cap > level_) {
+    // the copies are placed by class, highest first: the ones level `cap` holds are in place once the fill passed them
+    size_t need = 0;
+    while (need < copies.size() && copies[need].cls >= 4 - cap) ++need;
+    if (need > 0 && next_ >= need) return cap;
+  }
+  return std::min(level_, cap);
+}
+bool Lend::reclaim(bool staged, uint32_t walk) {
+  const uint32_t level = left(staged, walk);
   bool landed = false;   // the table holds a fill's landed batches past its level
   if (filling_) {   // the batches in flight land first: the table holds the fill's first level and its landed batches
     ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
     landed = pub_ > 0;
     filling_ = false;
     inflight_ = 0;
-    // the copies are placed by class, highest first: the ones level `cap` holds are in place once the fill passed them
-    size_t need = 0;
-    while (need < copies.size() && copies[need].cls >= 4 - cap) ++need;
-    if (cap > level_ && need > 0 && next_ >= need) level = cap;
   }
   if (level == level_ && !landed) return false;
   set_level(level);

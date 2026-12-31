@@ -32,6 +32,7 @@
 #include "model/d1/lfm3.h"
 #include "model/d1/weights.h"
 #include "model/reader_card.h"
+#include "mqb/blocks/buffers.h"
 #include "mqb/media_tower/media.h"
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/kernels.h"
@@ -44,23 +45,30 @@ inline constexpr uint32_t kRunRows = 65536;    // a run's most rows, and a chunk
 // The rows of a full layer each row of a run sees past the state: [first, end) of its set. `sets`: mqb::prefill::Run::sets.
 std::vector<uint32_t> set_spans(std::span<const int32_t> sets, uint32_t rows);
 
+// The card's scratch (mqb/blocks/buffers.h), a chunk's rows.
+template <class T>
+struct RowsOf {
+  T ids{}, resid{}, x{}, part{}, y{}, h{}, aq{}, k{}, v{}, gate{}, span{};
+  T seg{};                    // the row table of several runs
+  T sumsq{};
+  T xq{}, xs{}, sk{};         // the int8 pass: a linear's rotated rows, their scales, the split-K slices
+  T head_idx{};               // a batch's head rows, then the ids it asks, each once
+  T head_x{}, head_w{};       // the hidden rows of the first, the embedding rows of the others
+  T logits{};
+};
+RowsOf<size_t> rows_of(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows);
+
 class Card final : public ReaderCard, private mqb::prefill::PromptUnits {
  public:
   // `rows`: a run's and a chunk's most; the scratch is made for them.
-  Card(l0::Context& ctx, const std::string& snapshot, bool int8_pass, uint32_t rows, uint32_t requests);
+  Card(l0::Context& ctx, const std::string& snapshot, bool int8_pass, uint32_t rows);
   ~Card() override;
   // What it takes, before anything is loaded: memory()'s sums, byte for byte.
   static Memory plan(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows);
   static constexpr std::string_view kInt8Linears = "linears";   // FamilyInfo::int8_products
-  static std::vector<std::string_view> int8_of(bool int8_pass) {
-    return int8_pass ? std::vector{kInt8Linears} : std::vector<std::string_view>{};
-  }
 
   mqb::prefill::PromptUnits& prompt_units(const PromptLists& prompt) override;
-  void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override { files_.at(request) = std::move(rows); }
-  Memory memory() const override {
-    return {.weights = weight_bytes_, .scratch = scratch_bytes_, .int8 = int8_of(w8a8_)};
-  }
+  Memory memory() const override;
 
  private:
   struct Lin;
@@ -74,7 +82,7 @@ class Card final : public ReaderCard, private mqb::prefill::PromptUnits {
   void dropped() override;
   void head(uint32_t request) override;
 
-  void linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool silu, bool b16 = false);
+  void linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool gated, bool b16 = false);
   const void* signs(uint32_t Kq) const;
   template <class T>
   T* stage(size_t n);   // host memory until the call has ended
@@ -88,12 +96,8 @@ class Card final : public ReaderCard, private mqb::prefill::PromptUnits {
   Weights w_;
   std::vector<Layer> layers_;   // the linears of w_ as their launches read them
   std::unique_ptr<l0::Mem> ctrl_;
-  size_t weight_bytes_ = 0, scratch_bytes_ = 0;
-  // a chunk's rows. sk_: the int8 pass's split-K slices; seg_: the row table of several runs; head_idx_: a batch's head
-  // rows, then the ids it asks, each once; head_w_: their embedding rows
-  std::unique_ptr<l0::Mem> ids_, resid_, x_, part_, y_, h_, aq_, k_, v_, gate_, span_, sumsq_r_, xq_, xs_, sk_, seg_,
-      head_x_, logits_, head_idx_, head_w_;
-  std::vector<std::shared_ptr<const mqb::media_tower::Placed>> files_;   // by request
+  size_t weight_bytes_ = 0;
+  RowsOf<mqb::blocks::Buffer> b_;
   // the call's: its runs, its host memory, and the heads whose logits end() rounds
   std::span<const mqb::prefill::Run> runs_{};
   std::vector<std::unique_ptr<l0::Mem>> host_;

@@ -114,7 +114,7 @@ inline constexpr size_t seqs_table_words(uint32_t M, uint32_t slots) { return si
 // Writes the table at `t` (seqs_table_words(M, slots) words): per row its block z or 0xFFFFFFFF, then per block row0,
 // rows, pos, K, anchor, the temperature's bits, seed lo, seed hi (a block with no run: zeros, which the kernels read as
 // "no rows this pass"). Throws std::invalid_argument on a block outside the list, a block twice, two blocks on one
-// row, or a block across an 8-row edge.
+// row, or a block across an 8-row edge (one of more than 8 rows starts at an edge).
 void fill_seqs_table(uint32_t* t, uint32_t M, uint32_t slots, std::span<const SeqsBlock> blocks);
 
 // One request's committed rows in the rows projection (DFlashBuffers::proj_seqs, drafter_prep_context_store's SEQS form): block z

@@ -27,12 +27,24 @@ std::vector<ListWords> DraftHead::words(const mqb::speculation::StepList& list) 
 }
 
 // (the kernels are the card's, which outlives every list)
-std::shared_ptr<void> DraftHead::record(const mqb::speculation::StepList& list, l0::CmdList& into) {
-  Share& c = card_.share();
-  const DraftRoom room{.words = words_.card, .best = best_.card,
-                       .hidden = c.s.draft_here() ? memory_.as<std::byte>() + hidden_at(c.s) : nullptr};
-  record_draft(c, room, list.rows, list.step, card_.event(0), into);
+DraftRoom DraftHead::room() const {
+  const Dims& s = card_.share().s;
+  return {.words = words_.card, .best = best_.card, .hidden = s.draft_here() ? memory_.as<std::byte>() + hidden_at(s) : nullptr};
+}
+std::shared_ptr<void> DraftHead::layer(const mqb::speculation::StepList& list, l0::CmdList& into) {
+  record_draft_layer(card_.share(), room(), list.rows, list.step, into);
   return nullptr;
+}
+std::shared_ptr<void> DraftHead::head(const mqb::speculation::StepList& list, l0::CmdList& into) {
+  record_draft_head(card_.share(), room(), list.rows, into);
+  return nullptr;
+}
+DraftHead::Handed DraftHead::handed(const mqb::speculation::StepList& list) const {
+  const Share& c = card_.share();
+  if (c.s.at.cards == 1) return {};
+  const CardSeat::Landing& l = c.landings.at(Crossings::kDraft);
+  return {.rows = at(c.step.mixer_in), .bytes = size_t(list.rows) * c.s.d.hidden * kBf16, .out = l.out, .in = l.in.back(),
+          .event = card_.event(0)};
 }
 
 // A row reads the hidden row in front of its id, and its K and V are that position's: one behind the id's.
@@ -72,6 +84,10 @@ mqb::speculation::Embedding embedding_of(const Mistral5Desc& d, const void* embe
 mqb::speculation::Head head_of(const Dims& s, const void* head, const void* scales) {
   return {.exact = {.data = head, .scales = scales, .K = s.d.hidden, .N = s.vocab(), .bits = 8},
           .first = s.at.rank * s.vocab(), .rows = s.vocab(), .vocab = s.d.vocab, .vocab_used = s.d.vocab};
+}
+const void* Tapped::step_taps(const ListKey& list) const {
+  const ListRole role = card_.lists()[list.list].role;
+  return role == ListRole::Step || role == ListRole::Tree ? card_.share().taps.at() : nullptr;
 }
 mqb::speculation::Embedding Tapped::embedding() const { return embedding_of(card_.share().s.d, card_.share().embed); }
 mqb::speculation::Head Tapped::head() const {

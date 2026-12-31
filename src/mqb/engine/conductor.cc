@@ -258,7 +258,7 @@ void Conductor::join(std::span<Candidates> h, std::vector<uint32_t>& ids, const 
         for (uint32_t r = 0; r < cards(); ++r) {
           if (h[r].takes) continue;
           for (uint32_t c = 0; c < W; ++c) {
-            Joined x{h[r].ids[at + c], h[r].with ? h[r].with[at + c] : 0, r, 0.0f};
+            Joined x{h[r].ids[at + c] + h[r].first, h[r].with ? h[r].with[at + c] : 0, r, 0.0f};
             std::memcpy(&x.v, &h[r].values[at + c], 4);
             best.push_back(x);
           }
@@ -650,7 +650,7 @@ void Conductor::save_kv(uint32_t request, uint32_t begin, uint32_t end, void* ho
 void Conductor::load_kv(uint32_t request, uint32_t begin, uint32_t end, const void* host) {
   settled_.clear();
   idle();
-  pool_->need(request, end, begin, begin, "mqb", "a restore");
+  pool_->need(request, end, cards_[0]->engine->kv_front(request, begin), begin, "mqb", "a restore");
   pool_->wrote(request, end);
   pieces_.clear();
   for (auto& c : cards_) c->engine->kv_pieces(request, begin, end, true, pieces_);

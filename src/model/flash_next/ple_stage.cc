@@ -181,12 +181,6 @@ Q4PleChunks::~Q4PleChunks() {
 }
 
 size_t Q4PleChunks::start(Q4PleStage& stage, uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst,
-                          l0::SyncEventPool& ev, uint32_t at) {
-  ev.host_reset(at);
-  return start(stage, base, ids, pos, C, dst, [&ev, at] { ev.host_signal(at); });
-}
-
-size_t Q4PleChunks::start(Q4PleStage& stage, uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst,
                           std::function<void()> signal) {
   size_t k;
   {

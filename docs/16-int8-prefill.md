@@ -20,7 +20,7 @@ Prompts of 4k and 32k ids read this much faster than with the bf16 pass:
 | Qwen4-35B-A3B | 16 to 21 % | 14 to 15 % |
 | Qwen3.8-Flash-Next | - | 20 to 27 % |
 | Inkling 2 Mini | 3 to 6 % | 26 to 34 % |
-| Muse Glimmer 1.5 | 62 to 76 % | 56 to 72 % |
+| Muse Glimmer 1.5 | 61 to 75 % | 56 to 72 % |
 
 The gain is largest on Qwen3.8-27B and Muse Glimmer 1.5, whose dense layers are most of their prompt pass. [benchmarks.md](benchmarks.md#the-prompt-pass)
 lists both passes for every model at 4k and 32k.
@@ -107,7 +107,8 @@ stay bit-identical. The other models exchange bf16.
   ([19-reproducibility.md](19-reproducibility.md)).
 - The pass needs memory for the rotated weights, so `--max-len auto` can give a shorter context than the bf16 pass with
   the int8 cache ([Qwen3.8-27B](17-running-models.md#qwen38-27b)).
-- d1-2B runs the bf16 pass only.
+- d1-2B and Mistral 5 Nano run the bf16 pass only. With the option Mistral 5 Nano does not start:
+  `Mistral 5 Nano does not run with --prefill-backend l0-int8; use l0, the default`
 - `POST /v1/control/reconfigure` cannot switch the pass; it needs a restart.
 
 Speculative decoding, the prefix cache, images, several requests and `tp` work with either pass.

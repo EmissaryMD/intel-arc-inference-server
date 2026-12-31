@@ -11,6 +11,7 @@
 #include <numeric>
 #include <set>
 
+#include "mqb/chat/text.h"
 #include "mqb/media_tower/audio/decode.h"
 #include "mqb/media_tower/audio/log_mel.h"
 #include "mqb/media_tower/audio/resample.h"
@@ -19,6 +20,7 @@
 namespace model::d1 {
 
 using json = nlohmann::ordered_json;
+using mqb::chat::truthy;
 
 namespace {
 
@@ -181,14 +183,6 @@ std::string py_repr(const json& v) {
     first = false;
   }
   return out + (v.is_array() ? "]" : "}");
-}
-
-bool truthy(const json& v) {
-  if (v.is_null()) return false;
-  if (v.is_boolean()) return v.get<bool>();
-  if (v.is_number()) return v.get<double>() != 0;
-  if (v.is_string()) return !v.get_ref<const std::string&>().empty();
-  return !v.empty();   // arrays, objects
 }
 
 std::string fmt_g(double v) {   // format(v, "g")

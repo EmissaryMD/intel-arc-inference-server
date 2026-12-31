@@ -45,9 +45,9 @@ std::string best_variant(const Shape& d) {
 
 static mqb::blocks::BestIds best_ids(const Shape& d) { return {best_variant(d), head_rows_of(d), mqb::blocks::kTopLogits}; }
 
-bool holds_coarse(const Shape& d) { return d.cards == 1 && d.pending(); }
+bool holds_coarse(const Shape& d) { return kQwen38.short_head_on(d.cards) && d.pending(); }
 
-Lists lists_for(const Shape& d, uint32_t draft_most, bool coarse) {
+Lists lists_for(const Shape& d, const CopyAsk& ask, bool coarse) {
   ListsAsk a;
   a.card = d.card;
   a.cards = d.cards;
@@ -56,9 +56,11 @@ Lists lists_for(const Shape& d, uint32_t draft_most, bool coarse) {
   a.kv = d.kv;
   a.step_head = d.step_head;
   a.taps = !d.taps.empty();
-  a.draft_most = draft_most;
+  a.draft_most = ask.draft_most;
+  a.most = ask.step_rows;
   a.trees = d.trees;
   a.one_form = d.one_form;
+  a.deterministic = ask.deterministic;
   a.coarse = coarse;
   a.built = mqb::blocks::KernelSet::built;
   a.mover = mqb::blocks::RowMover::built();
@@ -89,7 +91,7 @@ FamilyCard::Memory memory_of(const Shape& d, const Lists& lists, size_t weights)
   const ModelDesc& c = *d.card;
   FamilyCard::Memory m;
   m.weights = weights;
-  if (d.pass == mqb::prefill::PrefillBackend::L0Int8) m.int8.push_back(kInt8Linears);
+  if (d.pass == mqb::prefill::Pass::L0Int8) m.int8.push_back(kInt8Linears);
   const size_t R = d.requests;
   const model::q38::PersistentSizes p = model::q38::PersistentDims::sizes(d.kv_rows(), c, d.kv);
   m.kv = p.kv_k + p.kv_v + R * d.table_pages() * 4;
@@ -509,11 +511,6 @@ size_t Card::state_bytes() const {
   return s_.shape.cards * (s_.gdn_bytes() + s_.ring_bytes()) + (s_.shape.step_head ? s_.shape.hidden_row() : 0);
 }
 
-size_t Card::kv_row_bytes() const {
-  const size_t layers = s_.shape.card->fa_layers;
-  return 2 * (s_.shape.cards * s_.kept.kv_lay.pos_bytes() * layers + (s_.head ? s_.head->kv_lay.pos_bytes() : 0));
-}
-
 uint64_t Card::kv_key() const { return 1 + uint64_t(s_.shape.kv == KvCache::Int8) + 2 * uint64_t(s_.shape.step_head); }
 
 void Card::state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot, std::vector<mqb::mnemosyne::CopyPiece>& out) {
@@ -535,15 +532,6 @@ std::vector<mqb::speculation::CardRows> Card::kv_tensors() const {
   model::q38::pieces::KvMemory head;
   if (s_.head) head = {s_.head->kv_k.as<uint8_t>(), s_.head->kv_v.as<uint8_t>(), &s_.head->kv_lay};
   return model::q38::pieces::kv_tensors({s_.kept.kv_k.as<uint8_t>(), s_.kept.kv_v.as<uint8_t>(), &s_.kept.kv_lay}, head);
-}
-
-void Card::kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                     std::vector<mqb::mnemosyne::CopyPiece>& out) {
-  mqb::speculation::kv_pieces({s_.shape.rank, s_.shape.cards}, kv_tensors(), begin, end, pages, load, out);
-}
-
-void Card::page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) {
-  mqb::speculation::page_pieces({s_.shape.rank, s_.shape.cards}, kv_tensors(), page, rows, out);
 }
 
 }  // namespace model::q38

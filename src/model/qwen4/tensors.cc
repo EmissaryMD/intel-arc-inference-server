@@ -8,6 +8,7 @@
 
 #include "common/bf16.h"
 #include "common/exp_torch.h"
+#include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/loader/filled.h"
 #include "mqb/loader/makings/rope.h"
 
@@ -246,7 +247,7 @@ mqb::loader::Table table_of(Q4DevicePart& part, const Qwen4ExpDesc& d, const Tab
     t.add(layer, experts, of, l, d.dense() ? nullptr : &residence);
   }
   t.add(part, kPart, of);
-  const bool head = ask.head && at.rank + 1 == at.cards;
+  const bool head = ask.head && at.rank == mqb::fiber::UbersMeerFiber::drafter_card(at.cards);
   if (head) {
     part.mtp = std::make_unique<Q4Layer>();
     of.qsa = true;

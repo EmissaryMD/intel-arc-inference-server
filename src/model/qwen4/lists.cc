@@ -1,7 +1,7 @@
 #include "model/qwen4/lists.h"
 
 #include <algorithm>
-#include <array>
+#include <utility>
 
 #include "kernels/attention/kernels.h"
 #include "kernels/cards/kernels.h"
@@ -13,17 +13,11 @@
 #include "kernels/residual/kernels.h"
 #include "kernels/shapes.h"
 #include "kernels/sparse_attention/kernels.h"
-#include "model/deals.h"
 #include "model/qwen4/sizes.h"
+#include "mqb/berghain/lists.h"
+#include "mqb/experts/settings.h"
 
 namespace model::qwen4 {
-namespace {
-
-// The deals with 8 rows among them (the others: model/deals.h).
-constexpr std::array<uint8_t, 2> kEights{8, 8};
-constexpr std::array<std::array<uint8_t, 3>, 3> kOneEight{{{8, 4, 4}, {4, 8, 4}, {4, 4, 8}}};
-}  // namespace
-
 uint32_t Lists::first(const ListKey& key, uint32_t place) const {
   uint32_t r = 0;
   for (uint32_t p = 0; p < place; ++p) r += width(key, p);
@@ -77,150 +71,113 @@ bool tree_built(const Qwen4ExpDesc& d, const ListsAsk& ask, uint32_t M, std::spa
 }  // namespace
 
 Lists lists_of(const Qwen4ExpDesc& d, const ListsAsk& ask) {
+  using Group = mqb::berghain::ListGroup;
+  using mqb::berghain::rows_from;
   const kernels::ShapeSet& sh = kernels::shapes(d);
-  const bool two = ask.cards > 1;
-  Lists t;
-  const auto add = [&](ListRow row, ListForm form) {
-    t.rows.push_back(row);
-    t.forms.push_back(form);
-    if (form.stage && std::ranges::find(t.stages, form.stage) == t.stages.end()) t.stages.push_back(form.stage);
-    return uint32_t(t.rows.size() - 1);
+  const bool two = ask.cards > 1, moe = kernels::is_set(sh, kernels::kQwen4Moe);
+  std::vector<Group> groups;
+  const auto of = [&](Form form, Group g) {
+    g.form = uint8_t(form);
+    groups.push_back(std::move(g));
   };
-  const uint32_t variants = ask.host_experts ? 2 : 1;
-  const bool paged = pages_of(ask.requests) == Pages::Table;
 
-  // One request's own lists: one place, all its rows, so that the pages reach the rows that repeat its last draft.
-  if (ask.head)
-    add({.rows = 1, .deal = one_place(1), .upto = 1, .variants = variants, .grouped = true, .paged = paged}, {Form::First, 1});
-  const uint32_t from = ask.head ? 1 : 0;
-  for (uint32_t M = 1; M <= std::min(ask.draft_most, kMaxDraft) + 1; ++M) {
-    add({.rows = M, .deal = one_place(M), .from = from, .variants = variants, .grouped = true, .paged = paged}, {Form::Rows, M});
-    t.deepest = M;
+  // --- one request: one place, all its rows, so that the pages reach the rows that repeat its last draft ---
+  Group own{.padded = true, .in_order = true, .grouped_from = 1, .start_upto = Group::kNever};
+  // a second one that hands experts off to the CPU
+  const auto variants = [&](const Group& g) { return ask.host_experts && std::ranges::all_of(g.rows, mqb::experts::host_takes) ? 2u : 1u; };
+  if (ask.head) {
+    Group first = own;
+    first.rows = {1}, first.upto = 1, first.variants = variants(first);
+    of(Form::First, std::move(first));
+    own.from = 1;
   }
-  bool wide = false;
-  const auto wide_list = [&](uint32_t M) {
-    add({.rows = M, .deal = one_place(M), .from = from, .exact = false, .variants = variants, .grouped = true, .paged = paged},
-        {Form::Wide, M});
-    t.deepest = M;
-    wide = true;
+  const auto rows_of = [&](Form form, std::vector<uint32_t> rows, bool drafts_only, ListRole role = ListRole::Step) {
+    Group g = own;
+    g.role = role, g.rows = std::move(rows), g.drafts_only = drafts_only, g.exact = form == Form::Rows, g.variants = variants(g);
+    of(form, std::move(g));
   };
-  const bool rows8 =
-      !ask.deterministic && !d.dense() &&
-      ask.built(two ? kernels::cards::tp_wide_moe_cross_variant(0, kDfRows, sh)
-                    : kernels::residual::hc_combine_norm_variant(kDfRows, kernels::residual::HcSrc::Embed, 0, true, sh));
-  const bool eight = rows8 && ask.draft_most > kMaxDraft;   // a request drafts for 8 rows
-  for (uint32_t M = kVerifyRows + 1; eight && M <= std::min(ask.draft_most + 1, kDfRows); ++M) wide_list(M);
-  // A looked-up run beside the head. Not at Qwen4-35B-A3B's widths on two cards: its experts' kernel spills more than any
-  // of the prompt pass, and a long prompt behind it is not run on cards with the driver's spill buffer reserved at load.
-  if (ask.head && !ask.deterministic && !d.dense() && !(two && kernels::is_set(sh, kernels::kQwen4Moe)) &&
-      ask.built(two ? kernels::cards::tp_wide_moe_cross_variant(0, kWideRows,
-          sh) : kernels::sparse_attention::wide_qsa_variant(kWideRows, sh)))
-    wide_list(kWideRows);
+  rows_of(Form::Rows, rows_from(1, kVerifyRows), true);
+  const auto wide_built = [&](uint32_t rows) {
+    return ask.built(two ? kernels::cards::tp_wide_moe_cross_variant(0, rows, sh) : kernels::sparse_attention::wide_qsa_variant(rows, sh));
+  };
+  const bool rows8 = !d.dense() && ask.built(two ? kernels::cards::tp_wide_moe_cross_variant(0, kDfRows, sh)
+                                                 : kernels::residual::hc_combine_norm_variant(kDfRows, kernels::residual::HcSrc::Embed, 0, true, sh));
+  if (rows8) rows_of(Form::Wide, rows_from(kVerifyRows + 1, kDfRows), true);
+  // Not at Qwen4-35B-A3B's widths on two cards: its experts' kernel spills more than any of the prompt pass, and a long
+  // prompt behind it is not run on cards with the driver's spill buffer reserved at load.
+  const bool rows16 = !d.dense() && !(two && moe) && wide_built(kWideRows);
+  if (ask.head && rows16) rows_of(Form::Wide, {kWideRows}, false);   // a looked-up run beside the head
 
-  // Several requests. The hosts' experts are computed for one request's lists only.
-  const auto shared = [&](std::span<const uint8_t> deal, uint32_t least, uint32_t M, uint32_t stage, bool at_start) {
+  // --- several requests, 4 rows each and 8 for one that drafts past them; the hosts' experts are computed for one request's
+  // lists only ---
+  const auto spread = [&](uint32_t places, uint32_t rows) {
+    return ask.built(two ? kernels::delta::tp_gdn_defer_runs_variant(kVerifyRows, places, sh)
+                         : kernels::delta::gdn_defer_runs_variant(kVerifyRows, places, sh)) &&
+           ask.built(two ? kernels::experts::tp_rows_moe_variant(rows, false, sh) : kernels::experts::rows_moe_variant(rows, false, sh));
+  };
+  constexpr uint32_t kSets = kWideRows / kVerifyRows;
+  const uint32_t a_card = q4_settings(d).requests_a_card;
+  const auto built = [&](uint32_t rows, std::span<const uint8_t> deal) {
     const uint32_t places = uint32_t(deal.size());
-    const ListRow row{.rows = M, .least = least, .most = places, .deal = deal, .from = 1, .exact = false, .at_start = at_start,
-                      .bound = true, .kept_sets = kKeptSets, .grouped = true};
-    if (!row.held_by(ask.requests)) return;
-    add(row, {Form::Shared, M, stage});
-    wide = wide || std::ranges::any_of(deal, [](uint8_t r) { return r > kVerifyRows; });
+    if (std::ranges::max(deal) >= kVerifyRows) return rows <= kWideRows || spread(places, rows);
+    // one or two rows a request, for a step whose deepest request drafts none or one: they cost a quarter or a half of the
+    // rows in every product
+    if (rows != kDfRows && rows / 2 >= places * deal[0]) return false;
+    if (rows == kTpRows && !spread(std::min(ask.requests, a_card), kTpRows)) return false;
+    return ask.built(kernels::kv_paged(kernels::runs_variant(
+        two ? kernels::attention::tp_attn_prep_variant(rows, sh) : kernels::sparse_attention::qsa_variant(rows, false, sh), places)));
   };
-  const uint32_t n = ask.requests;
-  const bool rows16 =
-      !ask.deterministic && !d.dense() && !ask.host_experts &&
-      (two ? ask.built(kernels::cards::tp_wide_moe_cross_variant(0, kWideRows, sh)) &&
-                 ask.built(kernels::delta::tp_gdn_defer_runs_variant(kVerifyRows, kWideRows / kVerifyRows, sh))
-           : ask.built(kernels::experts::rows_moe_variant(kWideRows, false, sh)));
-  if (rows16) {
-    // up to 4 requests, whichever step: recorded at the first step of each set
-    for (uint32_t r = 2; r <= std::min(n, kWideRows / kVerifyRows); ++r) {
-      shared(even_places(r, kVerifyRows), r, r == 2 && rows8 ? kDfRows : kWideRows, kWideRows, false);
-    }
-    if (eight) {
-      shared(kEights, 2, kWideRows, kWideRows, false);
-      for (const auto& deal : kOneEight) shared(deal, 3, kWideRows, kWideRows, false);
-    }
+  const bool several = !d.dense() && !ask.host_experts &&
+                       (two ? ask.built(kernels::cards::tp_wide_moe_cross_variant(0, kWideRows, sh)) &&
+                                  ask.built(kernels::delta::tp_gdn_defer_runs_variant(kVerifyRows, kSets, sh))
+                            : ask.built(kernels::experts::rows_moe_variant(kWideRows, false, sh)));
+  Group shared{.of = Group::Of::Places, .rows = {kWideRows, kTpRows}, .from = 1, .exact = false, .grouped_from = 1,
+               .places = {.share = kVerifyRows, .wide = rows8 ? kDfRows : 0, .narrow = {1, 2}, .sets = kSets, .kept_sets = kKeptSets,
+                          .built = built}};
+  if (rows8) shared.rows.insert(shared.rows.begin(), kDfRows);
+  if (two) shared.rows.push_back(kTpRows64);
+  if (several) of(Form::Shared, shared);
+
+  // --- draft trees, beside a block drafter: each list of 4 rows a request and more once more ---
+  if (ask.trees && !ask.head && !d.dense()) {
+    const auto alone = [&](uint32_t rows) { return tree_built(d, ask, rows, std::vector<uint8_t>{uint8_t(rows)}); };
+    if (alone(kDfRows)) rows_of(Form::Wide, {kDfRows}, false, ListRole::Tree);
+    if (rows16 && alone(kWideRows)) rows_of(Form::Wide, {kWideRows}, false, ListRole::Tree);
+    shared.role = ListRole::Tree;
+    shared.places.narrow.clear();
+    shared.places.built = [&](uint32_t rows, std::span<const uint8_t> deal) { return built(rows, deal) && tree_built(d, ask, rows, deal); };
+    if (several) of(Form::Shared, shared);
   }
-  if (rows16 && n > kWideRows / kVerifyRows) {
-    // More: every request has its place, the ones that do not step idle in it. One list for up to 8 requests, and past
-    // 8 a wider one beside it.
-    const uint32_t low = kTpRows / kVerifyRows;
-    const auto spread = [&](uint32_t places, uint32_t M) {
-      return two ? ask.built(kernels::delta::tp_gdn_defer_runs_variant(kVerifyRows, places, sh)) &&
-                       ask.built(kernels::experts::tp_rows_moe_variant(M, false, sh))
-                 : ask.built(kernels::experts::rows_moe_variant(M, false, sh)) &&
-                       ask.built(kernels::delta::gdn_defer_runs_variant(kVerifyRows, places, sh));
-    };
-    const uint32_t few = kWideRows / kVerifyRows + 1;
-    const uint32_t p32 = std::min(n, low);
-    const bool deep32 = spread(p32, kTpRows), deep64 = two && n > low && spread(n, kTpRows64);
-    if (deep32) shared(even_places(p32, kVerifyRows), few, kTpRows, kTpRows, n <= low);
-    if (deep64) shared(even_places(n, kVerifyRows), low + 1, kTpRows64, kTpRows64, true);
-    // one or two rows a request, for a step whose deepest request drafts none or one: those cost a quarter or a half
-    // of the rows in every product
-    const auto narrow = [&](uint32_t places, uint32_t least, uint32_t stride) {
-      const uint32_t rows = places * stride, M = rows <= kDfRows ? kDfRows : rows <= kWideRows ? kWideRows : kTpRows;
-      const std::string v = two ? kernels::attention::tp_attn_prep_variant(M,
-          sh) : kernels::sparse_attention::qsa_variant(M, false, sh);
-      if (!ask.built(kernels::kv_paged(kernels::runs_variant(v, places)))) return;
-      const uint32_t stage = M <= kWideRows ? kWideRows : kTpRows;
-      if (stage == kTpRows && !deep32) return;
-      shared(even_places(places, stride), least, M, stage, places == n);
-    };
-    for (const uint32_t stride : {1u, 2u}) {
-      if (deep32) narrow(p32, 2, stride);
-      if (deep64) narrow(n, low + 1, stride);
-    }
-  }
-  // Draft trees, beside a block drafter: a request's own 8 rows and 16, and the lists of several requests of 4 rows and
-  // more, each beside the one that takes chains. A tree of fewer rows leaves the last ones out.
-  if (ask.trees && !ask.head && !ask.deterministic && !d.dense()) {
-    const size_t chains = t.rows.size();
-    for (const uint32_t M : {kDfRows, kWideRows}) {
-      if (M == kWideRows && ((two && kernels::is_set(sh, kernels::kQwen4Moe)) ||   // as the looked-up run beside the head
-                             !ask.built(two ? kernels::cards::tp_wide_moe_cross_variant(0, M,
-                                 sh) : kernels::sparse_attention::wide_qsa_variant(M, sh))))
-        continue;
-      if (!tree_built(d, ask, M, one_place(M))) continue;
-      add({.role = ListRole::Tree, .rows = M, .deal = one_place(M), .from = from, .exact = false, .variants = variants,
-           .grouped = true, .paged = paged},
-          {.form = Form::Wide, .rows = M, .tree = true});
-      wide = true;
-    }
-    for (size_t i = 0; i < chains; ++i) {
-      if (t.forms[i].form != Form::Shared || std::ranges::min(t.rows[i].deal) < kVerifyRows ||
-          !tree_built(d, ask, t.rows[i].rows, t.rows[i].deal))
-        continue;
-      ListRow row = t.rows[i];
-      ListForm form = t.forms[i];
-      row.role = ListRole::Tree;
-      form.tree = true;
-      add(row, form);
-    }
+
+  // --- before a state is read, and behind a step ---
+  const auto follows = [&](Form form, Group g, auto after) {
+    g.role = ListRole::Keep, g.start_upto = Group::kNever;
+    g.after = [after](const ListRow& r, uint8_t f) { return after(r, Form(f)); };
+    of(form, std::move(g));
+  };
+  of(Form::Settle, {.role = ListRole::Settle, .rows = {1}, .start_upto = Group::kNever});
+  if (ask.head) follows(Form::HeadRow, {.each = true}, [](const ListRow& r, Form) { return r.most == 0; });
+  follows(Form::Path, {.rows = {kWideRows}, .grouped_from = 1}, [](const ListRow& r, Form) { return r.role == ListRole::Tree; });
+  follows(Form::Rings, {.grouped_from = 1}, [](const ListRow& r, Form) { return std::ranges::max(r.deal) > kVerifyRows; });
+  if (ask.best) of(Form::Best, {.role = ListRole::Best, .readable = ask.best});
+
+  mqb::berghain::ListTable made = mqb::berghain::list_table(groups, {.requests = ask.requests, .a_card = a_card, .draft_most = ask.draft_most,
+                                                                     .deterministic = ask.deterministic, .step_rows = ask.step_rows});
+  Lists t;
+  t.settle_list = made.find(uint8_t(Form::Settle)), t.head_row_list = made.find(uint8_t(Form::HeadRow));
+  t.path_list = made.find(uint8_t(Form::Path)), t.rings_list = made.find(uint8_t(Form::Rings));
+  t.rows = std::move(made.rows);
+  for (size_t i = 0; i < t.rows.size(); ++i) {
+    const ListRow& r = t.rows[i];
+    ListForm f{.form = Form(made.made[i].form), .rows = r.rows, .tree = r.role == ListRole::Tree};
+    if (r.role == ListRole::Step && r.most == 0) t.deepest = std::max(t.deepest, r.rows);
+    if (f.form == Form::Shared) t.stages.push_back(f.stage = stage_rows(r.rows));
+    if (f.form == Form::Settle || f.form == Form::HeadRow || f.form == Form::Path) f.rows = 1;
+    if (f.form == Form::Rings) f.rows = ask.head || t.path_list != UINT32_MAX ? kWideRows : kDfRows;
+    t.forms.push_back(f);
   }
   std::ranges::sort(t.stages);
-  if (ask.best) {
-    std::vector<uint32_t> rows;
-    for (const ListRow& r : t.rows) rows.push_back(r.rows);
-    std::ranges::sort(rows);
-    for (const uint32_t M : std::vector<uint32_t>(rows.begin(), std::ranges::unique(rows).begin()))
-      if (ask.best(M)) add({.role = ListRole::Best, .rows = M, .at_start = false}, {Form::Best, M});
-  }
-
-  // Before a state is read, and behind a step.
-  t.settle_list = add({.role = ListRole::Settle}, {Form::Settle, 1});
-  if (ask.head)
-    for (uint32_t kept = 1; kept <= t.deepest; ++kept) {
-      const uint32_t i = add({.role = ListRole::Keep, .rows = t.deepest, .kept = kept}, {Form::HeadRow, 1});
-      if (kept == 1) t.head_row_list = i;
-    }
-  if (t.tree_rows() != 0)
-    t.path_list = add({.role = ListRole::Keep, .rows = kWideRows, .kept = ListRow::kAny, .grouped = true}, {Form::Path, 1});
-  if (wide)
-    t.rings_list = add({.role = ListRole::Keep, .rows = std::max(t.deepest, t.tree_rows() ? kWideRows : kDfRows),
-                        .kept = ListRow::kAny, .grouped = true},
-                       {Form::Rings, ask.head || t.tree_rows() ? kWideRows : kDfRows});
+  t.stages.erase(std::ranges::unique(t.stages).begin(), t.stages.end());
   return t;
 }
 

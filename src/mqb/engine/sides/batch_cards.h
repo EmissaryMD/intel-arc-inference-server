@@ -51,8 +51,10 @@ class BatchCards final : public berghain::Cards {
   uint32_t max_len_;
   bool deterministic_;
   berghain::CardFacts facts_;
+  uint32_t far_ = 0;              // the table's ListRow::far
   std::vector<uint32_t> table_;   // facts_.lists[i] is this row of the model's table
   std::vector<uint32_t> ids_only_;   // ... and this one where no request reads the step's rows (the same row: none)
+  std::vector<uint32_t> both_;       // ... and this one where some do and others do not (the same row: none)
   std::vector<uint32_t> ids_, at_;   // the last step's ids as the rounds count them, and each one's row of the list
   std::vector<Run> runs_;
   std::vector<Keep> keeps_;

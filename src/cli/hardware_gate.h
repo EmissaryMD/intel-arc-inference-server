@@ -6,16 +6,14 @@
 #include <vector>
 
 #include "cli/hardware_check.h"
-#include "cli/pipeline_args.h"
-#include "common/enum_reflect.h"
 #include "l0/context.h"
 
 namespace cli {
 
 // The gate on the devices the driver shows. Opens no context and reads no model file with 1 or 2 GPUs; with 3 or 4 it
-// times a peer copy between the cards that could be paired. `asked`: --parallel; a mode of several cards is refused where
-// the visible ones cannot access each other's memory.
-inline Hardware hardware_gate(Parallel asked) {
+// times a peer copy between the cards that could be paired. What cards that cannot access each other's memory
+// (Hardware::no_peer) mean for the model is resolve_parallel's (cli/parallel_auto.h).
+inline Hardware hardware_gate() {
   const std::vector<l0::GpuInfo> gpus = l0::Context::gpu_infos();
   validate_visible_gpus(gpus);
   const uint32_t n = static_cast<uint32_t>(gpus.size());
@@ -35,9 +33,6 @@ inline Hardware hardware_gate(Parallel asked) {
     }
   }
   Hardware hw = check_hardware(gpus, peer, bw);
-  if (!hw.no_peer.empty() && asked != Parallel::Auto && asked != Parallel::One)
-    throw std::runtime_error("--parallel " + std::string(common::enum_name(asked)) + ": " + hw.no_peer +
-                             " - run on one card with --parallel 1");
   hw.driver_build = l0::Context::driver_build();
   if (!hw.pairs.empty()) active_pair = hw.pairs[0];
   for (uint32_t i = 0; i < hw.visible; ++i) std::println(stderr, "{}", card_line(hw.gpus[i], i));

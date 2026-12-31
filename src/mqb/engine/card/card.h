@@ -160,11 +160,13 @@ class Card {
   void keep_pages(uint32_t request, uint32_t upto);
   bool share_page(uint32_t request, uint32_t index, uint32_t from);
   size_t state_bytes() const { return share_.state_bytes(); }
-  size_t kv_bytes(uint32_t positions) const { return share_.kv_row_bytes() * positions; }
+  size_t kv_bytes(uint32_t positions) const;
   // `pos`: where the request stands in the image (a save: its position; a restore: the image's). `snapshot`: the
   // state as the last prompt call kept it at its snapshot point `pos`.
   void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot, std::vector<mnemosyne::CopyPiece>& out);
   void kv_pieces(uint32_t request, uint32_t begin, uint32_t end, bool load, std::vector<mnemosyne::CopyPiece>& out);
+  // The first position a restore of the rows from `begin` on writes: the one before, where a tensor's rows lie one behind.
+  uint32_t kv_front(uint32_t request, uint32_t begin) const;
   // The host half once a save's copies of the request's state have ended, and once a restore's have: the restore
   // leaves the request at `pos`.
   void saved(uint32_t request, uint32_t pos, std::span<uint8_t> image);
@@ -242,7 +244,7 @@ class Card {
   // Where row `row` of the last step's list lies: its block of answers and the row's index there.
   std::pair<const model::StepRows*, uint32_t> locate(uint32_t row) const;
   uint32_t find(model::ListRole role, uint32_t rows, uint32_t kept = 0) const;
-  std::span<const uint32_t> pages_from(uint32_t request, uint32_t pos) const;
+  std::span<const uint32_t> pages_of(uint32_t request) const;
 
   l0::Context& ctx_;
   model::FamilyCard& share_;
@@ -268,6 +270,7 @@ class Card {
   uint64_t held_step_ = 0;
   uint64_t steps_ = 0;   // the steps that ended so far
   mnemosyne::MQBMnemosyne* pool_ = nullptr;
+  uint32_t behind_ = 0;   // the rows before a request's position that a call writes (CardRows::behind)
   Began began_;
   std::optional<model::ListKey> settling_;   // the Settle list between settle() and end()
   std::optional<model::ListKey> best_;       // the last step's Best list

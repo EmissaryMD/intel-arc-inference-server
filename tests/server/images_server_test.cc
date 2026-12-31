@@ -97,6 +97,7 @@
 #include "l0/ze_null.h"
 #include "mqb/chat/grammar.h"
 #include "mqb/media_tower/engine.h"
+#include "server/comes.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "mqb/mnemosyne/prefix_cache.h"
@@ -186,10 +187,10 @@ class FakeVision final : public mqb::media_tower::Units {
   bool hold = false;           // mu
   mutable int holding = 0;     // mu
   mutable int slowed = 0;      // mu
-  // `done`, under mu, once it holds (false after 10 s)
+  // `done`, under mu, once it holds (false after kHang)
   bool until(const std::function<bool()>& done) {
     std::unique_lock<std::mutex> lock(mu);
-    return cv.wait_for(lock, std::chrono::seconds(10), done);
+    return cv.wait_for(lock, kHang, done);
   }
   void open() {
     {
@@ -577,9 +578,7 @@ void beside(uint32_t n, size_t cache_bytes) {
     return std::pair(j.at("running").get<uint32_t>(), j.at("waiting").get<uint32_t>());
   };
   const auto until = [&](uint32_t running, uint32_t waiting) {
-    for (int i = 0; i < 1000 && status() != std::pair(running, waiting); ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    CHECK(status() == std::pair(running, waiting));
+    CHECK(comes([&] { return status() == std::pair(running, waiting); }));
   };
   std::thread gone([&] {   // its client leaves after half a second
     httplib::Client c("127.0.0.1", f.server->bound_port());
@@ -986,8 +985,7 @@ int main() {
       CHECK_EQ(f.post("/v1/control/reset", json::object()).status, 200);
       reset = true;
     });
-    for (int i = 0; i < 100 && !reset; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    CHECK(reset);   // answered while the image is still in the tower
+    CHECK(comes([&] { return reset.load(); }));   // answered while the image is still in the tower
     CHECK(v.until([&] { return v.holding == 1; }));
     v.open();
     a.join();
@@ -1106,12 +1104,12 @@ int main() {
         o.otlp_traces_endpoint = "http://127.0.0.1:" + std::to_string(port);
       });
       CHECK_EQ(f.chat(json::array({turn("user", json::array({image("sleep a"), image("b")}))})).status, 200);
-      for (int i = 0; i < 250 && images.is_null(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      (void)comes([&] {
         const std::lock_guard<std::mutex> lock(mu);
         for (const json& s : spans)
           if (s.at("name") == "images") images = s;
-      }
+        return !images.is_null();
+      });
     }
     stub.stop();
     listen.join();

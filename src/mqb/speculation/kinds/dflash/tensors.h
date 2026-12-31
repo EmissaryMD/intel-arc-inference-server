@@ -33,10 +33,11 @@ struct Weights {
   Slot tg, tsv;                     // DSpine's serial tables, bf16 [vocab][rank] and [vocab][2 rank]
 };
 
-enum class Packing : uint8_t { Int8, Int4, Fq4 };   // how the linears lie on a card
+enum class Packing : uint8_t { Int8, Int4, Fq4, Bf16 };   // how the linears lie on a card
 struct Holds {                                      // what of the drafter the card takes
   Packing packing = Packing::Int8;
   bool layers = true, selector = true;
+  bool walks = true;       // a kernel of the card reads the selector's codebooks; else they lie in host memory
 };
 // Card `at`'s lines over `w`, which stays where it is until they are loaded. `d`: the whole drafter's descriptor.
 mqb::loader::Table table_of(Weights& w, const DFlashDesc& d, const Holds& holds, mqb::loader::Share at,

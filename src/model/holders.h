@@ -5,6 +5,8 @@
 //   Rule    a rule of its own: the field's Range, or the refusal() of its struct or of one that holds it
 //   Free    the shared code takes every value
 //   Told    it is told to the user, nothing is computed from it
+// Beside its holder an optional field may say which part of a plug-in computes from it (ReadBy): settings that name it for a
+// plug-in without that part are refused, as nothing would come of them.
 // A field that is one of the settings' structs, or a keyed struct, an optional or a List of one, may name none: its own
 // fields do. `held` walks the types while the program is compiled and names the first field that says nothing.
 #include <meta>
@@ -18,10 +20,14 @@ namespace model {
 
 enum class Limit {
   Rows, RowsInt8, Lanes, Runs, Requests, Waits, SumsL0, SumsL0Int8, SplitL0, SplitL0Int8, Tile, Back, Last,
-  Joined, Trees, Drafters,
+  Joined, Trees, Drafters, LinearInputs, Activation, Sum,
 };
 struct Takes {
   Limit limit;
+};
+enum class Read { ChoiceRows, ChoiceTops, DeltaBlocks, LaidRows, FarSteps, ShortHead };
+struct ReadBy {
+  Read what;
 };
 struct Rule {};
 struct Free {};

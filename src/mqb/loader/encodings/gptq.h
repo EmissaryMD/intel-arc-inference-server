@@ -77,6 +77,11 @@ struct QuantConfig {
 
 enum class WKind { Int4, Bf16 };
 
+// A checkpoint whose int4 weights were rounded behind a rotation of their inputs says so (quantization_config.input_rotation):
+// W R is stored, R blocks of Hadamard's matrix over its root, and the rows are multiplied by R in front of the product. The
+// blocks' width, or 0 where the config names none. Throws naming the field that asks for another rotation.
+uint32_t input_hadamard(const common::json::Value& config_json);
+
 struct LinearSrc {
   WKind kind;
   uint32_t K = 0, N = 0;

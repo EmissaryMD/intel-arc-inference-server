@@ -44,14 +44,22 @@ inline void check_parallel(Parallel asked, const model::Settings& m) {
                                        common::enum_name(asked), one ? "one card" : "two cards", m.name,
                                        one ? "two cards" : "one card", one ? "tp" : "1"));
 }
-// The mode to run: the asked one, or auto's, said in one line.
+// The mode to run: the asked one, or auto's, said in one line. Cards that cannot access each other's memory run no mode of
+// several cards: a model that runs on one is told so, one that needs two what the access depends on (docs/01-hardware.md).
 inline Parallel resolve_parallel(Parallel asked, const model::Settings& m, uint32_t cards, uint32_t requests,
                                  const std::string& no_peer = "", const std::string& one_card_only = "") {
+  const bool one = m.splits.find(1);
+  if (!no_peer.empty() && !one)
+    throw std::runtime_error(std::format("{} runs on two cards, and {} - check that the kernel is Linux 7.4 or newer, that both cards "
+                                         "sit in slots under one PCIe root complex, and that Resizable BAR covers each card's whole "
+                                         "memory", m.name, no_peer));
+  if (!no_peer.empty() && asked != Parallel::Auto && asked != Parallel::One)
+    throw std::runtime_error(std::format("--parallel {}: {} - run on one card with --parallel 1", common::enum_name(asked), no_peer));
   if (asked == Parallel::Tp) require_not_four_for_tp(cards);   // as given: auto picks its own pair
   if (asked != Parallel::Auto) return asked;
-  if (!m.splits.find(1) && cards < 2)
-    throw std::runtime_error(std::string(m.name) + " runs on two cards (" + (no_peer.empty() ? "one card visible" : no_peer) +
-                             ")");
+  if (!one && cards < 2)
+    throw std::runtime_error(std::format("{} runs on two cards (one card visible): --parallel tp needs two that the driver shows "
+                                         "(ZE_AFFINITY_MASK hides cards)", m.name));
   const ParallelChoice c = choose_parallel(m, cards, requests, no_peer, one_card_only);
   std::print(stderr, "parallel: auto -> {} ({})\n", common::enum_name(c.mode), c.why);
   return c.mode;

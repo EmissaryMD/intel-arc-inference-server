@@ -1,9 +1,9 @@
 // model/qwen_vision/chunk_rows.h on the host, against expected values written out by hand: a prompt of 3 text
 // tokens, a 2 x 3 image (6 pad tokens at 3..8, rows at h 3..4 and w 3..5) and 4 text tokens after it at 6.. (shift -3):
 //   1. media_position: the table's (t, h, w) inside the prompt, t + shift on every axis past it, t without media
-//   2. fill_chunk_media at every chunk start and width, the starts that are not multiples of 4 included: the lead rows
+//   2. fill_positions at every chunk start and width, the starts that are not multiples of 4 included: the lead rows
 //      (pos % 4 tokens before the chunk, the indexer's group start) and the chunk's own, each token's (t, h, w) in that
-//      order; the rows copied to row0 + their chunk row and the runs naming them
+//      order
 //   3. media_decodable: false wherever a token in [from, to) or the group before `from` is not at t + shift or has rows
 //   4. check_media's refusals
 #include <algorithm>
@@ -74,34 +74,17 @@ int main() {
   uint32_t checked = 0;
   for (uint32_t pos = 0; pos < 14; ++pos)
     for (uint32_t C = 1; pos + C <= 16; ++C) {
-      const uint32_t lead = pos % qv::kMediaBlock, row0 = 1;
+      const uint32_t lead = pos % qv::kMediaBlock;
       std::vector<uint32_t> pos3((lead + C) * 3, 0xffffffffu);
-      std::vector<uint16_t> stage((row0 + C) * kHidden, 0);
-      qv::MediaRuns runs{{99, 99}};
-      qv::fill_chunk_media(&m, pos, C, kHidden, pos3.data(), stage.data(), row0, runs);
+      qv::fill_positions(&m, pos, C, pos3.data());
       for (uint32_t i = 0; i < lead + C; ++i)
         CHECK((P3{pos3[i * 3], pos3[i * 3 + 1], pos3[i * 3 + 2]}) == expected(pos - lead + i));
-      const uint32_t a = std::max(3u, pos), b = std::min(9u, pos + C);
-      if (a < b) {
-        CHECK_EQ(runs.size(), size_t(1));
-        CHECK(runs[0] == (std::array<uint32_t, 2>{a - pos, b - a}));
-      } else {
-        CHECK(runs.empty());
-      }
-      for (uint32_t r = 0; r < C; ++r)
-        for (uint32_t k = 0; k < kHidden; ++k) {
-          const uint32_t t = pos + r;
-          const uint16_t want = t >= 3 && t < 9 ? uint16_t(100 + (t - 3) * kHidden + k) : 0;
-          CHECK_EQ(stage[(row0 + r) * kHidden + k], want);
-        }
-      CHECK_EQ(stage[0], 0);   // nothing before row0
-      // without media: index positions, no rows
-      qv::fill_chunk_media(nullptr, pos, C, kHidden, pos3.data(), nullptr, row0, runs);
+      // without media: index positions
+      qv::fill_positions(nullptr, pos, C, pos3.data());
       for (uint32_t i = 0; i < lead + C; ++i) {
         const uint32_t t = pos - lead + i;
         CHECK((P3{pos3[i * 3], pos3[i * 3 + 1], pos3[i * 3 + 2]}) == (P3{t, t, t}));
       }
-      CHECK(runs.empty());
       ++checked;
     }
 

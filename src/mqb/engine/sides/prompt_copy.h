@@ -40,6 +40,7 @@ class PromptCopy final : public mqb::prefill::Copy {
 
   uint32_t cards() const override { return c_.cards(); }
   mqb::prefill::PromptUnits& units(uint32_t card) override { return *cards_.at(card)->units; }
+  std::span<l0::Context* const> contexts() const override { return ctx_; }
   fiber::UbersMeerFiber::Exchange& exchange() override { return *exchange_; }
   fiber::UbersMeerFiber::Lists& lists() override { return *lists_; }
   uint32_t pos(uint32_t request) const override { return c_.pos(request); }
@@ -63,14 +64,17 @@ class PromptCopy final : public mqb::prefill::Copy {
 
  private:
   struct Card {
-    Card(l0::Context& ctx, bool grouped)
+    Card(l0::Context& ctx, bool grouped, bool crossed)
         : compute(grouped ? l0::CmdList::immediate_async_grouped(ctx) : l0::CmdList::immediate_async(ctx)),
-          copy(l0::CmdList::immediate_copy(ctx)) {}
+          copy(l0::CmdList::immediate_copy(ctx)) {
+      compute.crossed(crossed);
+    }
     std::unique_ptr<l0::Launches> launches;   // a profile's; it goes after the list
     l0::CmdList compute, copy;
     mqb::prefill::PromptUnits* units = nullptr;
   };
   Conductor& c_;
+  std::vector<l0::Context*> ctx_;
   speculation::SpeculationEngine* drafters_;
   Shape shape_;
   std::vector<std::unique_ptr<Card>> cards_;

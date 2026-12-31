@@ -22,6 +22,7 @@
 #include "mqb/blocks/top_logits.h"
 #include "mqb/experts/experts.h"
 #include "mqb/experts/host.h"
+#include "mqb/blocks/path_mover.h"
 #include "mqb/loader/table.h"
 #include "mqb/mnemosyne/growing_pool.h"
 
@@ -33,7 +34,7 @@ class Tapped;
 struct Common {
   Model model;
   Settled settled;
-  Images images;                              // a prompt call's at its snapshot points
+  mqb::prefill::StateImages::Memory images;   // a prompt call's at its snapshot points
   std::unique_ptr<mqb::experts::Host> host;   // the CPU's side of the experts in host memory; null: the cards read them
 };
 
@@ -67,15 +68,13 @@ class Card final : public FamilyCard {
   void keep(std::span<const Kept> kept, std::vector<ListKey>& run) override;
 
   void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot, std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                 std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  uint32_t kv_behind() const override { return c_.s.draft ? 1 : 0; }
+  std::vector<mqb::speculation::CardRows> kv_tensors() const override;
   size_t state_bytes() const override { return c_.state_bytes(); }
-  size_t kv_row_bytes() const override;
   uint64_t kv_key() const override;
   // A step's words name every row's position and request, so nothing on the card says where a request stands.
-  void placed(uint32_t, uint32_t, uint32_t) override {}
+  void placed(uint32_t request, uint32_t pos, uint32_t) override {
+    if (pos == 0 && experts_) experts_->left(request);
+  }
 
   Lends lends() const override { return {pool_->most_lent(), "the expert cache"}; }
   uint32_t lend_pages(uint32_t pages) override;
@@ -89,6 +88,10 @@ class Card final : public FamilyCard {
 
   // --- what the drafting layer reads of the share (taps.h) ---
   Share& share() { return c_; }
+  mqb::speculation::PositionRows position_rows() const {
+    return {.rows = pool_->beside(), .pages = c_.pages->ptr(), .table_bytes = size_t(c_.s.table_pages()) * kU32,
+            .row_bytes = c_.s.tap_kept, .page_rows = mqb::mnemosyne::kKvPage};
+  }
   void* event(uint32_t n) const { return n < events_.size() ? events_[n] : nullptr; }
   uint32_t most_step_rows() const { return c_.rows; }
 
@@ -116,6 +119,7 @@ class Card final : public FamilyCard {
   std::unique_ptr<l0::Mem> expert_table_;
   mqb::experts::Part part_;
   std::unique_ptr<mqb::experts::Experts> experts_;
+  std::unique_ptr<mqb::blocks::PathMover> paths_;   // of the tapped rows, with draft trees
   uint64_t steps_ = 0, kept_of_ = 0;   // the steps so far; the one the keep's words are of
   std::vector<Stepped> stepped_;
   std::unique_ptr<Prompt> prompt_;

@@ -86,6 +86,10 @@ struct DFlashDesc {
   bool all_sliding() const;             // every layer has a window (a ring suffices)
   bool all_rotated() const;             // every layer has RoPE
   uint32_t max_window() const;          // the largest window (0 when none is sliding)
+  // The layers with a window, whose context lies in rings; those behind them read the whole context, whose K and V lie
+  // by position. A layer with a window behind one without: 0.
+  uint32_t ring_layers() const;
+  uint32_t whole_layers() const { return layers - ring_layers(); }
   bool dspine() const { return form == DFlashForm::DSpine; }
   // The context positions a block row reads back from the anchor: window - 1 (the vLLM rule |q - k| <= window - 1).
   uint32_t context_reach(uint32_t layer) const { return window.at(layer) - 1; }

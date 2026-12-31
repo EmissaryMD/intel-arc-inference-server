@@ -1,5 +1,5 @@
 #pragma once
-// The routed experts that lie in host memory, on one card: read ahead of a prompt's chunks into two buffers on the card
+// The routed experts that lie in host memory, on one card: read ahead of a prompt's chunks into places on the card
 // (mqb/experts/ahead.h), and between prompts copied into the card memory nobody uses then, where the decode lists read
 // them (mqb/experts/lend.h). The table the lists read an expert's address from is written only while no list of the copy
 // runs.
@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "mqb/experts/ahead.h"
 #include "mqb/experts/lend.h"
 #include "mqb/experts/part.h"
+#include "mqb/experts/prompt_reads.h"
 #include "mqb/experts/settings.h"
 #include "mqb/experts/tier.h"
 #include "mqb/mnemosyne/mqb_mnemosyne.h"
@@ -36,7 +38,7 @@ class Experts {
   void lend(const Tier& tier, Walks walks, const std::vector<Region>& scratch,
             std::span<const std::vector<std::pair<void*, size_t>>> requests, const mnemosyne::ElasticKv* pool);
 
-  // The read ahead's two buffers, which are lent with the prompt scratch: the first of `scratch`'s regions.
+  // The read ahead's memory, which is lent with the prompt scratch: the first of `scratch`'s regions.
   std::vector<Region> buffers() const;
 
   // --- while no list of the copy runs -------------------------------------------------------------------------------
@@ -46,31 +48,37 @@ class Experts {
   void settle();
   // A request's buffers are its own again; true: they held experts, and the caller zeroes them.
   bool claim(uint32_t request);
-  // A request nobody uses: its buffers are lent at the next settle().
-  void free(uint32_t request);
-  // Whether a prompt call of chunks up to `walk` rows finds every expert on the card without reading any ahead.
-  bool holds_all(uint32_t walk) const { return lend_ && lend_->holds_all(walk); }
-  // A prompt call of chunks up to `walk` rows: the scratch it writes is given back. `ahead`: it reads experts ahead.
-  void take_scratch(bool ahead, uint32_t walk);
+  // Request `request` begins anew, nobody uses it until its next call: its buffers are lent at the next settle(), and the
+  // prompt's scratch where no other prompt goes on.
+  void left(uint32_t request);
   // The K/V pool takes its next segment from the experts, or has given its last one back.
   void unlend_segment(uint32_t segment);
   void lend_segment(uint32_t segment);
 
-  // The prompt's scratch is free until the next prompt: copies into it start at the next settle().
-  void give_scratch();
+  // --- a prompt call --------------------------------------------------------------------------------------------------
+  // How many layers of experts the chunks of the plan's walk `walk` may stand apart, where they have some copied ahead of them:
+  // the places of the read ahead. 0: they have none. By the table as begin() will leave it:
+  // the prompt takes its scratch back from the experts lent there, and the K/V pool's segments are as they are. Asked behind
+  // the pages the call takes, so a pool that grew for it counts.
+  uint32_t copies_ahead(const prefill::Plan& plan, uint32_t walk) const;
+  // Before its first walk: the scratch its chunks write is given back. Plan and runs stay until end() or dropped().
+  void begin(const prefill::Plan& plan, std::span<const prefill::Run> runs);
+  // Chunk `chunk` of the plan, asked once, before its first commands: what it reads ahead (prompt_reads.h), none where the
+  // card holds every expert the call leaves on it or the chunk reads them in host memory.
+  std::optional<View> reads(const prefill::Chunk& chunk);
+  // The call read `rows[k]` ids of run k; or it failed, and its requests begin anew. The scratch is free until the next
+  // prompt where none goes on: copies into it start at the next settle().
+  void end(std::span<const uint32_t> rows);
+  void dropped();
 
-  // --- a prompt's chunks ----------------------------------------------------------------------------------------------
-  // Before a walk whose chunks share each layer's copy, every list idle; the chunks' views of it: `first` starts the
-  // copies, `last` lets the buffers go, `defer`: in pieces beside the crossings between the cards.
-  void begin_walk();
-  View shared(bool first, bool last, bool defer);
-  // A chunk that reads ahead for itself, every chunk before it ended.
-  View alone();
-
-  size_t bytes() const;   // card memory: the two buffers and the table's rows
+  size_t bytes() const;   // card memory: the read ahead's and the table's rows
 
  private:
+  // Whether some of the plan's chunks `of` copy experts ahead: the settings and the call's rows say so, and the table that
+  // begin() leaves has one in host memory: the places they are copied to, 0 where none is.
+  uint32_t copies(const prefill::Plan& plan, std::span<const prefill::Chunk> of) const;
   void moved();
+  void give_scratch();
   l0::Context& ctx_;
   const Part& part_;
   const Settings& settings_;
@@ -84,6 +92,9 @@ class Experts {
     bool lent = false, free = false;
   };
   std::vector<Request> requests_;
+  PromptsOpen open_;
+  const prefill::Plan* plan_ = nullptr;   // the call's, where it reads ahead
+  std::span<const prefill::Run> runs_;
 };
 
 }  // namespace mqb::experts

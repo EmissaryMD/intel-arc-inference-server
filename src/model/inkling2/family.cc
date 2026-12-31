@@ -16,6 +16,7 @@
 #include "model/settings.h"
 #include "model/inkling2/tensors.h"
 #include "mqb/loader/load.h"
+#include "mqb/loader/once.h"
 #include "mqb/loader/snapshot.h"
 #include "mqb/fiber/tp_protocol.h"
 #include "mqb/speculation/planned_taps.h"
@@ -23,7 +24,7 @@
 
 namespace model::inkling2 {
 namespace {
-constexpr std::array kPasses{PromptPass::L0, PromptPass::L0Int8};
+constexpr std::array kPasses{mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8};
 // the experts of the layers in NVFP4, their first product (Share::rotate_experts)
 constexpr std::array kInt8Products{Int8Products{.products = kInt8Attention}, Int8Products{.products = kInt8Experts, .from_cards = 2}};
 constexpr std::array kKvForms{KvForm::Bf16, KvForm::Int8};
@@ -70,8 +71,10 @@ class Family final : public ModelFamily {
     const auto files = mqb::loader::Checkpoint::open(checkpoint.dir);
     const D d = description(*files);
     const Shape shape = shape_of(ask, cards);
-    Weights w;
-    const size_t loaded = table_of(w, d, shape.own_drafter, {rank, cards}, files).bytes(mqb::loader::Place::Card);
+    const size_t loaded = mqb::loader::once(files, [](const auto& files, bool drafter, uint32_t rank, uint32_t cards) {
+      Weights w;
+      return table_of(w, description(*files), drafter, {rank, cards}, files).bytes(mqb::loader::Place::Card);
+    }, shape.own_drafter, rank, cards);
     return sizes(d, loaded, shape, {rank, cards}).memory();
   }
 

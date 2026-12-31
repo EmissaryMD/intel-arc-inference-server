@@ -833,8 +833,10 @@ __attribute__((reqd_work_group_size(Q_HEADS * 32, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void attention_step_fp32_reduce_gate_quant(__global const uint* restrict ctrl, __global const float* restrict attn_acc,
                                       __global const float2* restrict attn_ms, __global const ushort* restrict g,
-                                      __global ushort* restrict xq) {
+                                      __global char* restrict xq, __global float* restrict xs,
+                                      __global float* restrict xsum, uint ld) {
   __local float slm[32];
+  __local int sums[32];
   const uint h = get_sub_group_id(), lane = get_sub_group_local_id(), m = get_group_id(1);
   const uint pos = ctrl[CTRL_POS];
   const uint kv_stride = ctrl[CTRL_KV_STRIDE];
@@ -895,12 +897,19 @@ __kernel void attention_step_fp32_reduce_gate_quant(__global const uint* restric
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const float sq = f16r(fmax(slm[0] * (1.0f / 127.0f), 0x1p-24f));
-  const ushort4 qb = (ushort4)(
-      rne_bf16(clamp(rint(bf16f(y.s0) / sq), -127.0f, 127.0f) * sq),
-      rne_bf16(clamp(rint(bf16f(y.s1) / sq), -127.0f, 127.0f) * sq),
-      rne_bf16(clamp(rint(bf16f(y.s2) / sq), -127.0f, 127.0f) * sq),
-      rne_bf16(clamp(rint(bf16f(y.s3) / sq), -127.0f, 127.0f) * sq));
-  vstore4(qb, 0, xq + goff);
+  const int4 c = (int4)((int)clamp(rint(bf16f(y.s0) / sq), -127.0f, 127.0f),
+                        (int)clamp(rint(bf16f(y.s1) / sq), -127.0f, 127.0f),
+                        (int)clamp(rint(bf16f(y.s2) / sq), -127.0f, 127.0f),
+                        (int)clamp(rint(bf16f(y.s3) / sq), -127.0f, 127.0f));
+  vstore4(convert_char4(c), 0, xq + goff);
+  // a head is 128 of the row's values, two of them a group of 256
+  const int s = sub_group_reduce_add(c.s0 + c.s1 + c.s2 + c.s3);
+  if (lane == 0u) sums[h] = s;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (h == 0u) {
+    if (lane == 0u) xs[m] = sq;
+    if (lane < (uint)Q_HEADS / 2u) xsum[(size_t)lane * ld + m] = (float)(sums[2u * lane] + sums[2u * lane + 1u]);
+  }
 }
 
 // Multi-WG global-attention reduce + gate + per-half-head amax (grid (Q_HEADS * 2, M), WG 64, 4 SGs of 16): splits

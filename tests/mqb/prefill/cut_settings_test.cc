@@ -125,6 +125,7 @@ int main() {
       if (!m->prompt.cut.find(cards)) continue;   // a model that does not fit one card
       const mqb::prefill::Cut l0 = mqb::prefill::cut_of(*m, cards, mqb::prefill::Pass::L0, true), i8 = mqb::prefill::cut_of(*m, cards, mqb::prefill::Pass::L0Int8, true);
       CHECK_EQ(l0.multiple, i8.multiple);
+      CHECK(l0.by_position == (m == &model::kMistral5) && i8.by_position == l0.by_position);
       CHECK_EQ(l0.least, i8.least);
       CHECK_EQ(l0.tail, i8.tail);
       CHECK_EQ(l0.margin, i8.margin);

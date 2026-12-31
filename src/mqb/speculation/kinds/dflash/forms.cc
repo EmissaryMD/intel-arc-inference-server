@@ -6,6 +6,7 @@ std::span<const Form* const> forms() {
   static const Form* const all[] = {
       &tiled_form(),
       &packed4_form(),
+      &rows_form(),
   };
   return all;
 }

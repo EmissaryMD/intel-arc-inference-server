@@ -14,7 +14,6 @@
 #include "kernels/kernels.h"
 #include "kernels/linear/kernels.h"
 #include "kernels/residual/kernels.h"
-#include "l0/error.h"
 #include "l0/launches.h"
 #include "model/qwen38/attn.h"
 #include "model/qwen38/card.h"
@@ -152,8 +151,8 @@ class Walk {
       }
   }
 
-  // A step of the drafting head from the hidden rows `chain`, which its own replace, and its rows of logits.
-  void draft(void* chain, float* logits) {
+  // A step of the drafting head from the hidden rows `chain`, which its own replace.
+  void draft(void* chain) {
     const StepHead& h = w_.step_head;
     list_.layer(d_.layers);
     drafting_keys(chain);
@@ -168,6 +167,9 @@ class Walk {
     drafting_product(matrix(h.down), b_.x.ptr(), b_.partials.ptr());
     fold_norm(fold, w_.norm(h.norms, StepHead::kFinal));
     list_.copy(chain, b_.x.ptr(), s_.shape.hidden_row() * M_);
+  }
+  // ... and its rows of logits with the best ids.
+  void ranked(float* logits) {
     linear(matrix(w_.head)).record(kernels_(), launch(), M_, b_.x.ptr(), logits);
     const BestId best = best_id(1);
     best.parts(kernels_(), launch(), logits, b_.argmax_part.ptr(), M_);
@@ -184,17 +186,6 @@ class Walk {
   template <class... Args>
   void go(const Binding& b, const Args&... args) {
     mqb::blocks::run(kernels_(), launch(), b, args...);
-  }
-  // A binary that states its work-group itself.
-  auto sized() const {
-    return [this](const std::string& binary, const char* entry) -> l0::Kernel& {
-      l0::Kernel& k = kernels_()(binary, entry);
-      ze_kernel_properties_t p{};
-      p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
-      ZE_CHECK(zeKernelGetProperties(k.handle(), &p));
-      k.group_size(p.requiredGroupSizeX);
-      return k;
-    };
   }
 
   void embed(const void* words, const void* rows, void* to) {
@@ -222,12 +213,8 @@ class Walk {
   }
 
   // --- the products ------------------------------------------------------------------------------------------------
-  // A target row takes the kernel of the lists of several rows wherever the weight has a build of one row, so that it
-  // keeps its bits in every list; a draft row the one-row kernel.
-  StepLinear linear(const Matrix& w) const {
-    using Rule = StepLinear::Rule;
-    return {.w = w, .rule = M_ > 1 ? Rule::Rows : words_ ? Rule::Same : Rule::OneRow};
-  }
+  // A single draft's row takes the one-row kernel.
+  StepLinear linear(const Matrix& w) const { return {.w = w, .one_row = M_ == 1 && !words_}; }
   // A layer's: a card's gate||up leaves the slices of its split.
   StepLinear linear(uint32_t layer, LinearId id) const {
     StepLinear l = linear(w_.linear(layer, id));
@@ -412,15 +399,14 @@ class Walk {
         nullptr, more.all(), M_);
   }
   // One request's rows. The one form reads a row's keys in 8 blocks in every list; else the kernel and its blocks go by
-  // the number of rows, and by the depth between two lists (verify_attn.h).
+  // the number of rows (verify_attn.h).
   void read(const KvLayer& kv) {
     const uint32_t q = d_.fa_q_heads, k = d_.fa_kv_heads;
     const bool split = s_.shape.cards > 1, several = pages_ || (split && s_.shape.one_form);
-    const bool one_form = form_.deep ? false
-                          : several  ? pool_attn(M_, q, k) || (split && s_.taps && M_ == kWide)
+    const bool one_form = several    ? pool_attn(M_, q, k) || (split && s_.taps && M_ == kWide)
                           : split    ? s_.taps && M_ == kWide
                                      : one_form_attn(M_, kv8_, q, k);
-    const bool dpas = one_form || form_.deep || verify_attn_kind(M_, 1, kv8_, q, k) == VerifyAttn::Dpas;
+    const bool dpas = one_form || verify_attn_kind(M_, 1, kv8_, q, k) == VerifyAttn::Dpas;
     const uint32_t blocks = !dpas ? Dims::kAttnV2Blocks : one_form ? kPoolAttnBlocks : verify_attn_blocks(M_);
     const std::string fold = at_rows(kv8_ ? kernels::attention::attn_v2_kv8_variant(M_, blocks, q,
         k) : kernels::attention::attn_v2_variant(M_, blocks, q, k));
@@ -434,7 +420,7 @@ class Walk {
       const uint32_t chunk = one_form ? kM : kernels::attention::attn_verify_chunk_rows(q, k);
       Binding b{binary, kv8_ ? "attention_rows_kv8" : "attention_rows", 0, k, blocks, groups};
       if (!kv8_ && M_ > chunk) b.x = M_ / chunk, b.y = k, b.z = blocks;   // a block's chunks of rows side by side
-      mqb::blocks::StepWalk{b}.record(sized(), launch(), words_, b_.attn_q.ptr(), rows_of(kv), parts, more.all());
+      mqb::blocks::StepWalk{b}.record(kernels_(), launch(), words_, b_.attn_q.ptr(), rows_of(kv), parts, more.all());
       if (groups > 1)   // the second work-group's slices, which lie behind the partials
         go({binary, "attention_rows_slice_merge", Qwen35::kFaHeadDim, q, blocks}, words_, b_.attn_part.ptr());
       if (tree_)   // the rows off the first chain: their values in their path's order
@@ -468,7 +454,7 @@ class Walk {
     mqb::blocks::StepWalk{{kernels::kv_paged(kernels::attention::attn_verify_dpas_rows_variant(blocks, kv8_, q, k)) +
         (trees_ ? kTreeForm : ""),
                            kv8_ ? "attention_rows_kv8" : "attention_rows", 0, k, blocks, runs}}
-        .record(sized(), launch(), words_, b_.attn_q.ptr(), rows_of(kv), {b_.attn_part.ptr()}, more.all());
+        .record(kernels_(), launch(), words_, b_.attn_q.ptr(), rows_of(kv), {b_.attn_part.ptr()}, more.all());
     const std::string fold = at_rows(kernels::attention::attn_v2_rows_variant(kM, blocks, kv8_, q, k));
     list_.group([&] {
       for (uint32_t r0 = 0; r0 < M_; r0 += kM)
@@ -478,27 +464,27 @@ class Walk {
   }
 
   // --- the head ----------------------------------------------------------------------------------------------------
-  // The whole int8 head, or on a greedy step its 2-bit copy and the best candidates of that by the head's own rows: the
-  // builds of a list that has both read which from a word on the card.
+  // The rows' ids from the whole int8 head, or from the best candidates of its 2-bit copy, ranked by the head's own rows;
+  // the whole head's logits where the list keeps them.
   void head() {
     norm(d_.ffn_fold_s(), w_.final_norm.ptr());
     taps(d_.layers);
     const Matrix lm = matrix(w_.head);
-    const void* const gate = form_.coarse ? card_.head_choice() : nullptr;
-    const StepLinear l = linear(lm);
-    Binding b = l.bind(M_);
-    if (gate) {
-      b.binary = kernels::linear::gated_variant(b.binary, 1);
-      l.as(kernels_(), launch(), b, b_.x.ptr(), b_.logits.ptr(), gate);
-    } else {
-      l.as(kernels_(), launch(), b, b_.x.ptr(), b_.logits.ptr());
-    }
     const BestId best = best_id(M_);
-    best.parts(kernels_(), launch(), b_.logits.ptr(), b_.argmax_part.ptr(), M_);
-    if (gate)
+    if (form_.coarse) {
+      // the 2-bit copy's binaries start at two rows: a step of one row has it twice, and picks the first one's id
+      const size_t row = size_t(d_.hidden) * 2;
+      if (M_ == 1) list_.copy(at(b_.x, row), b_.x.ptr(), row);
       mqb::blocks::CandidateHead{.K = lm.K, .N = lm.N, .head = lm.data, .scales = lm.scales, .coarse = w_.coarse.ptr(),
-                                 .select = kernels::drafter::candidate_topk_variant(mqb::blocks::CandidateHead::kWidth), .gate = gate}
-          .record(kernels_(), launch(), b_.x.ptr(), b_.logits.ptr(), b_.partials.ptr(), b_.argmax_part.ptr(), M_);
+                                 .select = kernels::drafter::candidate_topk_variant(mqb::blocks::CandidateHead::kWidth),
+                                 .gate = card_.head_choice()}
+          .record(kernels_(), launch(), b_.x.ptr(), b_.logits.ptr(), b_.partials.ptr(), b_.argmax_part.ptr(), std::max(M_, 2u));
+    }
+    if (form_.whole) {
+      const StepLinear l = linear(lm);
+      l.as(kernels_(), launch(), l.bind(M_), b_.x.ptr(), b_.logits.ptr());
+      if (!form_.coarse) best.parts(kernels_(), launch(), b_.logits.ptr(), b_.argmax_part.ptr(), M_);
+    }
     best.pick(kernels_(), launch(), words_, b_.argmax_part.ptr());
   }
   // `last`: the rows one card's second stage writes.
@@ -594,23 +580,27 @@ void record_step(Card& card, const ListKey& key, l0::CmdList& into) {
   }
 }
 
-void record_draft(Card& card, const mqb::speculation::StepList& list, l0::CmdList& into) {
+void record_draft(Card& card, const mqb::speculation::StepList& list, DraftHalf half, l0::CmdList& into) {
   Share& s = card.share();
   const size_t row = s.shape.hidden_row();
   if (list.rows == 1) {
     const RequestAt& q = s.requests.at(list.requests[0]);
     float* const logits = s.head->logits.as<float>() + size_t(list.step) * Qwen35::kVocab;
-    if (list.step == 0) into.copy(s.head->dh.ptr(), q.hidden, row);
+    if (list.step == 0 && half == DraftHalf::Layer) into.copy(s.head->dh.ptr(), q.hidden, row);
     Walk w(card, 1, into);
-    w.drafts(&q.card->draft, s.shape.pages == Pages::InOrder ? nullptr : q.pages).draft(s.head->dh.ptr(), logits);
+    w.drafts(&q.card->draft, s.shape.pages == Pages::InOrder ? nullptr : q.pages);
+    if (half == DraftHalf::Layer) return w.draft(s.head->dh.ptr());
+    w.ranked(logits);
     return w.odds(logits, &q.card->draft);
   }
   DraftWords& words = *s.draft_words(s.words);
   uint8_t* const chain = card.hidden_at(card.saved_row() + 2 * kWideRows);
-  if (list.step == 0)
+  if (list.step == 0 && half == DraftHalf::Layer)
     for (uint32_t m = 0; m < list.rows; ++m) into.copy(chain + m * row, s.requests.at(list.requests[m]).hidden, row);
   Walk w(card, list.rows, into);
-  w.drafts(&words.step, s.table.ptr(), &words.rows).draft(chain, s.scratch.logits.as<float>());
+  w.drafts(&words.step, s.table.ptr(), &words.rows);
+  if (half == DraftHalf::Layer) return w.draft(chain);
+  w.ranked(s.scratch.logits.as<float>());
   for (uint32_t m = 0; m < list.rows; ++m) w.odds(s.scratch.logits.as<float>() + size_t(m) * s.head_rows(), &words.odds[m]);
 }
 

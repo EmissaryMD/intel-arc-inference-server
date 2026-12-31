@@ -26,14 +26,11 @@
 // t + shift (decodable below); a compressed key is roped at its group's first token, so the group a decode starts in
 // counts too.
 //
-// **Rows.** Tokens [at, at + n) of each mqb::media_tower::Placed::At take its bf16 rows instead of the embedding table's: a chunk
-// stages the rows it overlaps (its row r at staging row row0 + r) and the walk copies them over the gathered x.
+// **Rows.** Tokens [at, at + n) of each mqb::media_tower::Placed::At take its bf16 rows instead of the embedding table's: XMXCaesar
+// stages those a chunk holds (mqb/prefill/inputs.h) and the walk copies them over the gathered x.
 namespace model::qwen_vision {
 
 inline constexpr uint32_t kMediaBlock = 4;   // the indexer's compressed block (Qwen4's indexer: kernels::sparse_attention::kBlock)
-
-// One chunk's rows taken from the media: {first row, count}, ascending, in chunk rows.
-using MediaRuns = std::vector<std::array<uint32_t, 2>>;
 
 // what a request that sets media must keep true; throws naming what is wrong
 inline void check_media(const mqb::media_tower::Placed& m, uint32_t hidden) {
@@ -75,82 +72,41 @@ inline bool media_decodable(const mqb::media_tower::Placed* m, uint32_t from, ui
   return true;
 }
 
-// The chunk of C tokens at `pos`: its rotary positions into pos3 (u32 [pos % kMediaBlock + C][3]) and, where the media
-// has rows over it, those rows into `stage` (bf16, the chunk's row r at row0 + r; null: the media has no rows) with
-// their chunk rows in `runs`.
-inline void fill_chunk_media(const mqb::media_tower::Placed* m, uint32_t pos, uint32_t C, uint32_t hidden, uint32_t* pos3,
-                             uint16_t* stage, uint32_t row0, MediaRuns& runs) {
+// The rotary positions of C tokens at `pos` into pos3 (u32 [pos % kMediaBlock + C][3]).
+inline void fill_positions(const mqb::media_tower::Placed* m, uint32_t pos, uint32_t C, uint32_t* pos3) {
   const uint32_t lo = pos - pos % kMediaBlock;
   for (uint32_t t = lo; t < pos + C; ++t) {
     const std::array<uint32_t, 3> p = media_position(m, t);
     std::memcpy(pos3 + size_t(t - lo) * 3, p.data(), sizeof(p));
   }
-  runs.clear();
-  if (!m) return;
-  for (const mqb::media_tower::Placed::At& r : m->files) {
-    const uint32_t n = uint32_t(r.rows.bf16->size() / hidden);
-    const uint32_t a = std::max(r.at, pos), b = std::min(r.at + n, pos + C);
-    if (a >= b) continue;
-    std::memcpy(stage + size_t(row0 + a - pos) * hidden, r.rows.bf16->data() + size_t(a - r.at) * hidden,
-                size_t(b - a) * hidden * 2);
-    runs.push_back({a - pos, b - a});
-  }
 }
 
-// A part's pictures as its walk reads them: `pos3` goes to the attention's writers, `rows` over the embedding's.
-struct ChunkRows {
-  // u32 [pos % kMediaBlock + C][3]: (t, h, w) of tokens pos - pos % kMediaBlock .. pos + C - 1, on the card
-  const uint32_t* pos3 = nullptr;
-  const uint16_t* rows = nullptr;   // bf16 [C][hidden], host memory: the part's row r at r, valid in `runs`; null: none
-  std::span<const std::array<uint32_t, 2>> runs{};   // the part's rows they replace: {first, count}, ascending
-
-  // Those among the part's rows [lo, hi) over the embedding's, the part's first row at `x`.
-  void over(mqb::prefill::Context& cx, void* x, uint32_t hidden, uint32_t lo = 0, uint32_t hi = UINT32_MAX) const {
-    const size_t row = size_t(hidden) * 2;
-    for (const std::array<uint32_t, 2>& run : runs) {
-      const uint32_t a = std::max(run[0], lo), b = std::min(run[0] + run[1], hi);
-      if (a < b) cx.copy(static_cast<uint8_t*>(x) + a * row, reinterpret_cast<const uint8_t*>(rows) + a * row, (b - a) * row);
-    }
-  }
-};
-
-// What one chunk stages its pictures in: the positions of its parts back to back, written in host memory and copied to
-// the card once (every attention writer of every layer reads them), and, made at the first chunk with pictures, their
-// rows in host memory (copied once over the embedding's). Staged anew once the list that read it has ended, as the
-// chunk's ids are.
+// What one chunk stages its rotary positions in, those of its parts back to back: written in host memory and copied to the
+// card once, as every attention writer of every layer reads them. Staged anew once the list that read it has ended.
 class RowStage {
  public:
   // The rows of positions a chunk of at most `rows` rows in `parts` parts has.
   static size_t positions(uint32_t rows, uint32_t parts) { return size_t(rows) + kMediaBlock * parts; }
 
-  RowStage(l0::Context& ctx, uint32_t rows, uint32_t parts, uint32_t hidden)
-      : ctx_(ctx), most_(rows), hidden_(hidden),
-        host_(ctx, l0::MemKind::Host, positions(rows, parts) * 12), runs_(parts) {}
+  RowStage(l0::Context& ctx, uint32_t rows, uint32_t parts) : host_(ctx, l0::MemKind::Host, positions(rows, parts) * 12) {}
 
   // A chunk begins: its positions go to `card`, u32 [positions(rows, parts)][3] on the card.
-  void begin(uint32_t* card) { card_ = card, at_ = 0, parts_ = 0; }
-  // The part of C tokens at `pos`, rows [row0, row0 + C) of the chunk; `m` null: a text request (index positions).
-  ChunkRows stage(const mqb::media_tower::Placed* m, uint32_t pos, uint32_t C, uint32_t row0) {
-    const bool pictures = m && !m->files.empty();
-    if (pictures && !rows_) rows_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, size_t(most_) * hidden_ * 2);
-    uint16_t* const to = pictures ? rows_->as<uint16_t>() : nullptr;
+  void begin(uint32_t* card) { card_ = card, at_ = 0; }
+  // The part of C tokens at `pos`; `m` null: a text request (index positions). Where the card has them, u32
+  // [pos % kMediaBlock + C][3]: (t, h, w) of tokens pos - pos % kMediaBlock .. pos + C - 1.
+  const uint32_t* stage(const mqb::media_tower::Placed* m, uint32_t pos, uint32_t C) {
     const size_t at = size_t(at_) * 3;
-    MediaRuns& runs = runs_.at(parts_++);
-    fill_chunk_media(m, pos, C, hidden_, host_.as<uint32_t>() + at, to, row0, runs);
+    fill_positions(m, pos, C, host_.as<uint32_t>() + at);
     at_ += pos % kMediaBlock + C;
-    return {card_ + at, to ? to + size_t(row0) * hidden_ : nullptr, runs};
+    return card_ + at;
   }
   // The positions staged since begin() to the card, before the chunk's first launch reads them.
   void upload(mqb::prefill::Context& cx) { cx.copy(card_, host_.ptr(), size_t(at_) * 12); }
 
  private:
-  l0::Context& ctx_;
-  uint32_t most_, hidden_;
   uint32_t* card_ = nullptr;
   l0::Mem host_;
-  std::unique_ptr<l0::Mem> rows_;
-  std::vector<MediaRuns> runs_;
-  uint32_t at_ = 0, parts_ = 0;
+  uint32_t at_ = 0;
 };
 
 }  // namespace model::qwen_vision

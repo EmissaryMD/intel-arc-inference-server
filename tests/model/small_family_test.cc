@@ -83,10 +83,11 @@ bool refuses(const std::function<void()>& f) {
   return false;
 }
 
-// `family`: another one than the registry's.
+// `family`: another one than the registry's, whose lists of one request hand experts off to the CPU.
 void test(std::span<l0::Context* const> cards, model::KvForm kv, bool defers, const model::ModelFamily* family = nullptr) {
   model::CheckpointFacts facts;
   facts.model_type = defers ? "small-defers" : "small";
+  const bool on_cpu = family != nullptr;
   if (!family) family = model::family_of(facts);
   CHECK(family != nullptr);
   const small::SmallText model(kv);
@@ -98,9 +99,12 @@ void test(std::span<l0::Context* const> cards, model::KvForm kv, bool defers, co
 
   // one row at a time, past the end of the near list and of its first recording
   Chat a = chat(copy, 0, 5, 0);
+  const uint32_t handed_off = small::steps_handed_off();
   for (uint32_t i = 0; i < 60; ++i) plain(copy, a);
   CHECK(right_text(a));
-  CHECK_EQ(copy.recordings, 3u);   // near for 32 positions, near again, far
+  CHECK_EQ(small::steps_handed_off() - handed_off, on_cpu ? 60u : 0u);
+  // near for 32 positions, near again, far: the list without the hand-offs and, where the steps take it, the one with them
+  CHECK_EQ(copy.recordings, on_cpu ? 6u : 3u);
 
   // the list behind a step, and the row's logits
   Chat b = chat(copy, 1, 9, 1);

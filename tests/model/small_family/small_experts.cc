@@ -277,7 +277,6 @@ struct IntoList final : Recorder {
   void copy(void* dst, const void* src, size_t bytes) override { list.copy(dst, src, bytes); }
   void signal(ze_event_handle_t e) override { list.barrier_signal(e); }
   void wait(ze_event_handle_t e) override { list.wait_event(e); }
-  void reset(ze_event_handle_t e) override { list.reset_event(e); }
 };
 
 constexpr mqb::blocks::ExpertShape kShape{.experts = kExperts, .per_row = kChosen, .tile = kTile, .item = kItem, .shared = true};
@@ -349,9 +348,11 @@ SmallExperts::SmallExperts(l0::Context& ctx, l0::Module& module, uint32_t cards,
     pages_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Reserved, page);
     segment_ = std::make_unique<mqb::mnemosyne::ElasticKv>(*vm_, std::vector{mqb::mnemosyne::KvSlice{pages_->as<uint8_t>(), page}}, 0, 1, 1);
   }
+  // one reads ahead whatever the rows, the other from a few of them and two chunks on; one layer has no copy to defer
   static constexpr mqb::experts::Settings kPrompt{.lend = {{mqb::experts::Memory::Prompt}, 1}, .ahead = 2, .host = {}, .copy_from_rows = 1,
-                                                  .copy_piece_mb = 0},   // its walk defers no copy
-      kPool{.lend = {{mqb::experts::Memory::Pool}, 1}, .ahead = 2, .host = {}, .copy_from_rows = 1, .copy_piece_mb = 0};
+                                                  .copy_from_chunks = 1, .pieces_from_rows = UINT32_MAX, .copy_piece_mb = 1},
+      kPool{.lend = {{mqb::experts::Memory::Pool}, 1}, .ahead = 2, .host = {}, .copy_from_rows = 6, .copy_from_chunks = 2,
+            .pieces_from_rows = UINT32_MAX, .copy_piece_mb = 1};
   experts_ = std::make_unique<mqb::experts::Experts>(ctx, part_, pool ? kPool : kPrompt, [this](const std::vector<uint64_t>& rows) {
     if (changed_) changed_(rows);
   });
@@ -391,10 +392,12 @@ void SmallExperts::step(l0::CmdList& into, uint32_t rows, bool several, const mq
       });
 }
 
-void SmallExperts::chunk(l0::CmdList& into, uint32_t rows, bool ahead, void* sums) {
+void SmallExperts::chunk(l0::CmdList& into, const mqb::prefill::Chunk& chunk, void* sums) {
+  const uint32_t rows = chunk.rows;
   IntoList to(module_, into);
   to.run({.entry = "small_moe_route", .lanes = 16, .y = rows}, args(x_.ptr(), route_.ptr()));
-  mqb::experts::Reader reader(experts_->shared(true, true, false), 0, 1, kExperts, {});
+  std::optional<mqb::experts::Reader> ahead;
+  if (const std::optional<mqb::experts::View> v = experts_->reads(chunk)) ahead.emplace(*v, 0, 1, kExperts, nullptr);
   ExpertChunk c;
   c.rows = rows;
   c.widths = widths_;
@@ -409,7 +412,7 @@ void SmallExperts::chunk(l0::CmdList& into, uint32_t rows, bool ahead, void* sum
   c.gathered = gathered_.ptr();
   c.inner = inner_.ptr();
   c.out = out_.ptr();
-  if (ahead) reader.begin(), c.ahead = &reader;
+  if (ahead) ahead->begin(), c.ahead = &*ahead;
   mqb::blocks::ExpertLayer::chunk(c, to);
   to.run({.entry = "small_moe_combine", .lanes = 16, .y = rows}, args(header_.ptr(), pairs_.ptr(), out_.ptr(), sums));
 }

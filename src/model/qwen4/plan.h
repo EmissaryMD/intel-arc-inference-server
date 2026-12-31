@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,6 +16,7 @@
 #include "mqb/experts/host_room.h"
 #include "mqb/experts/pool_loans.h"
 #include "mqb/experts/settings.h"
+#include "mqb/experts/start.h"
 #include "mqb/experts/tier.h"
 #include "mqb/prefill/cut.h"
 #include "mqb/speculation/tapped_rows.h"
@@ -73,10 +73,10 @@ FamilyCard::Memory least(const Model& m, uint32_t rank);
 
 // What the shares do with `bytes` a card. `tables`: the n-gram table and the embedding are in host memory already.
 struct Settled {
-  std::optional<mqb::experts::Tier> tier, tier1;   // each card's resident experts
+  std::vector<mqb::experts::Tier> tier;    // each card's resident experts; none: a model without
   uint32_t prompt_rows = 0;                // the prompt chunk's most rows
   std::array<size_t, kQ4TpCards> mixer_slabs{}, residual_slabs{};
-  uint32_t pool_segment = 0, pool_borrow = 0;                 // the K/V pool's growth into the experts' memory
+  mqb::experts::Start::Growth pool;        // the K/V pool's growth into the experts' memory
   size_t in_host = 0;                      // the experts on no card and the embedding, in host memory
 };
 // What a start holds with a prompt scratch of `rows` rows (ModelFamily::at_width), `bytes` a card.

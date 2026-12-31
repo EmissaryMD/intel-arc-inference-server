@@ -40,6 +40,11 @@ class Book {
   // Whether a list takes this deal: `rows[i]` rows, the pending id among them, for the round's i-th request, which may
   // write `room[i]`.
   bool takes(int list, std::span<const uint32_t> rows, std::span<const uint32_t> room) const;
+  // ... and, of a deal it takes, the one with the i-th request's rows raised to `rows`, `total` rows in all.
+  bool takes_more(int list, size_t i, uint32_t rows, uint32_t total, uint32_t room) const {
+    const ListFacts& l = facts(list);
+    return total <= l.rows && rows <= room && (l.run == 0 || rows <= l.run) && (l.deal.empty() || rows <= l.deal[i]);
+  }
   // Whether a deal it takes is one it can run: a `whole` list runs none that leaves rows of it over.
   bool fills(int list, std::span<const uint32_t> rows) const;
   // The rows a list has for the round's i-th request where each has a place of its own; UINT32_MAX: they are any request's.

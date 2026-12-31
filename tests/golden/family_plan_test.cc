@@ -1,9 +1,15 @@
 // What a start takes of its cards, as mqb::serve::plan_copies answers b70-serve before anything is loaded, whatever the model.
 // No card: the checkpoint's own description is read, no weight.
-//   family_plan_test <snapshot> [--memory GB of a card] and family_run.h's options (a drafter, options of the model)
+//   family_plan_test <snapshot> [--memory GB of a card] [--floor positions] [--bytes | --rows] and family_run.h's options (a drafter,
+//   options of the model; --free: with the lists that round a row otherwise, --trees: with those of draft trees)
+// --bytes: instead of the checks, for each of these starts, with image rows and without, what it settles on and every part of
+// each card's plan to the byte: as it settles, and at the whole trained context for every request. Two builds that plan
+// alike print the same text.
+// --rows: instead of the checks below, that no list of a step, for each number of cards and requests, has more rows than the
+// drafter beside the model takes in this build (mqb::speculation::Kind::step_rows).
 // For every number of cards of a copy, prompt pass and K/V form the model has, and 1, 2, 4 ... requests up to its most:
 //   - a start with --max-len auto fits where the plain start on as many cards does: no option takes a start away, and
-//     the length does not fall under the floor where the plain start reaches it
+//     the length does not fall under the floor (--floor: another than the start's own) where the plain start reaches it
 //   - at the length it settled on, and at the whole trained context for every request, the plan is made of whole pages:
 //     a page more costs every card its K/V and, beside it, at most the requests' tables of pages; a model that does
 //     not write has no pages and no K/V
@@ -19,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string>
@@ -32,8 +39,14 @@
 int main(int argc, char** argv) {
   using namespace family;
   double gb = 32.53;
+  uint32_t least = mqb::serve::kFloorLen;
+  bool bytes = false, rows_only = false;
   const Args args(argc, argv, [&](int& i) {
-    if (std::string(argv[i]) != "--memory" || i + 1 >= argc) return false;
+    if (std::string(argv[i]) == "--bytes") return bytes = true;
+    if (std::string(argv[i]) == "--rows") return rows_only = true;
+    if (i + 1 >= argc) return false;
+    if (std::string(argv[i]) == "--floor") return least = uint32_t(std::stoul(argv[++i])), true;
+    if (std::string(argv[i]) != "--memory") return false;
     gb = std::stod(argv[++i]);
     return true;
   });
@@ -57,10 +70,11 @@ int main(int argc, char** argv) {
   const auto& int8_line = info.settings->prompt.int8;
   uint32_t bad = 0, starts = 0;
   for (const uint32_t cards : info.settings->cards()) {
-    const auto settle = [&](model::PromptPass pass, model::KvForm kv, uint32_t requests, uint32_t copies, size_t beside,
+    const auto settle = [&](mqb::prefill::Pass pass, model::KvForm kv, uint32_t requests, uint32_t copies, size_t beside,
                             uint32_t rows = 0) {
       model::CopyAsk ask{.kv = kv, .pass = pass, .media = beside != 0, .options = options};
       ask.chunk_rows = rows;
+      ask.deterministic = !args.free;
       drafter.into(ask);
       const std::vector<std::vector<size_t>> memory(copies, std::vector<size_t>(cards, size_t(gb * 1e9)));
       try {
@@ -77,10 +91,26 @@ int main(int argc, char** argv) {
       std::printf("%u card%s of %.2f GB: no start\n", cards, cards == 1 ? "" : "s", gb);
       continue;
     }
-    const uint32_t floor = std::min(mqb::serve::kFloorLen, plain[0].ask.max_len);
-    for (const model::PromptPass pass : info.passes)
+    if (rows_only) {
+      for (uint32_t requests = 1; requests <= info.requests_a_card * cards; requests *= 2) {
+        const std::vector<mqb::serve::CopyPlan> start = settle(info.passes[0], forms[0], requests, 1, 0);
+        if (start.empty()) continue;   // more than the cards hold
+        ++starts;
+        mqb::prefill::Room room;
+        const auto taps = model.beside(checkpoint.facts(), start[0].ask, 0, cards, room);
+        const uint32_t has = taps ? taps->most_step_rows() : 0;
+        const uint32_t takes = drafter.kind ? drafter.kind->step_rows({.path = drafter.path, .most = drafter.most}, cards, requests)
+                                            : UINT32_MAX;
+        std::printf("%u card%s, %2u requests: lists of up to %u rows, the drafter takes %s\n", cards, cards == 1 ? "" : "s", requests, has,
+                    takes == UINT32_MAX ? "any" : std::to_string(takes).c_str());
+        bad += has > takes;
+      }
+      continue;
+    }
+    const uint32_t floor = std::min(least, plain[0].ask.max_len);
+    for (const mqb::prefill::Pass pass : info.passes)
       for (const model::KvForm kv : forms) {
-        const bool int8 = pass == model::PromptPass::L0Int8;
+        const bool int8 = pass == mqb::prefill::Pass::L0Int8;
         if (chooses) {
           const std::string flag = kv == model::KvForm::Int8 ? "int8" : "bf16";
           const model::Int8Cache* const bound = int8 && int8_line && int8_line->cache ? &*int8_line->cache : nullptr;
@@ -102,6 +132,34 @@ int main(int argc, char** argv) {
         }
         for (uint32_t requests = 1; requests <= info.requests_a_card * cards; requests *= 2) {
           ++starts;
+          if (bytes) {
+            for (const size_t beside : {size_t(0), size_t(1)}) {   // a byte beside the plan: a start with image rows
+              const std::vector<mqb::serve::CopyPlan> start = settle(pass, kv, requests, 1, beside);
+              std::printf("%u cards, %s pass, %s K/V, %u requests%s: ", cards, int8 ? "int8" : "l0",
+                          kv == model::KvForm::Int8 ? "int8" : "bf16", requests, beside ? ", image rows" : "");
+              if (start.empty()) {
+                std::printf("no start\n");
+                continue;
+              }
+              const model::CopyAsk& ask = start[0].ask;
+              const auto growth = model.pool_growth(ask, cards);
+              std::printf("%u positions, %u pages (from %u, by %u), chunks of %u rows\n", ask.max_len, ask.pool_pages, growth.start,
+                          growth.step, ask.chunk_rows);
+              model::CopyAsk whole = ask;
+              whole.max_len = info.trained_context;
+              whole.pool_pages = info.writes ? mqb::mnemosyne::kv_pages(info.trained_context) * requests : 0;
+              for (const model::CopyAsk* const a : std::initializer_list<const model::CopyAsk*>{&ask, &whole})
+                for (uint32_t r = 0; r < cards; ++r) {
+                  const model::FamilyCard::Memory m = mqb::serve::share_of(model, checkpoint.facts(), *a, r, cards);
+                  std::printf("  %s, card %u: weights %zu, K/V %zu, state %zu, scratch %zu, host %zu, later %zu", a == &ask ? "settled" : "whole",
+                              r, m.weights, m.kv, m.state, m.scratch, m.host, m.later);
+                  if (a == &ask) std::printf(", spare %zu", start[0].spare.at(r));
+                  for (const std::string_view p : m.int8) std::printf(" %.*s", int(p.size()), p.data());
+                  std::printf("\n");
+                }
+            }
+            continue;
+          }
           const std::vector<mqb::serve::CopyPlan> start = settle(pass, kv, requests, 1, 0);
           std::printf("%u card%s, %s pass, %s K/V, %2u requests: ", cards, cards == 1 ? "" : "s", int8 ? "int8" : "l0",
                       kv == model::KvForm::Int8 ? "int8" : "bf16", requests);
@@ -116,7 +174,7 @@ int main(int argc, char** argv) {
             const auto at = [&](uint32_t len, uint32_t pages) {
               model::CopyAsk a = ask;
               a.max_len = len, a.pool_pages = pages;
-              return model.plan(checkpoint.facts(), a, r, cards);
+              return mqb::serve::share_of(model, checkpoint.facts(), a, r, cards);
             };
             const uint32_t all = info.writes ? mqb::mnemosyne::kv_pages(info.trained_context) * requests : 0;
             const model::FamilyCard::Memory here = at(ask.max_len, ask.pool_pages);

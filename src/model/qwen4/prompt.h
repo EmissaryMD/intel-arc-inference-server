@@ -21,6 +21,7 @@
 #include "mqb/blocks/control.h"
 #include "mqb/experts/ahead.h"
 #include "mqb/prefill/context.h"
+#include "mqb/prefill/cut.h"
 #include "mqb/prefill/kernels.h"
 
 // Qwen3.8-Flash-Next's prefill - one chunk of at most kPfC positions (or kPfCWide, the
@@ -94,15 +95,6 @@ std::unique_ptr<mqb::prefill::Int8State> prepare_pf_int8(l0::Context& ctx, mqb::
 static_assert(mqb::blocks::gpu_state::buffers_problem<l0::Mem, Qwen4ExpPrefillScratch, PrefillSizes>().empty(),
               mqb::blocks::gpu_state::buffers_problem<l0::Mem, Qwen4ExpPrefillScratch, PrefillSizes>());
 
-// A chunk's (a run's) PLE q rows the host reads from the drive (--n-gram-location ssd): host rows [C][16][160], and the
-// event its gather waits for on the device, signalled once they are there (null: they are there already).
-struct Q4PleRows {
-  const void* rows = nullptr;
-  ze_event_handle_t ready = nullptr;
-  Q4PleRows() = default;
-  Q4PleRows(const void* r, ze_event_handle_t e = nullptr) : rows(r), ready(e) {}
-};
-
 // One request's rows of a chunk: C rows at its position pos, rows [row0, row0 + C) of the chunk. A request whose rows
 // hold a snapshot point has a run up to it and one behind it.
 struct Q4PfRun {
@@ -110,7 +102,7 @@ struct Q4PfRun {
   Qwen4ExpBuffers* b = nullptr;              // the request's buffers on this card: its KV pages, GDN state and rings
   const mqb::blocks::Control* ctl = nullptr; // host memory: pos and n_active the run's
   const uint32_t* ids = nullptr;
-  Q4PleRows ple = {};                        // --n-gram-location ssd: its staged PLE q rows
+  mqb::prefill::Brought ple{};                // --n-gram-location ssd: its PLE q rows [C][16][160], which the host brings
   // The MTP head's pass over the rows, on the head's card: the head's K/V for every position the model has, one behind
   // it (pos - 1 .. pos + C - 2), under its own Control. Of every run or of none
   Qwen4ExpMtpBuffers* head = nullptr;
@@ -118,9 +110,9 @@ struct Q4PfRun {
   // The drafter's taps of the rows from tap0 on, bf16 [row][tap][hidden]; null: none
   void* taps = nullptr;
   uint32_t tap0 = 0;
-  // Its pictures and rotary positions, where the shape set's binaries read them (kernels::shapes_of's mrope);
-  // else no positions
-  model::qwen_vision::ChunkRows media{};
+  // Its rotary positions on the card (qwen_vision::RowStage::stage), where the shape set's binaries read them
+  // (kernels::shapes_of's mrope); else null
+  const uint32_t* pos3 = nullptr;
   // It ends its prompt: its last row as the head reads it goes to this place of Q4PromptCard::kept (q4_last_row_bytes
   // each) - the residual row, what is not folded into it yet and its inject weights -, so that later chunks have the
   // scratch while the head waits
@@ -207,6 +199,7 @@ struct Q4PromptChunk {
   const mqb::blocks::Control* rctl = nullptr;
   mqb::blocks::Control* pctl = nullptr;
   bool split = false;
+  const mqb::prefill::Chunk* chunk = nullptr;   // the rows of files it holds
   bool turned_apart = false;   // the int3 layers' experts run in two units: the rotation's words cross on the copy engine, not through the mailbox
   const mqb::experts::View* ring = nullptr;    // the host-memory experts read ahead, or null (read in place)
   // Called once run h's part of layer l is recorded (`ple`: its n-gram state; l the layers' count: the head's pass): the

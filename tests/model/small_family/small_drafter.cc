@@ -156,9 +156,16 @@ bool walk(const ze_null::Launch& l) {
     std::vector<float> scores(ids.size());
     ze_null::read(l.ptr(3) + size_t(b.row0) * kTopK * 4, ids.data(), ids.size() * 4);
     ze_null::read(l.ptr(4) + size_t(b.row0) * kTopK * 4, scores.data(), scores.size() * 4);
+    const mqb::speculation::dflash::Walk w = mqb::speculation::dflash::walk_rows(
+        {none.data(), none.data(), hid.data(), kVocab, kRank, 0.0f}, ids.data(), scores.data(), kTopK, b.k, b.pos,
+        b.anchor, b.temperature, b.seed);
     Readout o{};
-    mqb::speculation::dflash::walk_rows({none.data(), none.data(), hid.data(), kVocab, kRank, 0.0f}, ids.data(), scores.data(),
-                               b.k, b.pos, b.anchor, b.temperature, b.seed, o);
+    o.k = b.k, o.anchor = b.anchor, o.pos = b.pos;
+    std::ranges::copy(w.ids, o.ids);
+    std::ranges::copy(w.chosen, o.chosen);
+    std::ranges::copy(ids, o.cand[0]);
+    std::ranges::copy(scores, o.unary[0]);
+    std::ranges::copy(w.scores, o.scores[0]);
     ze_null::write(l.ptr(6 + z), &o, mqb::speculation::dflash::kDraftOutRows8);
   }
   return true;

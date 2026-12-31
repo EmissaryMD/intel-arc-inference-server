@@ -393,16 +393,14 @@ void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const 
     throw std::logic_error("qwen4exp::apply_tier: the tier is not this descriptor's layers x experts");
   for (DevicePlan& dp : p) {
     dp.vram_experts = dp.routed_experts = 0;
-    uint32_t lo = d.experts;   // the read ahead's two buffers: the layer with the most misses
     for (uint32_t l = 0; l < d.layers; ++l) {
       dp.vram_experts += t.n_vram(l);
       dp.routed_experts += d.experts;
-      lo = std::min(lo, t.n_vram(l));
     }
     dp.host_experts = host_bytes(t, d);
     dp.weights -= dp.host_experts;
     dp.model -= dp.host_experts;
-    dp.prefill_scratch += 2 * mqb::experts::ahead_buffer(d.experts, lo, q4_expert_bytes_max(d));
+    dp.prefill_scratch += mqb::experts::ahead_bytes(t, q4_expert_bytes_max(d));
   }
 }
 
@@ -483,10 +481,10 @@ TpI8Slot tp_i8_slot(const model::Qwen4ExpDesc& d, uint32_t rows) {
 
 // --- the prompt pass's chunk rows ------------------------------------------------------------------------------
 size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one,
-                     size_t ring) {
+                     size_t ahead) {
   const PrefillSizes s = prefill_sizes(c, max_len, rows);   // what Units::lend lends
   size_t b = s.xg + s.h + s.partials + s.slab + s.gdn + s.o + s.q16 + s.attn_out + s.idx_f32 + s.xn + s.x + s.down_f32 +
-             s.y + 2 * ring;
+             s.y + ahead;
   if (tp_one) {   // the chunks' fold slots and the down GEMM's rows
     const PfDevSizes t = pf_dev_sizes(*tp_one, kTpCards, rows, false);
     b += t.fold + t.yf;
@@ -522,18 +520,6 @@ uint32_t pf_asked_rows(uint32_t C, uint32_t widest) {
     throw std::runtime_error(std::format("--prefill-chunk {:d}: this model's prompt pass takes at most {:d} rows", C,
                                          widest));
   return rows;
-}
-
-double lent_step_ms(const model::Qwen4ExpDesc& d, mqb::experts::Budget b, uint32_t max_len, uint32_t rows,
-                    const std::vector<uint32_t>* counts, bool cpu) {
-  const bool tp = b.cards.size() > 1;
-  const model::Qwen4ExpDesc c = tp ? model::q4_tp_card(d, 0) : d;
-  // decode's residents: the budget's room plus what the prompt scratch lends between prompts (the fill's rank either way)
-  if (model::q4_settings(d).experts->lends(mqb::experts::Memory::Prompt))
-    for (mqb::experts::Budget::Card& x : b.cards)
-      if (x.room.bytes > 0) x.room.bytes += pf_lend_bytes(c, max_len, rows, tp ? &d : nullptr, x.ahead);
-  const double h = mqb::experts::fill(b, 0, counts).share(counts ? std::span<const uint32_t>(*counts) : std::span<const uint32_t>());
-  return mqb::experts::token_ms(b.read_other, b.read_routed, h, cpu && !tp);
 }
 
 // --- the MTP head, the verify and draft lists ---------------------------------------------------------
@@ -680,12 +666,6 @@ size_t state_snapshot_bytes(const model::Qwen4ExpDesc& d, bool mtp) {
   b += qsa * kSnapTailRows * key_bytes(d);
   if (mtp) b += kSnapTailRows * key_bytes(d) + size_t(d.hc_n()) * 2;
   return b;
-}
-
-size_t kv_snapshot_bytes(const model::Qwen4ExpDesc& d, uint32_t begin, uint32_t end, bool mtp) {
-  const size_t layers = size_t(d.qsa_before(d.layers)) + (mtp ? 1 : 0);
-  const size_t n = end - begin, blocks = end / d.idx_compress - begin / d.idx_compress;
-  return layers * (n * 2 * (kv_row_bytes(d) + kv_scale_row_bytes(d)) + blocks * idx_key_slot_bytes(d));
 }
 
 std::vector<SnapRun> state_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, bool mtp) {

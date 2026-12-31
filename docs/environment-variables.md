@@ -55,7 +55,7 @@ Each variable replaces a choice the engine makes itself.
 |---|---|---|---|
 | `B70_FP32_OPS` | `--prefill-backend l0-int8` | per model | which operands of the int8 prompt pass are quantised from fp32 values: `all`, `none`, or a comma list of the names in `src/mqb/prefill/fp32_operands.h` |
 | `B70_TP_I8_SUMS` | the prompt pass on two cards (`tp`) | per model: int8 rows on Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5 with `--prefill-backend l0-int8` | how the two cards' partial results cross: `1` as int8 rows, `0` as bf16 rows |
-| `B70_EXPERTS_RESIDENT` | Qwen3.8-Flash-Next | the planner's choice | where the routed experts are placed: `all`, `none`, `random:<fraction>:<seed>` or `adversarial`, which puts the most used experts in host memory. The output is the same for every placement |
+| `B70_EXPERTS_RESIDENT` | Qwen4-35B-A3B, Qwen3.8-Flash-Next, Mistral 5 Nano | the planner's choice | where the routed experts are placed: `all`, `none`, `random:<fraction>:<seed>` or `adversarial`, which puts the most used experts in host memory. The output is the same for every placement |
 | `B70_CPU_EXPERTS_AVX2` | experts computed on the CPU | off | `1` uses the AVX2 code path on a CPU with AVX-512 |
 | `B70_REQUIRE_GPU_LOCK` | every program that opens a card | off | for machines on which GPU jobs share a lock: opening a card fails unless `B70_GPU_LOCK_HELD` is set too, which the lock's wrapper does |
 

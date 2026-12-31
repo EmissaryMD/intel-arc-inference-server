@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "common/json.h"
+#include "mqb/loader/config_check.h"
 #include "mqb/loader/safetensors.h"
 
 namespace model::d1 {
@@ -41,16 +42,8 @@ void check_int8_export(const std::string& path, const model::Lfm3Desc& d) {
     bad("quantised from " + (repo && repo->is_string() ? repo->str() : std::string("?")) + " at " +
         (rev && rev->is_string() ? rev->str() : std::string("?")) + ", not " + d.name + "'s " + src.repo + " at " +
         src.revision);
-  const common::json::Value* types = model->find("layer_types");
-  if (!types || !types->is_array() || types->arr().size() != d.layers) bad("its layer types are not the checkpoint's");
-  for (uint32_t l = 0; l < d.layers; ++l) {
-    const std::string t = types->arr()[l].is_string() ? types->arr()[l].str() : "";
-    const model::Lfm3Layer k = d.kinds[l];
-    const char* want = k == model::Lfm3Layer::Conv ? "conv" : k == model::Lfm3Layer::Full ? "full_attention"
-                                                                                            : "sliding_attention";
-    if (t != want)
-      bad("layer " + std::to_string(l) + "'s type is not the checkpoint's");
-  }
+  mqb::loader::check_layer_kinds(model->find("layer_types"), "layer_types", d.layers, model::kLfm3LayerNames,
+                                 [&](uint32_t l) { return d.kinds[l]; }, bad);
 }
 
 }  // namespace model::d1

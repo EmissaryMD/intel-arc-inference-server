@@ -25,8 +25,8 @@ namespace model::q38 {
 // The best ids of a row: C candidates of the build's kernel, over this card's share of the head; "": none is built.
 std::string best_variant(const Shape& shape);
 // The lists of a copy, and the rows of the scratch they need (Shape::scratch_rows is not read).
-Lists lists_for(const Shape& shape, uint32_t draft_most, bool coarse);
-// Whether the head's 2-bit copy is held: a drafter's steps on one card.
+Lists lists_for(const Shape& shape, const CopyAsk& ask, bool coarse);
+// Whether the head's 2-bit copy is held: by the settings, beside a drafter.
 bool holds_coarse(const Shape& shape);
 // The card memory of such a share over `weights` bytes of them.
 FamilyCard::Memory memory_of(const Shape& shape, const Lists& lists, size_t weights);
@@ -50,13 +50,9 @@ class Card final : public FamilyCard {
   bool settled(uint32_t request) const override;
   void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot,
                     std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                 std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) override;
+  std::vector<mqb::speculation::CardRows> kv_tensors() const override;
   void restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image) override;
-  uint32_t kv_behind() const override { return s_.shape.step_head ? 1 : 0; }
   size_t state_bytes() const override;
-  size_t kv_row_bytes() const override;
   uint64_t kv_key() const override;
   void placed(uint32_t request, uint32_t pos, uint32_t pending) override;
   void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override;
@@ -97,7 +93,6 @@ class Card final : public FamilyCard {
   };
   void record_path(l0::CmdList& into);
   void record_ring(l0::CmdList& into);
-  std::vector<mqb::speculation::CardRows> kv_tensors() const;
   void set_own(const ListKey& key, const StepRun& run);
   void set_rows(const ListKey& key, std::span<const StepRun> runs);
   uint32_t rows_of(const ListKey& key) const { return lists_.rows[key.list].rows; }

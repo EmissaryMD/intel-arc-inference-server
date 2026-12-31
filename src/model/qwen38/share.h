@@ -25,7 +25,7 @@
 #include "mqb/blocks/batch_rows.h"
 #include "model/qwen38/buffers.h"
 #include "mqb/blocks/control.h"
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 #include "mqb/media_tower/media.h"
 #include "mqb/speculation/tapped_rows.h"
 
@@ -39,7 +39,7 @@ struct Shape {
   uint32_t requests = 1, max_len = 0, pool_pages = 0;
   Pages pages = Pages::InOrder;       // where the requests' K/V rows lie in the pool
   mqb::mnemosyne::KvCache kv = mqb::mnemosyne::KvCache::Bf16;
-  mqb::prefill::PrefillBackend pass = mqb::prefill::PrefillBackend::L0;
+  mqb::prefill::Pass pass = mqb::prefill::Pass::L0;
   uint32_t chunk_rows = 0;            // the prompt scratch's
   uint32_t scratch_rows = 0;          // the decode scratch's
   uint32_t shared_rows = 0;           // the most rows of a list that several requests share; 0: there is none

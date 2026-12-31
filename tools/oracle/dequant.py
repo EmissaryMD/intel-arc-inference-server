@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU decoders for GPTQ int4, Inkling's expert formats and Mistral 5's MXFP4 experts and FP8 linears.
+"""CPU decoders for GPTQ int4 and the turned rows in front of it, Inkling's expert formats and Mistral 5's MXFP4 experts and FP8 linears.
 
 dequant_gptq computes w = (q - 8) * scale with the product in fp32 and ONE
 cast to bf16 - the same single-rounding path as common::f32_to_bf16 on the
@@ -43,6 +43,16 @@ def dequant_gptq(qweight: torch.Tensor, scales: torch.Tensor, group_size: int = 
     q = nibbles.reshape(k, n)                                           # k = r*8 + i
     w32 = (q.to(torch.float32) - 8.0) * scales.to(torch.float32).repeat_interleave(group_size, dim=0)
     return w32.to(torch.bfloat16)
+
+
+def turn(x: torch.Tensor, block: int) -> torch.Tensor:
+    """x [.., K] times R, a Hadamard matrix over sqrt(block) for every `block` columns (Sylvester's order; R is its own inverse):
+    additions in fp32, rounded once to x's dtype. A row's bits do not depend on the rows beside it."""
+    y, h = x.float().unflatten(-1, (-1, block)), 1
+    while h < block:
+        a, b = y.unflatten(-1, (-1, 2, h)).unbind(-2)
+        y, h = torch.stack((a + b, a - b), -2).flatten(-3), 2 * h
+    return (y * block ** -0.5).flatten(-2).to(x.dtype)
 
 
 def nvfp4_to_f32(codes, scales, amax, denominator):

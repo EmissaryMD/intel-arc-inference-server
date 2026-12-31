@@ -1,6 +1,6 @@
 // The descriptor of a DFlash 2 drafter whose last layer reads every position without RoPE and whose taps are the blocks'
-// reads, at Mistral 5 Nano's shapes, held to a settings entry; and that no build takes it for one with rings alone.
-// Host only.
+// reads, at Mistral 5 Nano's shapes, held to a settings entry; and that the build holds its kernels, and none for the same
+// drafter with rings alone. Host only.
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -11,24 +11,19 @@
 #include "mqb/speculation/kinds/dflash/built.h"
 #include "mqb/speculation/kinds/dflash/dflash.h"
 #include "check.h"
+#include "embeds/test_data.h"
 
 namespace {
 using namespace mqb::speculation::dflash;
 
-const std::string kConfig = R"({
-  "architectures": ["DFlash2DraftModel"], "attention_bias": false,
-  "dflash_config": {"block_size": 16, "conv_group_size": 16, "conv_kernel_size": 4, "mask_token_id": 999,
-    "selector_rank": 256, "selector_top_k": 32, "tap_mode": "block_readout", "target_layer_ids": [0, 10, 19, 29, 39]},
-  "draft_vocab_size": 262144, "head_dim": 128, "hidden_act": "silu", "hidden_size": 3072, "intermediate_size": 12288,
-  "is_causal": false, "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
-    "sliding_attention", "full_attention"],
-  "no_rope_layers": [4], "num_attention_heads": 24, "num_hidden_layers": 5, "num_key_value_heads": 8,
-  "num_target_layers": 40, "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-  "sliding_window": 4096, "vocab_size": 262144})";
+constexpr char kText[] = {
+#embed "../mistral5_dflash/config.json" suffix(, 0)
+};
+const std::string kConfig = kText;
 
 constexpr model::BlockDrafter kEntry{.kind = model::DrafterKind::DFlash2, .hidden = 3072, .heads = {{24, 8, 128}, 3},
     .inter = 12288, .taps = {{0, 10, 19, 29, 39}, 5}, .block = 16, .window = 4096, .whole_layers = 1, .readout = true,
-    .conv = 4, .picks = 32, .vocab = 262144, .mask = 999, .of_layers = 40};
+    .conv = 4, .picks = 32, .vocab = 262144, .mask = 999, .of_layers = 40, .linear_inputs = std::nullopt};
 
 DFlashDesc parse(const std::string& text) { return dflash_desc_from_config(common::json::parse(text)); }
 std::string with(std::string s, const std::string& from, const std::string& to) {
@@ -68,7 +63,10 @@ int main() {
   misfit("\"conv_kernel_size\": 4", "\"conv_kernel_size\": 2", "conv_kernel_size 2 is not 4");
   misfit("\"selector_top_k\": 32", "\"selector_top_k\": 16", "selector_top_k 16 is not 32");
 
-  CHECK(!not_built(kEntry).empty());
+  CHECK(not_built(kEntry).empty());
+  model::BlockDrafter other = kEntry;   // a build for a layer that reads the whole context is none for rings alone
+  other.whole_layers = 0;
+  CHECK(!not_built(other).empty());
   std::puts("mistral5_dflash_desc_test OK");
   return 0;
 }

@@ -74,7 +74,7 @@ CmdList::~CmdList() {
   zeCommandListDestroy(l_);
 }
 CmdList::CmdList(CmdList&& o) noexcept
-    : l_(o.l_), immediate_(o.immediate_), grouped_(o.grouped_), in_group_(o.in_group_), pending_(o.pending_),
+    : l_(o.l_), immediate_(o.immediate_), grouped_(o.grouped_), in_group_(o.in_group_), crossed_(o.crossed_), pending_(o.pending_),
       launches_(o.launches_) {
   o.l_ = nullptr;
 }
@@ -117,10 +117,6 @@ void CmdList::barrier_signal(ze_event_handle_t e) {
 void CmdList::wait_event(ze_event_handle_t e) {
   order();
   ZE_CHECK(zeCommandListAppendWaitOnEvents(l_, 1, &e));
-}
-void CmdList::reset_event(ze_event_handle_t e) {
-  order();
-  ZE_CHECK(zeCommandListAppendEventReset(l_, e));
 }
 void CmdList::barrier() {
   ZE_CHECK(zeCommandListAppendBarrier(l_, nullptr, 0, nullptr));

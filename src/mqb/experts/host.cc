@@ -8,10 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
 #include "l0/cmdlist.h"
+#include "l0/error.h"
 #include "l0/fence.h"
 #include "l0/queue.h"
 #include "mqb/experts/cpu/cpu_pick.h"
@@ -26,6 +28,16 @@ double median(std::vector<double> v) {
 }
 constexpr double kDrift = 0.25;   // re-decide when an observed cost moves this far from the one the route was set with
 constexpr uint32_t kMinObs = 32;  // hand-offs observed before a re-decision
+// Behind the resets of a card's events and a store fence: whether the last of them holds. A look goes over the link, so one a card.
+void holds(l0::SyncEventPool& ev, uint32_t last) {
+  const auto t0 = Clock::now();
+  while (ev.signalled(last)) {
+    if (us_since(t0) > 1e6)
+      throw std::runtime_error("an event of the hand-off between a card and the CPU is still signalled 1 s after its reset");
+    ev.host_reset(last);
+    _mm_sfence();
+  }
+}
 }  // namespace
 
 Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> parts, const cpu::Expert& expert,
@@ -40,6 +52,7 @@ Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> p
     const Part& p = *parts[i];
     l0::Context& ctx = *ctxs.at(i);
     Card c;
+    c.part = p;
     c.n = uint32_t(p.layers.size());
     c.has.assign(c.n, 0);
     c.mlo.assign(c.n, 0);
@@ -66,6 +79,7 @@ Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> p
     std::memset(c.route->ptr(), 0, c.route->size());
     cards_.push_back(std::move(c));
   }
+  find_missing();
   dec_ = std::make_unique<l0::Mem>(*ctxs[0], l0::MemKind::Host, size_t(kRows + 1) * (most() + 1) * 4);
   std::memset(dec_->ptr(), 0, dec_->size());
 
@@ -160,7 +174,7 @@ Host::~Host() {
 
 // The link and the hand-off, on the first card with a host-RAM layer: one expert's two blocks copied from its mirror
 // into a scratch on the card (the card reads a host expert at the link's rate either way), and a list of 1 against 8
-// hand-offs on that layer's own events, this thread answering each at once.
+// hand-offs on that layer's events, this thread answering each at once. Every event it used is reset behind each run.
 void Host::measure(const std::vector<l0::Context*>& ctxs) {
   uint32_t ci = 0;
   while (cards_[ci].host_layers.empty()) ++ci;
@@ -186,38 +200,76 @@ void Host::measure(const std::vector<l0::Context*>& ctxs) {
   l0::Queue q(ctx);
   l0::Fence f(q);
   l0::Mem dx(ctx, l0::MemKind::Device, size_t(kFew) * (shape_.hidden * 2 + shape_.route_words * 4));
+  // Each hand-off of a list has a `ready` and a `done` of its own, the layer's of 1, 2, 3 ... rows, so that none is used twice
+  // in a run, as in a step (host.h).
+  constexpr uint32_t kHandOffs = 8, kTries = 3;
+  constexpr uint64_t kLimitNs = 1'000'000'000, kReleaseNs = 100'000'000;
+  static_assert(kHandOffs <= kRows);
+  const auto ready = [&](uint32_t h) { return ev_index(c, h + 1, li, 0); };
+  const auto done = [&](uint32_t h) { return ev_index(c, h + 1, li, 1); };
   for (uint32_t M : {1u, kFew}) {
-    const uint32_t ready = ev_index(c, M, li, 0), done = ev_index(c, M, li, 1);
     const auto run = [&](uint32_t hand_offs) {
       l0::CmdList l = l0::CmdList::regular(ctx);
       for (uint32_t h = 0; h < hand_offs; ++h) {
-        l.reset_event(c.ev->handle(done));
         l.copy(c.x->ptr(), dx.ptr(), size_t(M) * shape_.hidden * 2);
         l.copy(c.route->ptr(), static_cast<uint8_t*>(dx.ptr()) + size_t(kFew) * shape_.hidden * 2, size_t(M) * shape_.route_words * 4);
-        l.barrier_signal(c.ev->handle(ready));
-        l.wait_event(c.ev->handle(done));
+        l.barrier_signal(c.ev->handle(ready(h)));
+        l.wait_event(c.ev->handle(done(h)));
       }
       l.close();
-      std::vector<double> t;
-      for (int rep = 0; rep < 6; ++rep) {
-        c.ev->host_reset(ready);
+      // The card may still stand in the list, which can then be neither destroyed nor its memory freed: every hand-off is
+      // answered, whether it came or not, until the list has ended.
+      const auto release = [&] {
+        bool ended = false;
+        for (uint32_t i = 0; i < 50 && !ended; ++i) {
+          for (uint32_t h = 0; h < hand_offs; ++h) c.ev->host_signal(done(h));
+          ended = f.wait_for(kReleaseNs);
+        }
+        if (!ended) l0::work_stuck("zeFenceHostSynchronize", ZE_RESULT_NOT_READY);
+      };
+      // The list's time in us; nothing where a hand-off or the end did not come within the limit.
+      const auto once = [&]() -> std::optional<double> {
         const auto t0 = Clock::now();
         q.execute(l, &f);
         for (uint32_t h = 0; h < hand_offs; ++h) {
           const auto w0 = Clock::now();
-          while (!c.ev->signalled(ready))
-            if (us_since(w0) > 1e6) throw std::runtime_error("Host: a hand-off never arrived (1 s)");
-          c.ev->host_reset(ready);
-          c.ev->host_signal(done);
+          while (!c.ev->signalled(ready(h)))
+            if (us_since(w0) * 1e3 > double(kLimitNs)) {
+              release();
+              return std::optional<double>();
+            }
+          c.ev->host_reset(ready(h));
+          _mm_sfence();
+          c.ev->host_signal(done(h));
         }
-        f.wait();
-        if (rep > 0) t.push_back(us_since(t0));
+        if (!f.wait_for(kLimitNs)) {
+          release();
+          return std::optional<double>();
+        }
+        return std::optional<double>(us_since(t0));
+      };
+      const auto timed = [&] {
+        for (uint32_t i = 0; i < kTries; ++i) {
+          const std::optional<double> us = once();
+          for (uint32_t h = 0; h < hand_offs; ++h) c.ev->host_reset(ready(h)), c.ev->host_reset(done(h));   // the list has ended
+          _mm_sfence();
+          holds(*c.ev, done(hand_offs - 1));
+          if (us) return *us;
+          std::fprintf(stderr, "experts: a hand-off between card %u and the CPU did not arrive within 1 s (try %u of %u)\n", ci,
+                       i + 1, kTries);
+        }
+        throw std::runtime_error("card " + std::to_string(ci) + " and the CPU could not hand an expert's rows to each other " +
+                                 "in " + std::to_string(kTries) + " tries of 1 s. Start again, or without the CPU's part: " +
+                                 "--host-experts gpu");
+      };
+      std::vector<double> t;
+      for (int rep = 0; rep < 6; ++rep) {
+        const double us = timed();
+        if (rep > 0) t.push_back(us);
       }
       return median(t);
     };
-    hand_us_[M] = std::max(0.0, (run(8) - run(1)) / 7.0);
-    c.ev->host_reset(ready);
-    c.ev->host_reset(done);
+    hand_us_[M] = std::max(0.0, (run(kHandOffs) - run(1)) / (kHandOffs - 1.0));
   }
   for (uint32_t M = 2; M <= kRows; ++M)   // the copies grow with the rows
     if (M != kFew)
@@ -280,12 +332,12 @@ void Host::decide(bool log) {
                  "kernel\n");
 }
 
-bool Host::has(uint32_t card, uint32_t li) const {
-  return card < cards_.size() && li < cards_[card].n && cards_[card].has[li];
+bool Host::has(uint32_t card, uint32_t M, uint32_t li) const {
+  return host_takes(M) && card < cards_.size() && li < cards_[card].n && cards_[card].has[li];
 }
 
 Host::Channel Host::channel(uint32_t card, uint32_t M, uint32_t li) const {
-  if (!has(card, li) || M < 1 || M > kRows) throw std::logic_error("Host::channel: no hand-off there");
+  if (!has(card, M, li)) throw std::logic_error("Host::channel: no hand-off there");
   const Card& c = cards_[card];
   Channel ch;
   ch.ready = c.ev->handle(ev_index(c, M, li, 0));
@@ -299,8 +351,23 @@ Host::Channel Host::channel(uint32_t card, uint32_t M, uint32_t li) const {
   return ch;
 }
 
+// The last step's lists have ended, so the cards have seen every signal; the host thread's mark around its own says that they are
+// written in all their parts too, of which a late one would set an event again. The mark moves by locked instructions, which no
+// signal passes.
+void Host::end_step() {
+  while (signalling_.load(std::memory_order_acquire) != 0) _mm_pause();
+  if (handed_ == 0) return;
+  for (const Card& c : cards_)
+    for (const uint32_t li : c.host_layers) c.ev->host_reset(ev_index(c, handed_, li, 1));
+  _mm_sfence();
+  for (const Card& c : cards_)
+    if (!c.host_layers.empty()) holds(*c.ev, ev_index(c, handed_, c.host_layers.back(), 1));
+  handed_ = 0;
+}
+
 void Host::before_step(uint32_t M) {
-  if (mode_ == HostMode::Auto && M >= 1 && M <= kRows && obs_n_[M] >= kMinObs) {
+  end_step();
+  if (mode_ == HostMode::Auto && host_takes(M) && obs_n_[M] >= kMinObs) {
     bool redo = false;
     if (obs_cpu_[M] > 0.0 && std::abs(obs_cpu_[M] - cpu_us_[M]) > kDrift * cpu_us_[M]) {
       cpu_us_[M] = obs_cpu_[M];
@@ -309,7 +376,8 @@ void Host::before_step(uint32_t M) {
     obs_n_[M] = 0;
     if (redo) decide(false);
   }
-  const uint32_t pm = M >= 1 && M <= kRows && on_[M] ? M : 0;
+  const uint32_t pm = on(M) ? M : 0;
+  handed_ = pm;
   uint32_t n = 0;
   for (const Card& c : cards_) n += pm ? uint32_t(c.host_layers.size()) : 0;
   pending_.store(n, std::memory_order_release);
@@ -322,13 +390,22 @@ void Host::set_rows(uint32_t card, const std::vector<uint64_t>& rows) {
   Card& c = cards_.at(card);
   if (rows.size() != c.rows.size()) throw std::logic_error("Host::set_rows: not the card's table");
   c.rows = rows;
+  find_missing();
+}
+
+void Host::find_missing() {
+  missing_ = std::ranges::any_of(cards_, [](const Card& c) {   // no table: every expert is where its layer has it
+    return c.rows.empty() ? c.part.in_host() : reads_host(c.part, c.rows);
+  });
 }
 
 void Host::reset() {
+  end_step();
   for (Card& c : cards_) {
     for (uint32_t i = 0; i < c.ev->size(); ++i) c.ev->host_reset(i);
     c.cursor.fill(0);
   }
+  _mm_sfence();
   pending_.store(0, std::memory_order_release);
 }
 
@@ -418,7 +495,10 @@ void Host::loop() {
         const double us = us_since(t0) / double(jobs.size());
         obs_cpu_[M] = obs_cpu_[M] > 0.0 ? 0.9 * obs_cpu_[M] + 0.1 * us : us;
       }
-      std::atomic_thread_fence(std::memory_order_release);
+      // The resets of `ready` and the sums are written before a card can go on. The step may end with the last signal; the next one
+      // waits until this thread is done here (end_step).
+      _mm_sfence();
+      signalling_.fetch_add(1);
       for (uint32_t i : batch) {
         Card& c = cards_[i];
         c.ev->host_signal(ev_index(c, M, c.host_layers[c.cursor[M]], 1));
@@ -426,6 +506,7 @@ void Host::loop() {
         ++obs_n_[M];
         pending_.fetch_sub(1, std::memory_order_acq_rel);
       }
+      signalling_.fetch_sub(1);
       last = Clock::now();
       continue;
     }

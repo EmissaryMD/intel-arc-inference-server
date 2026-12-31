@@ -38,6 +38,8 @@ What is computed
 - Mixture (E): the router and the latent projection read the shortcut; key = sigmoid(logit) + bias, the best 10, ties to the
   lower id, weights sigmoid / sum x 3.16; an expert is w2 relu(16 tanh(w1 x / 16))^2 with MXFP4 weights; the weighted sum in
   fp32 and rounded, an RMS norm, the projection up. The shared expert reads the streams behind the mixer. Both halves are one write.
+- A gated delta in int4 (an export's; nemochonk_facts.turned): its weights are stored as W R and rounded once to bf16, in the judge
+  too, as a kernel multiplies by them; its linears read their input times R, the six at the mixer's input the same turned rows, wo its own.
 - FP8 linears and experts read their input rounded to E4M3 with a power-of-two scale for 32 columns (--act-fp8 off: as it
   is, which is what the makers' code does on an H100).
 - The head in fp32.
@@ -65,8 +67,8 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from . import device as devices
-from .dequant import fp8_decode, fp8_round, mxfp4_unpack
-from .nemochonk_facts import blocks, headers
+from .dequant import dequant_gptq, fp8_decode, fp8_round, mxfp4_unpack, turn
+from .nemochonk_facts import blocks, dtypes, headers, turned
 
 TILE = 64            # the selected positions one softmax step takes
 SCORE_ROWS = 256     # the query rows the selection and the attention take together
@@ -235,6 +237,7 @@ class Config:
         self.dsa, self.moe, self.gdp = p["dsa"], m, g
         self.streams, self.forget = wide["num_residuals"], wide["retention"]["max_forget"]
         self.blocks = blocks(p["hybrid_layer_pattern"])
+        self.turned = turned(p)
 
 
 class Tensors:
@@ -251,7 +254,7 @@ class Tensors:
     def __getitem__(self, name: str) -> torch.Tensor:
         t = self.head[name]
         a, b = (t["base"] + o for o in t["data_offsets"])
-        raw, dtype = self.maps[t["file"]][a:b], {"U8": torch.uint8, "BF16": torch.bfloat16, "F32": torch.float32}[t["dtype"]]
+        raw, dtype = self.maps[t["file"]][a:b], dtypes()[t["dtype"]]
         if a % dtype.itemsize:
             raw = raw.clone()
         return raw.view(dtype).view(t["shape"])
@@ -349,17 +352,30 @@ class Model:
         return self.t[name].to(self.device)
 
     def weights(self, prefix: str, names: tuple[str, ...]) -> dict[str, torch.Tensor]:
-        """`names` under `prefix`, the matrices in fp32 (an FP8 linear's as it is served), the rest as stored."""
+        """`names` under `prefix`, the matrices in fp32 (an FP8 or an int4 linear's as it is multiplied by), the rest as stored."""
         if (prefix, names) in self.held:
             return self.held[prefix, names]
         out = {}
         for n in names:
+            if f"{prefix}{n}.qweight" in self.t:
+                out[n] = self.int4(prefix + n).to(self.device)
+                continue
             w = self.get(f"{prefix}{n}.weight" if f"{prefix}{n}.weight" in self.t else prefix + n)
             if f"{prefix}{n}.qscale_weight" in self.t:
                 w = fp8_decode(*fp8_round(w, self.get(f"{prefix}{n}.qscale_weight")))
             out[n] = w.float() if w.dim() == 2 else w
         self.held[prefix, names] = out
         return out
+
+    def int4(self, name: str) -> torch.Tensor:
+        """[N, K] fp32: codes in groups of 64 columns around 8, a scale each."""
+        if (self.t[f"{name}.qzeros"] != 0x77777777).any():
+            raise ValueError(f"{name}: a zero point that is not 8")
+        return dequant_gptq(self.t[f"{name}.qweight"], self.t[f"{name}.scales"]).float().T.contiguous()
+
+    def turned(self, x: torch.Tensor) -> torch.Tensor:
+        """The rows as the gated delta's linears read them."""
+        return turn(x, self.c.turned) if self.c.turned else x
 
     def rounded(self, x: torch.Tensor) -> torch.Tensor:
         return act_fp8(x) if self.act else x
@@ -379,7 +395,8 @@ class Model:
         w = {n.removeprefix("attention."): t for n, t in self.weights(prefix, self.DELTA).items()}
         g = self.c.gdp
         h, dk, dv, n, t = g["n_v_heads"], g["qk_head_dim"], g["v_head_dim"], g["num_householder"], x.shape[0]
-        q, k, v, gate, decay, beta = (linear(x, w[m]) for m in ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta"))
+        asked = self.turned(x)
+        q, k, v, gate, decay, beta = (linear(asked, w[m]) for m in ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta"))
         rows = torch.cat([st.conv, torch.cat([q, k, v], -1)])
         st.conv = rows[-st.conv.shape[0]:].clone()
         conv = torch.cat([w["q_conv1d"], w["k_conv1d"], w["v_conv1d"]])
@@ -393,7 +410,7 @@ class Model:
                         torch.sigmoid(beta.float()).view(t, h, n)).to(x.dtype)
         gated = (out.flatten(1).float() * F.silu(gate.float())).unflatten(-1, (-1, dv))
         gated = gated * torch.rsqrt(gated.square().mean(-1, keepdim=True) + self.c.eps)
-        return linear((gated.flatten(-2) * w["o_norm"].float()).to(x.dtype), w["wo"])
+        return linear(self.turned((gated.flatten(-2) * w["o_norm"].float()).to(x.dtype)), w["wo"])
 
     def unit(self, x: torch.Tensor) -> torch.Tensor:
         y = x.float()

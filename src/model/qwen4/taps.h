@@ -23,7 +23,9 @@ class DraftHead final : public mqb::speculation::StepHead {
   bool bound() const override { return true; }
   bool grouped() const override { return true; }
   uint32_t kept_sets() const override { return kKeptSets; }
-  std::shared_ptr<void> record(const mqb::speculation::StepList& list, l0::CmdList& into) override;
+  std::shared_ptr<void> layer(const mqb::speculation::StepList& list, l0::CmdList& into) override;
+  std::shared_ptr<void> head(const mqb::speculation::StepList& list, l0::CmdList& into) override;
+  Handed handed(const mqb::speculation::StepList& list) const override;
   std::vector<ListWords> words(const mqb::speculation::StepList& list) override;
   void set(const mqb::speculation::StepList& list, std::span<const Row> table) override;
   mqb::engine::Candidates found(const mqb::speculation::StepList& list) override;

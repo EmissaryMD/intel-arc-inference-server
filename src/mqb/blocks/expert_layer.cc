@@ -9,7 +9,6 @@ void ExpertLayer::step(const ExpertStep& s, const ExpertRouter& router, Recorder
   const bool planned = s.rows.order == ExpertRows::Order::Planned, on_cpu = s.rows.cpu;
   const auto split_of = [&](ArgList& a) { a.num64(cpu.mlo).num64(cpu.msz).ptr(cpu.dec); };   // which experts the CPU takes
 
-  if (on_cpu) to.reset(cpu.done);
   ArgList r;
   r.ptr(router.logits);
   if (router.bias) r.ptr(router.bias);

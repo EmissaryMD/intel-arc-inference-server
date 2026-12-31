@@ -20,7 +20,7 @@ inline constexpr Check kFits = fits(kD1, "src/model/d1/config.jsonc", kLimits);
 static_assert(kFits.ok, kFits.error);
 
 const FamilyInfo& Family::info() const {
-  static constexpr std::array kPasses{PromptPass::L0, PromptPass::L0Int8};
+  static constexpr std::array kPasses{mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8};
   static constexpr std::array kInt8Products{Int8Products{.products = Card::kInt8Linears}};
   static const FamilyInfo info{.name = kD1.name,
                                .settings = &kD1,
@@ -42,15 +42,14 @@ bool Family::takes(const CheckpointFacts& checkpoint) const { return is_lfm3_mod
 FamilyCard::Memory Family::plan(const CheckpointFacts& checkpoint, const CopyAsk& ask, uint32_t rank, uint32_t cards) const {
   check_ask(*this, ask, rank, cards);
   return Card::plan(lfm3_desc(mqb::loader::read_json(std::string(checkpoint.dir) + "config.json")),
-                    ask.pass == PromptPass::L0Int8, ask.chunk_rows);
+                    ask.pass == mqb::prefill::Pass::L0Int8, ask.chunk_rows);
 }
 
 std::vector<std::unique_ptr<FamilyCard>> Family::cards(std::span<l0::Context* const> ctx, const CheckpointFacts& checkpoint,
                                                        const CopyAsk& ask, std::span<const CardSeat> seats) const {
   for (const CardSeat& seat : seats) check_ask(*this, ask, seat.rank, seat.cards);
   std::vector<std::unique_ptr<FamilyCard>> out;
-  out.push_back(std::make_unique<Card>(*ctx[0], std::string(checkpoint.dir), ask.pass == PromptPass::L0Int8, ask.chunk_rows,
-                                       ask.requests));
+  out.push_back(std::make_unique<Card>(*ctx[0], std::string(checkpoint.dir), ask.pass == mqb::prefill::Pass::L0Int8, ask.chunk_rows));
   return out;
 }
 

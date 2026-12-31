@@ -26,6 +26,7 @@
 #include "mqb/prefill/gdn.h"
 #include "mqb/prefill/gemm.h"
 #include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/inputs.h"
 #include "mqb/prefill/int8.h"
 #include "model/qwen38/linear_l0.h"
 #include "mqb/prefill/profile.h"
@@ -56,10 +57,10 @@ const void* at_const(const l0::Mem& m, size_t off) {
 // `resid`: the linear folds its sums into the residual in the GEMM's store (resid_in_gemm says when).
 // `quantised`: x's rows are the h8 walk's xq / xs already (the GDN head's delta_prompt_head_quant).
 void pf_linear(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const Weights& m, uint32_t l, mqb::blocks::LinearId id,
-               const uint16_t* x, uint32_t M, mqb::prefill::PrefillBackend backend, mqb::prefill::Int8State* q, float* out = nullptr,
+               const uint16_t* x, uint32_t M, mqb::prefill::Pass backend, mqb::prefill::Int8State* q, float* out = nullptr,
                bool bf16_out = false, uint16_t* resid = nullptr, bool quantised = false, const float* xf = nullptr) {
   const mqb::blocks::Matrix w = m.linear(l, id);
-  if (backend == mqb::prefill::PrefillBackend::L0Int8) {
+  if (backend == mqb::prefill::Pass::L0Int8) {
     mqb::prefill::linear_i8(cx, kc, s.linear_rows(), *q, w, x, M, out, resid, bf16_out, quantised, xf);
     return;
   }
@@ -71,13 +72,13 @@ void pf_linear(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::
 // whether row-parallel linear `id` folds its sums into the residual in its GEMM's store - linear_prompt_int8 on the
 // h8 path. The slab walk's linear_prompt_bf16 keeps partials: the same fold in its store costs its 64-work-group launches more
 // than it saves the norm.
-bool resid_in_gemm(const model::ModelDesc&, mqb::blocks::LinearId, mqb::prefill::PrefillBackend backend) {
-  return backend == mqb::prefill::PrefillBackend::L0Int8;
+bool resid_in_gemm(const model::ModelDesc&, mqb::blocks::LinearId, mqb::prefill::Pass backend) {
+  return backend == mqb::prefill::Pass::L0Int8;
 }
 // whether the attention gate writes o_proj's int8 rows on the h8 path (attention_prompt_gate_quant: whole 1024-k rotation blocks,
 // four heads of 256 a block); the GDN head always writes out_proj's there
-bool gate_had(const model::ModelDesc& d, mqb::prefill::PrefillBackend backend) {
-  return backend == mqb::prefill::PrefillBackend::L0Int8 && d.fa_q_heads % 4 == 0;
+bool gate_had(const model::ModelDesc& d, mqb::prefill::Pass backend) {
+  return backend == mqb::prefill::Pass::L0Int8 && d.fa_q_heads % 4 == 0;
 }
 
 // The res_norm pair at `M` rows. `s_prev` is 0 for layer 0's leading norm --
@@ -147,7 +148,7 @@ struct WalkRun {
   uint32_t kv_base;
   const void* pages;
   const PrefillTaps* taps;
-  const uint32_t* rpos;   // the run's rotary positions (qwen_vision::ChunkRows::pos3), or null
+  const uint32_t* rpos;   // the run's rotary positions, or null
   const std::function<void(uint32_t)>* state_at;   // PassRun::state_at
 };
 WalkRun walk_run(const PassRun& r, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem) {
@@ -162,7 +163,7 @@ WalkRun walk_run(const PassRun& r, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_me
           slot && !pages ? slot->kv_base : 0,
           pages,
           r.taps,
-          r.media ? r.media->pos3 : nullptr,
+          r.pos3,
           r.state_at};
 }
 
@@ -174,11 +175,10 @@ void embed_rows(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, const 
                             m.embed.ptr(), to, C);
 }
 
-// After the embedding gather: the rows of every run's media over the pass's residual rows (row0 + chunk row) - the
-// image tokens' embeddings, copied from the staged bf16 rows on the in-order list.
-void inject_media_rows(mqb::prefill::Context& cx, void* resid, uint32_t hidden, std::span<const PassRun> runs) {
-  for (const PassRun& r : runs)
-    if (r.media) r.media->over(cx, static_cast<uint8_t*>(resid) + size_t(r.row0) * hidden * 2, hidden);
+// ... of a chunk, the rows of its pictures over them.
+void embed_chunk(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, const Weights& m, const mqb::prefill::Chunk& chunk, void* to) {
+  embed_rows(cx, kc, m, chunk.ids, to, chunk.rows);
+  mqb::prefill::files_over(cx, chunk, to, size_t(m.desc->hidden) * 2);
 }
 
 // A layer's mixer after its input norm (x holds the normed rows of every run): qkv||z, a||b, then each run's
@@ -187,7 +187,7 @@ void inject_media_rows(mqb::prefill::Context& cx, void* resid, uint32_t hidden, 
 // buffer). `gdn` / `fa` count the walk's GDN / FA layers and index their state slices.
 void mixer_body(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const Weights& m, std::span<const WalkRun> runs,
                 uint32_t C, const mqb::blocks::LayerDesc& L, const model::q38::Layer& small, l0::Mem& kv_k_mem,
-                l0::Mem& kv_v_mem, const model::q38::KvLayout& kv, mqb::prefill::PrefillBackend backend, mqb::prefill::Int8State* q, uint32_t& gdn,
+                l0::Mem& kv_v_mem, const model::q38::KvLayout& kv, mqb::prefill::Pass backend, mqb::prefill::Int8State* q, uint32_t& gdn,
                 uint32_t& fa, float* out = nullptr, uint16_t* resid = nullptr,
                 bool x_quantised = false, bool out_bf16 = false, TpPart part = TpPart::Whole,
                 const uint16_t* x_in = nullptr) {
@@ -220,7 +220,7 @@ void mixer_body(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model:
     const size_t yrow = size_t(d.gdn_v_heads) * Qwen35::kGdnHeadDim;
     // each run in calls of at most gdn_call_rows rows. l0-int8: the head writes out_proj's int8 rows
     const uint32_t w = model::q38::gdn_call_rows(d);
-    const bool had = backend == mqb::prefill::PrefillBackend::L0Int8;
+    const bool had = backend == mqb::prefill::Pass::L0Int8;
     const float* sgn = had ? q->signs_f32(uint32_t(yrow)).as<float>() : nullptr;
     std::vector<mqb::blocks::PromptDelta::Call> calls;
     for (const WalkRun& r : runs) {
@@ -280,7 +280,7 @@ void mixer_body(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model:
 // written nor read back.
 // `quantised`: the norm was pf_res_norm_i8, gate||up's int8 rows are in q's xq / xs already.
 void mlp_body(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const Weights& m, uint32_t l, uint32_t C,
-              mqb::prefill::PrefillBackend backend, mqb::prefill::Int8State* q, float* out = nullptr, uint16_t* resid = nullptr,
+              mqb::prefill::Pass backend, mqb::prefill::Int8State* q, float* out = nullptr, uint16_t* resid = nullptr,
               bool quantised = false, bool out_bf16 = false, TpPart part = TpPart::Whole,
               const uint16_t* x_in = nullptr) {
   // `part`: gate||up (First) or down (Rest). `x_in`: the normed rows where they are not the scratch's mixer_out.
@@ -288,9 +288,9 @@ void mlp_body(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q
   const void* const mlp_x = x_in ? static_cast<const void*>(x_in) : s.mixer_out.ptr();
   // fp32_down(): the SwiGLU's fp32 rows in Int8State, down's quantiser reads them (their row spans gate||up's
   // work-groups, so the rotation and quantisation cannot sit in its epilogue)
-  float* const hf = backend == mqb::prefill::PrefillBackend::L0Int8 && mqb::prefill::fp32_down() ? q->f32_rows() : nullptr;
+  float* const hf = backend == mqb::prefill::Pass::L0Int8 && mqb::prefill::fp32_down() ? q->f32_rows() : nullptr;
   if (part != TpPart::Rest) {
-    if (backend == mqb::prefill::PrefillBackend::L0Int8)
+    if (backend == mqb::prefill::Pass::L0Int8)
       mqb::prefill::linear_i8_silu(cx, kc, s.linear_rows(), *q, m.linear(l, mqb::blocks::LinearId::GateUp),
                      static_cast<const uint16_t*>(mlp_x), C, s.x.as<uint16_t>(),
                      d.intermediate, quantised, hf);
@@ -307,7 +307,7 @@ void mlp_body(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q
 void walk_layers(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const Weights& m,
                  std::span<const PassRun> pass, l0::Mem& gdn_state_mem,
                  l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const model::q38::KvLayout& kv,
-                 mqb::prefill::PrefillBackend backend, mqb::prefill::Int8State* q, uint32_t& gdn, uint32_t& fa) {
+                 mqb::prefill::Pass backend, mqb::prefill::Int8State* q, uint32_t& gdn, uint32_t& fa) {
   const model::ModelDesc& d = *m.desc;
   // every run's state, ring and KV range (step.h, PrefillSlot; the buffers' own for a run without a slot).
   std::vector<WalkRun> runs;
@@ -323,11 +323,11 @@ void walk_layers(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model
     const model::q38::Layer& small = m.layers[l];
     const void* const in_norm = m.norm(small.norms, 0);
     // the mixer linears follow the MLP's short-chunk rule - a short chunk's whole layer is l0's.
-    const mqb::prefill::PrefillBackend mixer_b = dense_mlp_backend(backend, C, 1, s.int8_every_chunk);
+    const mqb::prefill::Pass mixer_b = dense_mlp_backend(backend, C, 1, s.int8_every_chunk);
     // S_PREV: nothing to fold before layer 0, or after a layer whose down folded into resid in its GEMM.
     // fp32_fused_operands(): the norm writes qkv||z's / q||k||v's int8 rows from its fp32 value (and GDN's bf16 x for
     // a||b)
-    const bool in_q = mixer_b == mqb::prefill::PrefillBackend::L0Int8 && mqb::prefill::fp32_fused_operands();
+    const bool in_q = mixer_b == mqb::prefill::Pass::L0Int8 && mqb::prefill::fp32_fused_operands();
     if (in_q)
       pf_res_norm_i8(cx, kc, s, *q, l == 0 || folded ? 0u : 1u, in_norm, C, true,
                      L.kind == mqb::blocks::LayerKind::GDN ? s.x.ptr() : nullptr);
@@ -352,9 +352,9 @@ void walk_layers(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model
 
     // The MLP half (mlp_body has why its normed rows go to `mixer_out`). A short chunk's MLP on the bf16 walk
     // (step_tp_unit binds it the same way); on l0-int8 gate||up's int8 rows straight from the norm (its only reader).
-    const mqb::prefill::PrefillBackend mlp_b = dense_mlp_backend(backend, C, 1, s.int8_every_chunk);
+    const mqb::prefill::Pass mlp_b = dense_mlp_backend(backend, C, 1, s.int8_every_chunk);
     const void* const post_norm = m.norm(small.norms, 1);
-    const bool quantised = mlp_b == mqb::prefill::PrefillBackend::L0Int8;
+    const bool quantised = mlp_b == mqb::prefill::Pass::L0Int8;
     if (quantised)
       pf_res_norm_i8(cx, kc, s, *q, mix_fold ? 0u : 1u, post_norm, C, mqb::prefill::fp32_operands());
     else
@@ -369,8 +369,8 @@ void walk_layers(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model
 }  // namespace
 
 void step_pass(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const Weights& m, uint32_t max_len,
-               std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
-               l0::Mem& kv_v_mem, const model::q38::KvLayout& kv, mqb::prefill::PrefillBackend backend, mqb::prefill::Int8State* q) {
+               const mqb::prefill::Chunk& chunk, std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
+               l0::Mem& kv_v_mem, const model::q38::KvLayout& kv, mqb::prefill::Pass backend, mqb::prefill::Int8State* q) {
   // The per-layer slice strides, re-derived from the descriptor here rather
   // than shared with buffers.cc: a divergence is then a contract violation below, not a
   // wrong KV slot at position 3000. The layer COUNTS and the head
@@ -390,11 +390,9 @@ void step_pass(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::
   contract_assert(gdn_state_stride * d.gdn_layers == gdn_state_mem.size());
   contract_assert(conv_ring_stride * d.gdn_layers == conv_ring_mem.size());
   if (const char* const why = pass_error(runs, max_len, d.layers)) require(false, why);
-  const uint32_t C = runs.back().row0 + runs.back().rows;
 
-  // embed: ids -> resid, bf16 [C][hidden].
-  embed_rows(cx, kc, m, s.ids.as<uint32_t>(), s.resid.ptr(), C);
-  inject_media_rows(cx, s.resid.ptr(), d.hidden, runs);
+  // embed: the chunk's ids -> resid, bf16 [rows][hidden].
+  embed_chunk(cx, kc, m, chunk, s.resid.ptr());
 
   uint32_t gdn = 0, fa = 0;
   walk_layers(cx, kc, s, m, runs, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv, backend, q,
@@ -463,36 +461,34 @@ namespace {
 struct TpUnitKind {
   uint32_t l;
   bool mixer, gdn_unit;
-  mqb::prefill::PrefillBackend unit_b;   // a short chunk's unit on the bf16 walk, as walk_layers binds it
+  mqb::prefill::Pass unit_b;   // a short chunk's unit on the bf16 walk, as walk_layers binds it
   // on l0-int8 the MLP's norm writes gate||up's int8 rows (its only reader), as walk_layers' pf_res_norm_i8
   bool quantised;
   // fp32_fused_operands(): the mixer's norm writes qkv||z's / q||k||v's int8 rows too (and a GDN layer's bf16 x for
   // a||b)
   bool in_q;
 };
-TpUnitKind tp_unit_kind(const model::ModelDesc& d, uint32_t unit, uint32_t C, mqb::prefill::PrefillBackend backend,
-                        bool every_chunk) {
+TpUnitKind tp_unit_kind(const model::ModelDesc& d, uint32_t unit, uint32_t C, mqb::prefill::Pass backend, bool every_chunk) {
   TpUnitKind k{};
   k.l = unit / 2;
   k.mixer = unit % 2 == 0;
   k.unit_b = dense_mlp_backend(backend, C, 2, every_chunk);   // a unit is the walk of two cards
-  k.quantised = !k.mixer && k.unit_b == mqb::prefill::PrefillBackend::L0Int8;
-  k.in_q = k.mixer && k.unit_b == mqb::prefill::PrefillBackend::L0Int8 && mqb::prefill::fp32_fused_operands();
+  k.quantised = !k.mixer && k.unit_b == mqb::prefill::Pass::L0Int8;
+  k.in_q = k.mixer && k.unit_b == mqb::prefill::Pass::L0Int8 && mqb::prefill::fp32_fused_operands();
   k.gdn_unit = k.mixer && !d.is_fa(k.l);
   return k;
 }
 }  // namespace
 
-TpNormed tp_normed(const model::ModelDesc& d, uint32_t unit, uint32_t C, mqb::prefill::PrefillBackend backend, bool every_chunk) {
+TpNormed tp_normed(const model::ModelDesc& d, uint32_t unit, uint32_t C, mqb::prefill::Pass backend, bool every_chunk) {
   const TpUnitKind k = tp_unit_kind(d, unit, C, backend, every_chunk);
   const bool int8 = k.quantised || k.in_q;
   return {!int8 || (k.in_q && k.gdn_unit), int8};
 }
 
 void step_tp_glue(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const Weights& m, uint32_t C, uint32_t unit,
-                  uint32_t row0, uint32_t rows, const TpUnitIo& io, mqb::prefill::PrefillBackend backend,
-                      mqb::prefill::Int8State* q) {
-  require((q != nullptr) == (backend == mqb::prefill::PrefillBackend::L0Int8),
+                  uint32_t row0, uint32_t rows, const TpUnitIo& io, mqb::prefill::Pass backend, mqb::prefill::Int8State* q) {
+  require((q != nullptr) == (backend == mqb::prefill::Pass::L0Int8),
           "the int8 state must be given iff the backend is l0-int8");
   const model::ModelDesc& d = *m.desc;
   require(unit > 0 && unit < 2 * d.layers && rows > 0 && row0 + rows <= C && C <= s.chunk_cap(),
@@ -514,8 +510,8 @@ void step_tp_glue(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, mode
 void step_tp_unit(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const Weights& m, uint32_t max_len,
                   std::span<const PassRun> runs, uint32_t unit, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem,
                   l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const model::q38::KvLayout& kv, const TpUnitIo& io,
-                  mqb::prefill::PrefillBackend backend, mqb::prefill::Int8State* q, TpPart part) {
-  require((q != nullptr) == (backend == mqb::prefill::PrefillBackend::L0Int8),
+                  mqb::prefill::Pass backend, mqb::prefill::Int8State* q, TpPart part) {
+  require((q != nullptr) == (backend == mqb::prefill::Pass::L0Int8),
           "the int8 state must be given iff the backend is l0-int8");
   const model::ModelDesc& d = *m.desc;
   require(!runs.empty() && runs.front().row0 == 0, "a unit without runs");
@@ -533,7 +529,7 @@ void step_tp_unit(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, mode
   require(unit < 2 * d.layers, "unit " + std::to_string(unit) + " is not one of the " + std::to_string(2 * d.layers));
   // a unit in parts behind step_tp_glue: its fold and norm are recorded, its normed rows are io.normed*
   const bool glued = part != TpPart::Whole && unit > 0;
-  require(io.resid && io.own && io.own_b && (unit == 0 ? io.ids != nullptr : glued || bool(io.halves)),
+  require(io.resid && io.own && io.own_b && (unit == 0 ? io.chunk != nullptr : glued || bool(io.halves)),
           "a unit needs its residual and output rows, unit 0 its ids, every other unit the fold's two parts");
   if (unit == 0 && part != TpPart::Rest) require_tp(s, m, kv, max_len, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem);
   const TpUnitKind k = tp_unit_kind(d, unit, C, backend, s.int8_every_chunk);
@@ -544,8 +540,7 @@ void step_tp_unit(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, mode
   const void* const norm_w = m.norm(small.norms, mixer ? 0 : 1);
   if (!glued && part != TpPart::Rest) {
     if (unit == 0) {
-      embed_rows(cx, kc, m, static_cast<const uint32_t*>(io.ids), io.resid, C);
-      inject_media_rows(cx, io.resid, d.hidden, runs);
+      embed_chunk(cx, kc, m, *io.chunk, io.resid);
       pf_res_fold(cx, kc, s, 0u, nullptr, io.resid, C);   // layer 0's leading norm: nothing to fold
     } else {
       tp_fold(cx, kc, s, io.halves, io.resid, C);
@@ -556,7 +551,7 @@ void step_tp_unit(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, mode
   // the row-parallel linear's output: the crossing's bf16 words from its own store, or fp32 for the caller's tp_pack
   const bool half_b = tp_half_bf16(C);
   float* const half = half_b ? reinterpret_cast<float*>(io.own_b) : io.own;
-  const mqb::prefill::PrefillBackend unit_b = k.unit_b;
+  const mqb::prefill::Pass unit_b = k.unit_b;
   const bool quantised = k.quantised, in_q = k.in_q;
   // the normed rows the first products read: the scratch's, or behind step_tp_glue the chunk's own
   const uint16_t* const x_in = glued ? io.normed : nullptr;
@@ -594,7 +589,7 @@ static void head_row(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, m
                      const mqb::blocks::BestId& best, void* ctrl) {
   const auto kernel = mqb::prefill::block_kernels(kc);
   const auto launch = mqb::prefill::block_launches(cx);
-  const mqb::blocks::StepLinear head{.w = lm, .rule = mqb::blocks::StepLinear::Rule::OneRow};
+  const mqb::blocks::StepLinear head{.w = lm, .one_row = true};
   head.record(kernel, launch, 1, x, s.logits.ptr());
   best.parts(kernel, launch, s.logits.ptr(), s.argmax_part.ptr(), 1);
   best.pick(kernel, launch, ctrl, s.argmax_part.ptr());
@@ -705,7 +700,7 @@ void step_mtp_kv(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model
   // 2-3. embed(ids[r0 + r]) and the two pre-fc norms into one [rows][2 x hidden] row of x, embed first, hidden
   //    second - one launch (residual_prompt_fused_front), bitwise the gather and the two fold + finish pairs.
   cx.launch(kc(kernels::residual::pf_mtp_front_variant(H, G), "residual_prompt_fused_front"), 1, rows, 2,
-            {mqb::prefill::PtrArg((ids ? ids : s.ids.as<uint32_t>()) + r0), mqb::prefill::PtrArg(m.embed.ptr()), mqb::prefill::PtrArg(hid + size_t(r0) * H),
+            {mqb::prefill::PtrArg(ids + r0), mqb::prefill::PtrArg(m.embed.ptr()), mqb::prefill::PtrArg(hid + size_t(r0) * H),
              mqb::prefill::PtrArg(m.norm(h.norms, model::q38::StepHead::kEmbedding)),
              mqb::prefill::PtrArg(m.norm(h.norms, model::q38::StepHead::kHidden)), mqb::prefill::PtrArg(s.x.ptr()),
              mqb::prefill::arg_val(rows)});

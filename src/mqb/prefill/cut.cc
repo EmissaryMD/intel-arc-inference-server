@@ -55,13 +55,10 @@ Cut cut_of(const model::Settings& settings, uint32_t cards, Pass pass, bool dete
   const auto& rows = wide ? c.wide_l0_int8->rows : c.rows;
   for (size_t i = 0; i < rows.size(); ++i) out.rows.push_back({rows[i].from, rows[i].rows});
   out.slack = c.slack;
-  if (cards > 1) {
-    const model::Exchange& x = settings.prompt.exchange.at(cards);
-    out.lanes = x.lanes;
-  }
+  out.lanes = lanes_of(settings, cards);
   out.joined = c.joined;
   out.even = c.even, out.even_from = c.even_from;
-  out.multiple = own.multiple, out.whole = own.whole;
+  out.multiple = own.multiple, out.by_position = c.by_position, out.whole = own.whole;
   out.runs = c.runs;
   if (own.image_back != 0) out.image_back = own.image_back;
   out.least = own.least;
@@ -137,7 +134,8 @@ Plan plan(const PlanAsk& ask, const Cut& cut,
   p.pass = ask.pass;
   p.cards = ask.cards;
   p.runs = uint32_t(ask.runs.size());
-  const uint32_t K = p.runs, lanes = std::max<uint32_t>(cut.lanes, 1);
+  p.lanes = std::max<uint32_t>(cut.lanes, 1);
+  const uint32_t K = p.runs, lanes = p.lanes;
 
   p.tap_from.assign(K, 0);
   std::vector<Left> left(K);
@@ -211,11 +209,12 @@ Plan plan(const PlanAsk& ask, const Cut& cut,
         uint32_t take = std::min(lim[k], room - c.rows);
         if (take < lim[k]) {   // the run goes on in the next chunk
           // on the multiple, counted from the run's first row in this chunk: a chunk counts its sub-chunks from its
-          // own first id, so the next chunk goes on as this one would have
+          // own first id, so the next chunk goes on as this one would have; or by position
           const RunAt& run = ask.runs[k];
           const uint32_t rows_of_cut = run.cut_end != 0 ? run.cut_end - run.cut_from : l.end - l.base;
           const bool whole = run.whole || (rows_of_cut <= cut.whole && lim[k] <= ask.room.rows);
-          const uint32_t cut_at = whole ? 0 : take / cut.multiple * cut.multiple;
+          const uint32_t before = cut.by_position ? l.at % cut.multiple : 0, to = (before + take) / cut.multiple * cut.multiple;
+          const uint32_t cut_at = whole || to <= before ? 0 : to - before;
           if (cut_at != 0)
             take = cut_at;
           else if (whole && c.rows == 0)
@@ -301,6 +300,7 @@ Plan plan(const PlanAsk& ask, const Cut& cut,
   for (const Slot& c : slots) {
     Chunk ch;
     ch.walk = c.walk, ch.index = c.index, ch.of = p.walks[c.walk].chunks, ch.rows = c.rows;
+    ch.lane = c.index % p.lanes;
     ch.parts = std::span<const Part>(p.parts).subspan(c.part0, c.parts);
     ch.split = split(c.rows, ch.of);
     ch.widest = std::ranges::max(slots, {}, &Slot::rows).rows;
@@ -333,6 +333,25 @@ uint32_t split_call(PlanAsk ask, const Cut& cut,
         return n;
   }
   return 0;
+}
+
+Typical typical(std::span<const Chunk> walk, uint32_t rows,
+                const std::function<fiber::UbersMeerFiber(uint32_t rows, uint32_t chunks)>& split) {
+  constexpr uint64_t kShares = 4, kDepth = 4096, kDeeper = 4;
+  Typical t;
+  const uint64_t widest = std::ranges::max(walk, {}, &Chunk::rows).rows;
+  for (const Chunk& c : walk) {
+    const uint64_t share = std::clamp<uint64_t>((2 * kShares * c.rows + widest) / (2 * widest), 1, kShares);
+    uint64_t seen = 0;   // the positions up to each row's own, all rows' together
+    for (const Part& p : c.parts) seen += p.rows * (uint64_t(p.pos) + p.rows / 2);
+    uint64_t depth = kDepth;
+    while (2 * depth < seen / c.rows) depth *= kDeeper;
+    const uint32_t n = std::max(uint32_t(rows * share / kShares), 1u);
+    t.parts.push_back({.pos = uint32_t(depth) - std::min(uint32_t(depth), n / 2), .rows = n});
+    t.chunks.push_back({.walk = c.walk, .index = c.index, .lane = c.lane, .of = c.of, .rows = n, .split = split(n, c.of), .widest = rows});
+  }
+  for (size_t i = 0; i < t.chunks.size(); ++i) t.chunks[i].parts = {&t.parts[i], 1};
+  return t;
 }
 
 }  // namespace mqb::prefill

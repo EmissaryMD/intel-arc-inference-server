@@ -207,9 +207,11 @@ void test_pieces() {
   std::printf("pieces: window per row, conv look-back, top-k ties / NaN / mask, murmur3 keying, walk ties\n");
 }
 
-// mqb::speculation::dflash::walk_rows against the reference's walk: the ids, their places and the scores, greedy and with noise.
+// mqb::speculation::dflash::walk_rows against the reference's walk: the ids, their places and the scores, greedy and with noise, at C
+// candidates a row.
+template <uint32_t C>
 void test_host_walk() {
-  constexpr uint32_t kVocab = 600, kRank = 64, kK = 7, C = mqb::speculation::dflash::DFlashDraftOut::kTopK;
+  constexpr uint32_t kVocab = 600, kRank = 64, kK = C == 16 ? 7 : 15;
   std::mt19937 rng(3);
   std::normal_distribution<float> x;
   const auto bf16 = [](float v) { return uint16_t(std::bit_cast<uint32_t>(v) >> 16); };
@@ -226,16 +228,15 @@ void test_host_walk() {
     const uint32_t k = 1 + round % kK, anchor = uint32_t(rng() % kVocab), pos = 5000 + round;
     const float T = round % 2 ? 0.8f : 0.0f;
     const uint64_t seed = uint64_t(rng()) << 32 | rng();
-    mqb::speculation::dflash::DFlashDraftOut o{};
-    mqb::speculation::dflash::walk_rows({pred.data(), succ.data(), hid.data(), kVocab, kRank, 0.0f}, cand.data(), unary.data(), k,
-                               pos, anchor, T, seed, o);
-    CHECK(o.k == k && o.anchor == anchor && o.pos == pos);
+    const mqb::speculation::dflash::Walk o = mqb::speculation::dflash::walk_rows(
+        {pred.data(), succ.data(), hid.data(), kVocab, kRank, 0.0f}, cand.data(), unary.data(), C, k, pos, anchor, T, seed);
+    CHECK(o.ids.size() == k && o.chosen.size() == k);
     uint32_t from = anchor;
     for (uint32_t j = 0; j < k; ++j) {
       float s[C];
       dfref::edge_scores(pred.data(), succ.data(), kRank, 16, from, &hid[(j + 1) * kRank], &cand[j * C], &unary[j * C], C, s);
       const uint32_t pick = dfref::choose(s, &cand[j * C], C, T, seed, pos + j);
-      for (uint32_t c = 0; c < C; ++c) CHECK(std::fabs(o.scores[j][c] - s[c]) < 1e-4f && o.cand[j][c] == cand[j * C + c]);
+      for (uint32_t c = 0; c < C; ++c) CHECK(std::fabs(o.scores[j * C + c] - s[c]) < 1e-4f);
       CHECK(o.chosen[j] == pick && o.ids[j] == cand[j * C + pick]);
       moved += pick != uint32_t(std::max_element(&unary[j * C], &unary[j * C] + C) - &unary[j * C]);
       from = o.ids[j];
@@ -249,7 +250,8 @@ void test_host_walk() {
 
 int main(int argc, char** argv) {
   if (argc > 1) g_fixture = argv[1];
-  test_host_walk();
+  test_host_walk<16>();
+  test_host_walk<32>();
   test_pieces();
   test_projection();
   const dffix::Fixture fx(g_fixture);

@@ -55,7 +55,6 @@ static_assert(kIdsAt >= 64 * 4, "DraftBind::ids has the table's words before it"
 constexpr size_t kDctlAt = kCtrlAt + sizeof(Control);
 constexpr size_t kWords = (kDctlAt + sizeof(Ctl) + 63) / 64 * 64;
 // The candidates of a pass on the host, a stride a pass.
-constexpr size_t kShare = size_t(kMostRows) * kWidth * 4;
 
 // The words a list reads, from the host's copy, as the list's first commands.
 void words_in(l0::CmdList& into, const l0::Mem& card, const l0::Mem& from, size_t base, bool lone, uint32_t rows,
@@ -67,7 +66,7 @@ void words_in(l0::CmdList& into, const l0::Mem& card, const l0::Mem& from, size_
 }
 
 RingShape ring_shape(const DFlashDesc& d, uint32_t heads) {
-  return {.layers = uint32_t(d.layers), .window = uint32_t(d.max_window()), .row = size_t(heads) * d.head_dim * 2};
+  return {.layers = d.ring_layers(), .window = uint32_t(d.max_window()), .row = size_t(heads) * d.head_dim * 2};
 }
 size_t ring_bytes(const DFlashDesc& d, uint32_t heads) { return ring_shape(d, heads).bytes(); }   // K, or V
 
@@ -158,6 +157,7 @@ class BlockPart final : public Part {
     std::unique_ptr<l0::Mem> k, v;
   };
   Recorded& recorded(size_t entry, uint32_t stage, const DraftList& l, uint32_t place);
+  Ring ring(Request r) const;
   std::vector<Ring> rings(std::span<const uint32_t> of, uint32_t blocks) const;
 
   BlockDrafter& d_;
@@ -203,15 +203,18 @@ class BlockDrafter final : public Drafter {
     size_t entry = 0;
     uint32_t place = 0;
   };
-  // A request's last draft: its readback, and where what scores it after any sender lies until it is summed.
+  // A request's last draft, and where what scores it after any sender lies until it is summed. A readback the cards
+  // wrote is taken in at its first use (taken()).
   struct Drafted {
-    const Readout* out = nullptr;
+    const Readout* out = nullptr;   // the cards'; null: the host walked
+    uint32_t k = 0, pos = 0, anchor = 0;
     const float* image = nullptr;   // the pass's projection [slices][list_rows][rank]; null: none
     uint32_t place = 0, row0 = 0, list_rows = 0, slices = 1;
     uint64_t written = 0;           // the place's passes when it was drafted
     std::vector<float> hid{};       // [the block's rows][rank], summed at its first use
-    std::vector<uint32_t> ids{}, chosen{}, cand{};
-    std::vector<float> scores{};
+    std::vector<uint32_t> cand{};   // [k][picks], as unary
+    std::vector<float> unary{};
+    Walk walk{};
   };
 
   At at(const Pass& pass);
@@ -220,6 +223,13 @@ class BlockDrafter final : public Drafter {
   void codebooks(std::span<l0::Context* const> ctx);
   void record_first();
   PairView pairs(Drafted& x);
+  Drafted& taken(Request r);
+  // The prompt rows the rings take of `t`: the newest of the window.
+  std::pair<uint32_t, uint32_t> ringed(const PromptTaps& t) const {
+    const uint32_t n = std::min(t.n, v_.desc.max_window());
+    return {t.pos + t.n - n, n};
+  }
+  size_t share() const { return size_t(kMostRows) * v_.picks * 4; }   // of a pass's candidates
   std::vector<Group> groups(std::span<const KeptRows> most, const Ahead& ahead) const;
   size_t follow_at(const Group& g, std::span<const KeptRows> most, uint32_t turn, const Ahead& ahead);
   const BlockPart& holder() const {   // the first card with a ring
@@ -236,7 +246,6 @@ class BlockDrafter final : public Drafter {
   Ahead gate_{};                             // the projection the follow lists behind the gate were named with
   std::vector<uint64_t> written_;            // the passes a place's words were written for
   std::vector<Drafted> drafted_;
-  std::unique_ptr<l0::Mem> host_out_;        // the readbacks the host's own walk writes
   std::vector<uint16_t> pred_, succ_;        // the codebooks, where the host scores
 };
 
@@ -264,7 +273,7 @@ BlockPart::BlockPart(BlockDrafter& d, l0::Context& ctx, Taps& taps, std::unique_
   // Idle blocks leave a readback as it was, and several cards' are held against each other.
   now.fill(out_->ptr(), 0u, out_->size());
   if (d.v_.shares)
-    for (auto* m : {&cand_, &unary_, &base_}) *m = host(ctx, d.places_ * kShare);
+    for (auto* m : {&cand_, &unary_, &base_}) *m = host(ctx, d.places_ * d.share());
   hid_.resize(d.places_);
   drafts_.resize(d.v_.stages);
   for (auto& s : drafts_) s.resize(kSetsKept);
@@ -307,7 +316,7 @@ void BlockPart::state_pieces(Request r, uint32_t pos, size_t to, bool load, bool
     }
     out.push_back(p);
   };
-  const auto rows = uint32_t(d.layers * d.max_window());
+  const uint32_t rows = d.ring_layers() * d.max_window();
   RingAside::Saved saved;
   if (snapshot) saved = aside_->saving(r, pos, {m.k->ptr(), m.v->ptr()});
   for (const bool v : {false, true}) {
@@ -319,13 +328,18 @@ void BlockPart::state_pieces(Request r, uint32_t pos, size_t to, bool load, bool
   }
 }
 
+Ring BlockPart::ring(Request r) const {
+  const RingMem& m = rings_.at(r);
+  const PositionRows p = taps_.position_rows();
+  Ring x{m.k->ptr(), m.v->ptr()};
+  if (d_.v_.desc.whole_layers() != 0) x.rows = p.rows, x.pages = static_cast<const uint8_t*>(p.pages) + r * p.table_bytes;
+  return x;
+}
+
 // A block past the set's requests is bound to the first one's ring; no row of it is ever live.
 std::vector<Ring> BlockPart::rings(std::span<const uint32_t> of, uint32_t blocks) const {
   std::vector<Ring> v;
-  for (uint32_t z = 0; heads_.heads != 0 && z < blocks; ++z) {
-    const RingMem& m = rings_.at(of[z < of.size() ? z : 0]);
-    v.push_back({m.k->ptr(), m.v->ptr()});
-  }
+  for (uint32_t z = 0; heads_.heads != 0 && z < blocks; ++z) v.push_back(ring(of[z < of.size() ? z : 0]));
   return v;
 }
 
@@ -333,11 +347,11 @@ Recorded& BlockPart::recorded(size_t entry, uint32_t stage, const DraftList& l, 
   Recorded& r = drafts_.at(stage).at(entry);
   if (r.made) return r;
   const std::span<const uint32_t> of = d_.draft_sets_.of(entry);
-  const size_t base = place * kWords, share = place * kShare, cand_bytes = size_t(l.rows - 1) * kWidth * 4;
+  const size_t base = place * kWords, share = place * d_.share(), cand_bytes = size_t(l.rows - 1) * d_.v_.picks * 4;
   common::round_count(common::RoundCount::Lists);
   l0::CmdList into = l0::CmdList::regular(ctx_);
   if (stage == 0) {
-    words_in(into, *words_, *words_host_, base, l.lone, l.rows, l.blocks, true);
+    words_in(into, *words_, *words_host_, base, l.lone, l.table(), l.blocks, true);
   } else if (const Left first = recorded(entry, 0, l, place).left; first.cand) {   // the joined ones back
     into.copy(first.cand, off(*cand_, share), cand_bytes);
     into.copy(first.unary, off(*unary_, share), cand_bytes);
@@ -398,10 +412,12 @@ Candidates BlockPart::found(const Pass& pass, uint32_t stage) {
   Candidates c;
   if (d_.v_.shares && stage == 0) {
     for (const Block& b : pass.blocks) c.rows = std::max(c.rows, b.row0 + d_.rows_of(b, l) - 1);
-    c.width = kWidth;
-    c.ids = static_cast<uint32_t*>(off(*cand_, a.place * kShare));
-    c.values = static_cast<uint32_t*>(off(*unary_, a.place * kShare));
-    if (recorded(a.entry, 0, l, a.place).left.base) c.with = static_cast<uint32_t*>(off(*base_, a.place * kShare));
+    const Left& left = recorded(a.entry, 0, l, a.place).left;
+    c.width = d_.v_.picks;
+    c.ids = static_cast<uint32_t*>(off(*cand_, a.place * d_.share()));
+    c.values = static_cast<uint32_t*>(off(*unary_, a.place * d_.share()));
+    if (left.base) c.with = static_cast<uint32_t*>(off(*base_, a.place * d_.share()));
+    c.first = left.first;
     c.real = d_.v_.desc.vocab;
     return c;
   }
@@ -484,7 +500,8 @@ void BlockPart::overwrites(const PromptTaps& taps, std::vector<Bytes>& out) {
   };
   if (taps.n == 0) return;
   add(rings_.at(taps.request));
-  aside_->writes(taps.request, taps.pos, taps.n, out);
+  const auto [pos, n] = d_.ringed(taps);
+  aside_->writes(taps.request, pos, n, out);
 }
 
 void BlockPart::record_prompt(const PromptTaps& taps, l0::CmdList& into, void* scratch, size_t scratch_bytes) {
@@ -494,8 +511,9 @@ void BlockPart::record_prompt(const PromptTaps& taps, l0::CmdList& into, void* s
     throw std::logic_error("speculation::dflash: " + std::to_string(taps.n) + " prompt rows for a window of " +
                            std::to_string(d_.facts_.window));
   if (taps.n != 0) {
-    aside_->before(taps.request, taps.pos, taps.n, {m.k->ptr(), m.v->ptr()}, into);
-    rec_->prompt({taps.rows, taps.pos, taps.n, {m.k->ptr(), m.v->ptr()}, scratch, scratch_bytes}, into);
+    const auto [pos, n] = d_.ringed(taps);
+    aside_->before(taps.request, pos, n, {m.k->ptr(), m.v->ptr()}, into);
+    rec_->prompt({taps.rows, taps.pos, taps.n, ring(taps.request), scratch, scratch_bytes}, into);
   }
   if (taps.snap) aside_->point(taps.request, taps.pos + taps.n);
 }
@@ -507,7 +525,7 @@ void BlockPart::record_prompt(const PromptTaps& taps, l0::CmdList& into, void* s
 std::vector<DraftList> pass_lists(std::span<const DraftList> all, uint32_t requests) {
   std::vector<DraftList> v;
   for (DraftList l : all) {
-    if (l.rows > kMostRows || l.blocks > kMostBlocks || l.holds > l.blocks || l.lone != (l.blocks == 1))
+    if (l.rows > kMostRows || l.blocks > kMostBlocks || l.holds > l.blocks || (l.lone && l.blocks != 1) || l.rows > l.table())
       throw std::logic_error("speculation::dflash: a draft list of " + std::to_string(l.rows) + " rows over " +
                              std::to_string(l.blocks) + " requests");
     l.holds = std::min(l.holds, requests);
@@ -529,7 +547,9 @@ BlockDrafter::BlockDrafter(std::span<l0::Context* const> ctx, std::span<Taps* co
       written_(places_),
       drafted_(copy_.requests) {
   const DFlashDesc& d = v_.desc;
-  require(d.all_sliding(), "a layer without a window: a ring holds a window's positions");
+  require(d.ring_layers() != 0, "no layer with a window in front of those without");
+  require(d.whole_layers() == 0 || taps[0]->position_rows().row_bytes != 0,
+          "a layer without a window, and the model holds no rows by position for it");
   require(!v_.follows.empty(), "the build holds no lists that take kept rows");
   require(std::ranges::all_of(v_.drafts, [&](const DraftList& l) { return l.rows <= v_.rows; }) &&
               std::ranges::all_of(v_.follows, [&](const FollowList& l) { return l.rows <= v_.rows; }) &&
@@ -540,11 +560,11 @@ BlockDrafter::BlockDrafter(std::span<l0::Context* const> ctx, std::span<Taps* co
   facts_.most = std::min(d.max_k(), deepest - 1);
   if (load.most != 0) facts_.most = std::min(facts_.most, load.most);
   facts_.whole_block = v_.whole_block;
-  facts_.width = kWidth;
+  facts_.width = v_.picks;
   facts_.logits = v_.scored_all;   // such a readback's scores over the row's rms are the logits its walk draws from
   facts_.pairs = v_.pairs;
   facts_.samples = true;
-  facts_.window = d.max_window();
+  facts_.window = d.whole_layers() != 0 ? taps[0]->max_len() : d.max_window();
   facts_.passes = {kEdge, deepest, {}};
   for (const DraftList& l : lists_) facts_.passes.lists.push_back({l.rows, 0, copy_.requests, l.holds, l.deepest});
   facts_.stages = v_.stages;
@@ -567,7 +587,6 @@ BlockDrafter::BlockDrafter(std::span<l0::Context* const> ctx, std::span<Taps* co
   facts_.chat_bytes = 2 * ring_bytes(d, d.kv_heads);
   for (uint32_t c = 0; c < cards.size(); ++c)
     parts_.push_back(std::make_unique<BlockPart>(*this, *ctx[c], *taps[c], std::move(cards[c]), c));
-  if (walks()) host_out_ = host(*ctx[0], copy_.requests * sizeof(Readout));
   if (walks() || (v_.pairs && !v_.scored_all)) codebooks(ctx);
   record_first();
 }
@@ -641,7 +660,7 @@ void BlockDrafter::fill(const Pass& pass, bool none) {
       std::memcpy(w + kCtrlAt, &ctrl, sizeof ctrl);
       std::memcpy(w + kDctlAt, &dctl, sizeof dctl);
     } else {
-      fill_seqs_table(reinterpret_cast<uint32_t*>(w), l.rows, l.blocks, blocks);
+      fill_seqs_table(reinterpret_cast<uint32_t*>(w), l.table(), l.blocks, blocks);
     }
     auto* const ids = reinterpret_cast<uint32_t*>(w + kIdsAt);
     std::fill_n(ids, l.rows, v_.desc.mask_id);
@@ -666,23 +685,23 @@ bool BlockDrafter::joined(const Pass& pass, uint32_t stage) {
   if (!walks() && !reader) throw std::logic_error("speculation::dflash: no card walked the pass");
   for (const Block& b : pass.blocks) {
     Drafted& x = drafted_.at(b.request);
-    x = {.image = image, .place = a.place, .row0 = b.row0, .list_rows = l.rows, .slices = slices,
-         .written = written_[a.place]};
     const uint32_t k = rows_of(b, l) - 1;
+    x = {.k = k, .pos = b.pos, .anchor = b.anchor, .image = image, .place = a.place, .row0 = b.row0,
+         .list_rows = l.rows, .slices = slices, .written = written_[a.place]};
     if (walks()) {   // the block's draft j is head row row0 + j of the joined candidates
-      const size_t at = size_t(b.row0) * kWidth;
+      const size_t at = size_t(b.row0) * v_.picks, n = size_t(k) * v_.picks;
       const BlockPart& p = *parts_[0];
-      Readout& o = host_out_->as<Readout>()[b.request];
-      walk_rows(pairs(x), static_cast<const uint32_t*>(off(*p.cand_, a.place * kShare)) + at,
-                                 static_cast<const float*>(off(*p.unary_, a.place * kShare)) + at, k, b.pos, b.anchor,
-                                 b.temperature, b.seed, o);
-      x.out = &o;
+      const auto* const cand = static_cast<const uint32_t*>(off(*p.cand_, a.place * share())) + at;
+      const auto* const unary = static_cast<const float*>(off(*p.unary_, a.place * share())) + at;
+      x.cand.assign(cand, cand + n);
+      x.unary.assign(unary, unary + n);
+      x.walk = walk_rows(pairs(x), cand, unary, v_.picks, k, b.pos, b.anchor, b.temperature, b.seed);
     } else {
       x.out = reader->out_host_->as<Readout>() + b.request;
     }
     if (!v_.together && !l.lone && image) (void)pairs(x);   // the round's next pass takes the same place
-    require(x.out->k == k, "request " + std::to_string(b.request) + " was drafted " + std::to_string(x.out->k) +
-                               " ids, not " + std::to_string(k));
+    require(!x.out || x.out->k == k, "request " + std::to_string(b.request) + " was drafted " +
+                                         std::to_string(x.out ? x.out->k : k) + " ids, not " + std::to_string(k));
   }
   return true;
 }
@@ -702,31 +721,41 @@ PairView BlockDrafter::pairs(Drafted& x) {
   return {pred_.data(), succ_.data(), x.hid.data(), v_.desc.vocab, rank, v_.cap};
 }
 
-// The drafts in one run of rows each, whatever the block's depth; the scores in units of a logit.
-Readback BlockDrafter::readback(Request r) {
+// The request's last draft with its rows in one run each, whatever the block's depth; the scores in units of a logit.
+BlockDrafter::Drafted& BlockDrafter::taken(Request r) {
   Drafted& x = drafted_.at(r);
-  if (!x.out) return {};
+  if (!x.out || !x.walk.ids.empty()) return x;
   const Readout& o = *x.out;
-  if (x.ids.empty())
-    for (uint32_t j = 0; j < o.k; ++j) {
-      const float unit = v_.scored_all ? o.pair_rms[j] : 1.0f;
-      x.ids.push_back(o.id(j));
-      x.chosen.push_back(o.chosen_at(j));
-      x.cand.insert(x.cand.end(), o.cand_row(j), o.cand_row(j) + kWidth);
-      for (uint32_t c = 0; c < kWidth; ++c) x.scores.push_back(o.scores_row(j)[c] / unit);
-    }
-  return {o.k, o.pos, o.anchor, x.ids, x.chosen, x.cand.data(), x.scores.data(), 1.0f};
+  for (uint32_t j = 0; j < x.k; ++j) {
+    const float unit = v_.scored_all ? o.pair_rms[j] : 1.0f;
+    x.walk.ids.push_back(o.id(j));
+    x.walk.chosen.push_back(o.chosen_at(j));
+    x.cand.insert(x.cand.end(), o.cand_row(j), o.cand_row(j) + kWidth);
+    x.unary.insert(x.unary.end(), o.unary_row(j), o.unary_row(j) + kWidth);
+    for (uint32_t c = 0; c < kWidth; ++c) x.walk.scores.push_back(o.scores_row(j)[c] / unit);
+  }
+  return x;
+}
+
+Readback BlockDrafter::readback(Request r) {
+  const Drafted& x = taken(r);
+  if (x.k == 0) return {};
+  return {x.k, x.pos, x.anchor, x.walk.ids, x.walk.chosen, x.cand.data(), x.walk.scores.data(), 1.0f};
 }
 
 void BlockDrafter::scores_after(Request r, uint32_t j, uint32_t sender, float* out) {
-  Drafted& x = drafted_.at(r);
-  if (!x.out || j >= x.out->k) throw std::logic_error("speculation::dflash: a row the last draft does not have");
-  const Readout& o = *x.out;
-  if (!v_.scored_all) return pair_row(pairs(x), o, j, sender, out);
+  Drafted& x = taken(r);
+  if (j >= x.k) throw std::logic_error("speculation::dflash: a row the last draft does not have");
+  const uint32_t W = v_.picks;
+  if (!v_.scored_all)
+    return pair_row(pairs(x), &x.cand[size_t(j) * W], &x.unary[size_t(j) * W], W, j, sender, out);
   uint32_t s = 0;   // the sender among the candidates of the row before; row 0 has the anchor's scores in each
-  if (j > 0) s = uint32_t(std::find(o.cand_row(j - 1), o.cand_row(j - 1) + kWidth, sender) - o.cand_row(j - 1));
-  if (s == kWidth) throw std::logic_error("speculation::dflash: a sender that is no candidate of the row before");
-  for (uint32_t c = 0; c < kWidth; ++c) out[c] = o.pair[j][s][c] / o.pair_rms[j];
+  if (j > 0) {
+    const uint32_t* const before = &x.cand[size_t(j - 1) * W];
+    s = uint32_t(std::find(before, before + W, sender) - before);
+  }
+  if (s == W) throw std::logic_error("speculation::dflash: a sender that is no candidate of the row before");
+  for (uint32_t c = 0; c < W; ++c) out[c] = x.out->pair[j][s][c] / x.out->pair_rms[j];
 }
 
 // ---- kept rows -----------------------------------------------------------------------------------------------------

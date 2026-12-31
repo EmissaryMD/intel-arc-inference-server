@@ -21,8 +21,6 @@
 #include "model/qwen38/step.h"
 #include "model/qwen38/buffer_sizes.h"
 #include "mqb/mnemosyne/kv_form.h"
-
-using mqb::prefill::PrefillBackend;
 using model::q38::FlashSplit;
 using model::q38::kFoldSpan;
 
@@ -84,10 +82,10 @@ int main() {
       CHECK_EQ(span, c.span);
       // int8 KV: up to 64 rows the split reads the int8 rows in place; l0-int8 scores by int8 split or whole
       CHECK_EQ(model::q38::kv8_split_in_place(*d, c.pos, c.C), span != 0 && c.C <= 64);
-      CHECK(model::q38::kv8_int8_scores(*d, PrefillBackend::L0Int8, c.pos, c.C));
-      CHECK(!model::q38::kv8_int8_scores(*d, PrefillBackend::L0, c.pos, c.C));
+      CHECK(model::q38::kv8_int8_scores(*d, mqb::prefill::Pass::L0Int8, c.pos, c.C));
+      CHECK(!model::q38::kv8_int8_scores(*d, mqb::prefill::Pass::L0, c.pos, c.C));
       CHECK_EQ(model::q38::flash_split_span(other, c.pos, c.C), 0u);
-      CHECK(!model::q38::kv8_int8_scores(other, PrefillBackend::L0Int8, c.pos, c.C));
+      CHECK(!model::q38::kv8_int8_scores(other, mqb::prefill::Pass::L0Int8, c.pos, c.C));
     }
   // The planned partials hold the deepest split chunk's spans: the unnormalised O, m and l of every span of
   // [0, len) at kSplitMaxRows rows (attn.cc spans_of), at 2048 and 4096-row caps, the default and trained context.
@@ -113,12 +111,12 @@ int main() {
   struct Launches {
     const model::ModelDesc* d;
     uint32_t pos, C;
-    PrefillBackend b;
+    mqb::prefill::Pass b;
     mqb::mnemosyne::KvCache kv;
     bool paged;
     size_t n;
   };
-  using enum PrefillBackend;
+  using enum mqb::prefill::Pass;
   using enum mqb::mnemosyne::KvCache;
   const uint32_t deep = model::q38::kDeepLaunchPos;
   for (const Launches& c : {
@@ -154,12 +152,12 @@ int main() {
   CHECK_EQ(wave_rows(131072, 4096, 4096, true, true), 1024u);
 
   // l0-int8's short chunks take the bf16 linears, unless every chunk is to round alike.
-  CHECK(model::q38::dense_mlp_backend(PrefillBackend::L0Int8, 384, 1, false) == PrefillBackend::L0Int8);
-  CHECK(model::q38::dense_mlp_backend(PrefillBackend::L0Int8, 320, 1, false) == PrefillBackend::L0);
-  CHECK(model::q38::dense_mlp_backend(PrefillBackend::L0Int8, 320, 2, false) == PrefillBackend::L0Int8);
-  CHECK(model::q38::dense_mlp_backend(PrefillBackend::L0Int8, 256, 2, false) == PrefillBackend::L0);
-  CHECK(model::q38::dense_mlp_backend(PrefillBackend::L0Int8, 256, 2, true) == PrefillBackend::L0Int8);
-  CHECK(model::q38::dense_mlp_backend(PrefillBackend::L0, 320, 1, true) == PrefillBackend::L0);
+  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 384, 1, false) == mqb::prefill::Pass::L0Int8);
+  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 320, 1, false) == mqb::prefill::Pass::L0);
+  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 320, 2, false) == mqb::prefill::Pass::L0Int8);
+  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 256, 2, false) == mqb::prefill::Pass::L0);
+  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 256, 2, true) == mqb::prefill::Pass::L0Int8);
+  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0, 320, 1, true) == mqb::prefill::Pass::L0);
   std::puts("flash_split_rule_test OK");
   return 0;
 }

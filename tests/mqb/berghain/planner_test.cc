@@ -1,16 +1,21 @@
 // mqb::berghain::Planner, host only: equal odds share the rows evenly, likelier drafts come first, no plan's deal is one its
 // list refuses, trees only where they are worth their time, the ask fills the passes its cut needs and takes no further one
-// for it, of a step drafter it names no draft that its list has no row for, and a round's ask and cut for 16 requests are timed (printed). At the share of
-// the plain speed in every model's settings the plans are those of 0.65.
+// for it, of a step drafter it names no draft that its list has no row for, it lays a set of drafts' passes out once, a
+// trial takes the list of the least time that would pay with every draft kept and none where no list would, a lucky one does
+// not bring drafting back and a row of good ones does, and a
+// round's ask and cut for 1, 8 and 16 requests are timed (printed). At the share of the plain speed in every model's settings
+// the plans are those of 0.65.
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <vector>
 
 #include "model/settings.h"
 #include "mqb/berghain/planner.h"
+#include "mqb/speculation/draft_pass.h"
 #include "serve.h"
 
 namespace {
@@ -307,6 +312,237 @@ void bench() {
   std::printf("bench: the ask and the cut of a round of 16 requests: %.3f ms\n", ms);
 }
 
+// A step drafter whose passes are placed as the engine places them: a stage a draft, each one row a request.
+struct Steps final : mqb::berghain::Drafters {
+  std::vector<mqb::berghain::SourceFacts> facts;
+  std::vector<std::vector<double>> odds;   // by request
+  std::vector<mqb::berghain::PassRows> rows;
+  mqb::speculation::DraftTable table{.edge = 1, .deepest = 1};
+  std::map<std::vector<uint32_t>, std::vector<mqb::berghain::PassRows>> stages;
+  std::map<std::vector<uint32_t>, uint32_t> laid;   // how often passes() was asked for these depths, 0 for who is left out
+  Steps(std::span<const double> q, uint32_t most) {
+    const uint32_t requests = uint32_t(q.size());
+    for (uint32_t r = 0; r < requests; ++r) table.lists.push_back({.rows = 1, .first = r, .span = 1, .holds = 1});
+    if (requests > 1) table.lists.push_back({.rows = 16, .first = 0, .span = 16, .holds = 16});
+    facts.push_back({.name = "steps", .most = most, .stepwise = true, .samples = true,
+                     .pass_ms = {{1, 1, 0, 1.25}, {16, 1, 0, 2}}});
+    for (const double p : q) odds.push_back(chain(p, most));
+  }
+  std::span<const mqb::berghain::SourceFacts> sources() const override { return facts; }
+  std::span<const double> expect(uint32_t, mqb::berghain::Request r) override { return odds[r]; }
+  std::span<const mqb::berghain::PassRows> passes(uint32_t, std::span<const mqb::berghain::DraftAsk> asks) override {
+    rows.clear();
+    std::vector<uint32_t> depths(odds.size());
+    for (const auto& a : asks) depths[a.request] = a.depth;
+    ++laid[depths];
+    uint32_t deepest = 0;
+    for (const auto& a : asks) deepest = std::max(deepest, a.depth);
+    for (uint32_t stage = 0; stage < deepest; ++stage) {
+      std::vector<mqb::speculation::DraftAsk> of;
+      std::vector<uint32_t> who;
+      for (const auto& a : asks)
+        if (a.depth > stage) {
+          of.push_back({.slot = a.request, .rows = 1});
+          who.push_back(a.request);
+        }
+      const auto [at, fresh] = stages.try_emplace(who);
+      if (fresh)
+        for (const auto& p : mqb::speculation::draft_passes(table, of))
+          at->second.push_back({table.lists[p.list].rows, uint32_t(p.blocks.size()), 1});
+      rows.insert(rows.end(), at->second.begin(), at->second.end());
+    }
+    return rows;
+  }
+  void draft(uint32_t, std::span<const mqb::berghain::DraftAsk>) override {}
+  bool draft_behind(uint32_t, std::span<const mqb::berghain::DraftAsk>) override { return false; }
+  void go(std::span<const mqb::berghain::DraftAsk>) override {}
+  void drop() override {}
+  mqb::draft_tree::DraftTree offer(uint32_t, mqb::berghain::Request, uint32_t) override { return {}; }
+  void checked(uint32_t, mqb::berghain::Request, std::span<const uint8_t>, std::span<const uint8_t>) override {}
+};
+
+// Behind drafts that were never kept: the trial's list among those of a server with one for every number of rows, among few
+// wide ones, and where none pays.
+void test_trials() {
+  using Lists = std::vector<std::pair<uint32_t, double>>;
+  Lists every;
+  for (uint32_t rows = 8; rows <= 32; ++rows) every.push_back({rows, rows == 8 ? 20.2 : 25.6 + 0.95 * (rows - 9)});
+  const auto trial = [](const Lists& of) {
+    Rig r(8);
+    r.f.drafters.facts_[0].pass_ms.clear();   // the step drafter alone
+    auto cards = r.f.cards.facts_;
+    cards.lists.clear();
+    for (const auto& [rows, ms] : of) cards.lists.push_back({.rows = rows, .ms = {{rows, 1, 0, ms}}});
+    Book book(cards, r.f.drafters.facts_, r.f.prompts.facts_);
+    Planner planner(book, fake::kShare);
+    const Book::Shape s{.requests = 8};
+    std::vector<Planner::Asker> a;
+    for (uint32_t i = 0; i < 8; ++i) a.push_back({.request = i, .room = 1000});
+    std::vector<std::vector<double>> odds(8, chain(0.7, 3));
+    auto c = candidates(odds);
+    const std::vector<uint32_t> none(8, 0);
+    Planner::Mode mode = planner.begin(s);
+    for (uint32_t round = 0; round < 100 && mode != Planner::Mode::Retry; ++round) {
+      const bool drafts = mode == Planner::Mode::Draft;
+      const Planner::Plan p = planner.cut(c, s, 0);
+      planner.planned(c, p);
+      planner.wrote(c, p, none, s, p.ms + (drafts ? 2 : 0), drafts);
+      mode = planner.begin(s);
+    }
+    CHECK(mode == Planner::Mode::Retry);
+    const Planner::Ask ask = planner.ask(a, s, r.f.drafters);
+    if (ask.source < 0) return std::pair(0u, 0u);
+    const Planner::Plan p = planner.cut(c, s, ask.ms);
+    const double plain = of[0].second + cards.rest_ms;
+    uint32_t drafts = 0;
+    for (const uint32_t n : p.n) drafts += n;
+    const auto pays = [&](uint32_t rows, double ms) { return rows * plain >= Planner::kTrial * 8 * ms; };
+    CHECK(pays(8 + drafts, p.ms));
+    for (const auto& [rows, ms] : of)   // no list of less time does, with a draft in each of its rows
+      CHECK(ms >= cards.lists[size_t(p.list)].ms[0].ms || !pays(rows, ms + ask.ms + cards.rest_ms));
+    return std::pair(cards.lists[size_t(p.list)].rows, drafts);
+  };
+  const auto [rows, drafts] = trial(every);
+  CHECK(rows > 9 && rows < 32 && drafts == rows - 8);
+  CHECK(trial({{8, 14.5}, {16, 15.4}, {32, 23}}) == std::pair(16u, 8u));
+  CHECK(trial({{8, 20.2}, {9, 25.6}}) == std::pair(0u, 0u));
+  std::printf("trials: 8 requests, a list for every number of rows: %u drafts in %u rows\n", drafts, rows);
+}
+
+// Drafts that write less than plain rounds have sent the server to them. Behind a trial that wrote more by luck the next round
+// is a trial too, and one that keeps nothing ends the row: the server does not go back to drafting for one round. Trials
+// that all keep their drafts bring it back after four.
+void test_lucky() {
+  for (const bool good : {false, true}) {
+    Rig r(8);
+    const Book::Shape s{.requests = 8};
+    const std::vector<std::vector<double>> odds(8, chain(0.7, 7));
+    const auto c = candidates(odds);
+    uint32_t trials = 0, rounds = 0, had = 0;
+    bool plain = false;
+    Planner::Mode mode = Planner::Mode::Draft;
+    while (rounds < 400) {
+      mode = r.planner.begin(s);
+      plain = plain || mode == Planner::Mode::Retry;
+      if (plain && mode == Planner::Mode::Draft) break;
+      const Planner::Plan p = r.planner.cut(c, s, 0);
+      const bool trial = mode == Planner::Mode::Retry;
+      had = trial ? had + 1 : 0;   // of this row
+      CHECK(!trial || std::ranges::any_of(p.n, [](uint32_t n) { return n > 0; }));
+      const bool keeps = trial && (good || had == 1);
+      r.planner.planned(c, p);
+      r.planner.wrote(c, p, keeps ? p.n : std::vector<uint32_t>(8, 0), s, p.ms, trial || mode == Planner::Mode::Draft);
+      trials += trial;
+      ++rounds;
+    }
+    CHECK(plain);
+    if (good) CHECK(mode == Planner::Mode::Draft && trials >= 4 && trials <= 6);
+    else CHECK(mode != Planner::Mode::Draft && trials > 10);
+    std::printf("trials that %s: %u in %u rounds, %s\n", good ? "keep every draft" : "keep them once and then none", trials, rounds,
+                good ? "then the server drafts" : "the server stays with plain rounds");
+  }
+}
+
+// An ask lays the same drafts' passes out once, whatever number of lists it weighs them for, and once more for the plan it
+// takes. A deal's next row is weighed as the whole deal is.
+void test_priced_once() {
+  for (const uint32_t requests : {1u, 8u, 16u}) {
+    fake::Fake f(requests);
+    auto cards = f.cards.facts_;
+    cards.lists.clear();
+    for (uint32_t rows = 1; rows <= 64; ++rows)
+      cards.lists.push_back({.rows = rows, .least = 1, .most = 16, .ms = {{rows, 1, 0, 11 + 0.5 * rows}}});
+    cards.lists.push_back({.rows = 4 * requests, .deal = std::vector<uint32_t>(requests, 4), .padded = true,
+                           .ms = {{4 * requests, 1, 0, 14}}});
+    cards.lists.push_back({.rows = 40, .least = 1, .most = 16, .run = 5, .ms = {{40, 1, 0, 30}}});
+    std::vector<double> q;
+    for (uint32_t r = 0; r < requests; ++r) q.push_back(0.6 + 0.3 * r / requests);
+    Steps d(q, 7);
+    Book book(cards, d.facts, f.prompts.facts_);
+    Planner planner(book, fake::kShare);
+    const Book::Shape s{.requests = requests};
+    std::vector<Planner::Asker> a;
+    for (uint32_t r = 0; r < requests; ++r) a.push_back({.request = r, .room = 1000});
+    planner.begin(s);
+    CHECK(planner.ask(a, s, d).source == 0);
+    for (const auto& [depths, times] : d.laid) CHECK(times <= 2);
+    uint32_t deals = 0, no = 0;
+    for (uint32_t t = 0; t < 2000; ++t) {
+      std::vector<uint32_t> rows(requests, 1), room;
+      for (uint32_t r = 0; r < requests; ++r) room.push_back(4 + fake::hash(t, r, 1) % 9);
+      const int list = int(fake::hash(t, 0, 2) % cards.lists.size());
+      uint32_t total = requests;
+      for (uint32_t k = 0; book.takes(list, rows, room); ++k) {
+        const uint32_t i = fake::hash(t, k, 3) % requests;
+        ++rows[i];
+        const bool more = book.takes_more(list, i, rows[i], ++total, room[i]);
+        CHECK_EQ(more, book.takes(list, rows, room));
+        ++(more ? deals : no);
+      }
+    }
+    CHECK(deals > 0 && no > 0);
+    std::printf("priced once: %2u requests, %zu sets of depths over %zu lists; %u rows more fit a deal, %u do not\n", requests,
+                d.laid.size(), cards.lists.size(), deals, no);
+  }
+}
+
+// The host's time in a round's ask and cut where the model has a list of every number of rows; `trees`: the drafts have
+// branches and there are lists for them.
+void bench_every_row(uint32_t requests, const char* name, bool trees, std::span<const double> q, mqb::berghain::Drafters& d) {
+  fake::Fake f(requests);
+  auto cards = f.cards.facts_;
+  cards.lists.clear();
+  for (uint32_t rows = 1; rows <= 64; ++rows) {
+    const std::vector<fake::Timed> ms{{rows, 1, 4096, 11 + 1.0 * rows}, {rows, 1, 32768, 13 + 1.1 * rows}};
+    cards.lists.push_back({.rows = rows, .least = 1, .most = 16, .ms = ms});
+    if (trees && rows % 8 == 0) cards.lists.push_back({.rows = rows, .trees = true, .least = 1, .most = 16, .ms = ms});
+  }
+  Book book(cards, d.sources(), f.prompts.facts_);
+  Planner planner(book, fake::kShare);
+  const Book::Shape s{.requests = requests, .depth = 6000, .deepest = 8000};
+  std::vector<Planner::Asker> a;
+  for (uint32_t r = 0; r < requests; ++r) a.push_back({.request = r, .room = 1000});
+  constexpr int kTimes = 100;
+  std::vector<double> ask, cut;
+  const auto ms = [](auto from) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+  };
+  for (int t = 0; t < kTimes; ++t) {
+    planner.begin(s);
+    auto from = std::chrono::steady_clock::now();
+    const Planner::Ask got = planner.ask(a, s, d);
+    ask.push_back(ms(from));
+    std::vector<mqb::draft_tree::Growing> grown;
+    std::vector<Planner::Candidate> c;
+    for (uint32_t r = 0; trees && r < requests; ++r) grown.emplace_back(7, 31, 7, 16, std::make_unique<Branches>(r, q[r]));
+    for (uint32_t r = 0; r < requests; ++r) {
+      c.push_back({.request = r, .room = 1000});
+      if (trees) c[r].drafts = grown[r].line().tree(), c[r].grows = &grown[r];
+      else c[r].drafts = mqb::draft_tree::chain({}, d.expect(0, r));
+    }
+    from = std::chrono::steady_clock::now();
+    CHECK(planner.cut(c, s, got.ms).list >= 0);
+    cut.push_back(ms(from));
+  }
+  std::ranges::sort(ask);
+  std::ranges::sort(cut);
+  std::printf("bench: %2u requests, a %s drafter, %s, a list of every number of rows: the ask %.3f ms (one in ten %.3f), the "
+              "cut %.3f (%.3f)\n", requests, name, trees ? "trees " : "chains", ask[kTimes / 2], ask[kTimes * 9 / 10],
+              cut[kTimes / 2], cut[kTimes * 9 / 10]);
+}
+
+void bench_every_row() {
+  for (const uint32_t requests : {1u, 8u, 16u}) {
+    std::vector<double> q;
+    for (uint32_t r = 0; r < requests; ++r) q.push_back(0.6 + 0.3 * r / requests);
+    Steps steps(q, 7);
+    bench_every_row(requests, "step ", false, q, steps);
+    Packed block(q, {{16, 1, 0, 5}, {32, 1, 0, 9}});
+    bench_every_row(requests, "block", false, q, block);
+    bench_every_row(requests, "block", true, q, block);
+  }
+}
+
 // What 8 requests of unlike odds have written after 256 rounds, and the lists those took: at the share of every model's
 // settings what they are at 0.65, and at the whole plain speed not.
 void test_settings_share() {
@@ -340,7 +576,11 @@ int main() {
   test_ask();
   test_ask_passes();
   test_ask_steps();
+  test_trials();
+  test_lucky();
+  test_priced_once();
   test_settings_share();
   bench();
+  bench_every_row();
   std::printf("berghain planner_test: ok\n");
 }

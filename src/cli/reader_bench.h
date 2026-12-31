@@ -71,7 +71,7 @@ inline int run_reader_bench(const model::ModelFamily& family, const Checkpoint& 
   mqb::serve::MqbServed served(cards, family, *info.settings, checkpoint.facts(), ask);
   const model::FamilyCard::Memory m = served.copy().share(0).memory();
   std::print("{} on {}: weights {:.2f} GB, scratch {:.2f} GB, {}\n", name, own[0]->name(), m.weights / 1e9, m.scratch / 1e9,
-             ask.pass == model::PromptPass::L0Int8 ? "l0-int8" : "l0");
+             common::enum_name(ask.pass));
 
   // one run on place 0, read whole
   const auto read = [&](const model::RouteRun& r, const std::shared_ptr<const mqb::media_tower::Placed>& files) {

@@ -100,4 +100,12 @@ struct Ask {
   Bounds bounds{};           // in `kind`'s measure
 };
 
+// The units `U` of a tower for files of `kind`, made of the ask and the model's `facts` of the tower. Null: the ask is for
+// another kind of file, or the checkpoint does not hold the tower (`holds`).
+template <class U, class... Facts>
+std::unique_ptr<Units> units_of(const Ask& ask, Kind kind, bool (*holds)(const std::string& dir), const Facts&... facts) {
+  if (ask.kind != kind || !holds(std::string(ask.dir))) return nullptr;
+  return std::make_unique<U>(ask, facts...);
+}
+
 }  // namespace mqb::media_tower

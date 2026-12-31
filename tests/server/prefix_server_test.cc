@@ -25,6 +25,7 @@
 #include "mqb/chat/format.h"
 #include "mqb/mnemosyne/prefix_cache.h"
 #include "mqb/prefill/prefill_chunks.h"
+#include "server/comes.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -731,39 +732,49 @@ void test_close_points() {
   }
 }
 
-// A prompt that waits for its turn: the copy is told of it once, from where its chat is in the store on, and what it
-// started is let go when the client hangs up, and for one that is read, once its rows are in.
+// A prompt that waits for its turn: the copy is told of it from where its chat is in the store on, and what it started is let
+// go when the client hangs up, and for one that is read, once its rows are in.
 void test_waiting_prompt() {
   Fixture t(kStore, false);
-  const auto count = [&] { return t.slots.copy().expected().size(); };
-  const auto until = [&](const auto& so) {
-    for (int i = 0; i < 5000 && !so(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    CHECK(so());
-  };
   const json conv = json::array({msg("system", words("sys", 40)), msg("user", "first")});
   CHECK_EQ(t.chat(conv, 4).status, 200);
   json next = conv;
   next.push_back(msg("assistant", "zzz"));
   next.push_back(msg("user", "second"));
-  t.engine.step_us = 3000;
-  size_t before = count();
-  std::thread ahead([&] { CHECK_EQ(t.chat(json::array({msg("user", "goes first")}), 200).status, 200); });
-  until([&] { return count() > before && t.slots.copy().expected().back().held.expired(); });   // its prompt is read
-  before = count() - 1;   // told of twice where it came between a tick's grants and its look at the queue
+  const json before = json::array({msg("user", "goes first")}), leaving = json::array({msg("user", words("gives", 20))});
+  // A prompt may be told of twice, while it waits and when it has its place: each is known by its length.
+  const auto ids_of = [&](const json& c) { return uint32_t(t.tok.encode(t.tmpl.render(c, json::array(), false)).size()); };
+  const uint32_t before_ids = ids_of(before), next_ids = ids_of(next), leaving_ids = ids_of(leaving);
+  CHECK(before_ids != next_ids && before_ids != leaving_ids && next_ids != leaving_ids);
+  const size_t earlier = t.slots.copy().expected().size();
+  const auto told = [&](uint32_t ids) {
+    MockCopy::Expected first;
+    CHECK(comes([&] {
+      const std::vector<MockCopy::Expected> all = t.slots.copy().expected();
+      const auto at = std::find_if(all.begin() + std::ptrdiff_t(earlier), all.end(), [&](const auto& e) { return e.ids == ids; });
+      return at != all.end() && (first = *at, true);
+    }));
+    return first;
+  };
+  t.engine.step_us = 50'000;   // the first one writes for 45 s, until its steps take no time
+  std::thread ahead([&] { CHECK_EQ(t.chat(before, 900).status, 200); });
+  (void)told(before_ids);
   std::thread behind([&] { CHECK_EQ(t.chat(next, 4).status, 200); });
-  until([&] { return count() == before + 2; });
-  const MockCopy::Expected waits = t.slots.copy().expected().back();
+  const MockCopy::Expected waits = told(next_ids);
   CHECK(waits.from > 0 && waits.from < waits.ids);   // its chat's ids are in the store
   CHECK(!waits.held.expired());
-  {
-    httplib::Client client("127.0.0.1", t.server->bound_port());
-    client.set_read_timeout(std::chrono::milliseconds(100));
-    const json body = {{"model", "mock-model"}, {"max_tokens", 4}, {"messages", json::array({msg("user", "gives up")})}};
+  httplib::Client client("127.0.0.1", t.server->bound_port());
+  std::thread leaves([&] {
+    const json body = {{"model", "mock-model"}, {"max_tokens", 4}, {"messages", leaving},
+                       {"chat_template_kwargs", {{"enable_thinking", false}}}};
     CHECK(!client.Post("/v1/chat/completions", body.dump(), "application/json"));
-  }
-  until([&] { return count() == before + 3; });
-  until([&] { return t.slots.copy().expected().back().held.expired(); });
+  });
+  const MockCopy::Expected left = told(leaving_ids);
+  client.stop();
+  leaves.join();
+  CHECK(comes([&] { return left.held.expired(); }));
   CHECK(!waits.held.expired());   // the other one still waits
+  t.engine.step_us = 0;
   ahead.join();
   behind.join();
   for (const MockCopy::Expected& e : t.slots.copy().expected()) CHECK(e.held.expired());

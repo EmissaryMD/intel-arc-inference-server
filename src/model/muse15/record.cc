@@ -14,7 +14,6 @@
 #include <string>
 
 #include "kernels/kernels.h"
-#include "kernels/linear/kernels.h"
 #include "l0/launches.h"
 #include "model/muse15/card.h"
 #include "mqb/blocks/args.h"
@@ -52,17 +51,7 @@ Built built(const Dims& s) {
            std::ranges::all_of(std::array{n.prep_ring, n.prep_pages, n.attn_ring, n.attn_pages},
                                [](const std::string& b) { return Device::built(b + kTreeForm); });
   };
-  return {.rows32 = kernels::linear::packed4_rows() == 32, .tree8 = trees(8), .tree16 = trees(16)};
-}
-
-// The split of the inputs: 3 slices on q|k|v|g and on a card of two's down (9,984 inputs: 78 pairs, 26 a slice), 4 on
-// the others. Lists of 32 rows take that down at 4, 77 us a launch against 104, and 16 rows and fewer run level at
-// either; a row's bits must not depend on its list, so a copy with such lists takes 4 at every row count.
-void product(Device& dev, const Launch& launch, const Dims& s, const Slot& w, const void* x, void* part,
-             uint32_t rows, bool wide_lists) {
-  const bool three = (w.K == 6656 && w.N == 8704) || (w.K == 9984 && w.N == 6656 && !wide_lists);
-  mqb::blocks::StepLinear{.w = packed4(w), .three = three, .pairs = s.at.cards == 1 || w.N == s.d.hidden}
-      .record(dev, launch, rows, x, part);
+  return {.rows32 = mqb::blocks::StepLinear::packed4_most(kRowsForm) == 32, .tree8 = trees(8), .tree16 = trees(16), .most = s.step_rows};
 }
 
 void embed_rows(Device& dev, const Launch& launch, const Weights& w, const std::string& binary, const void* ids, void* h,
@@ -94,7 +83,7 @@ void head_rows(Device& dev, const Launch& launch, const Dims& s, const void* par
 // its own landing.
 void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
   const uint32_t rows = list.rows, M = std::min(rows, kHalf), halves = rows / M;
-  const bool tree = list.role == ListRole::Tree, wide_lists = most_rows(table_) > kHalf, several = s_.at.cards > 1;
+  const bool tree = list.role == ListRole::Tree, several = s_.at.cards > 1;
   const Muse15Desc& d = s_.d;
   const size_t H = d.hidden;
   const Names n = names(s_, M);
@@ -114,20 +103,20 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
     return b;
   };
   // `launches` for each half: its buffers, its Control and its number. `part` holds the rows of a linear of part_n
-  // outputs, `xq` those of one of xq_k inputs. beside: a half's launch waits for none of the other's.
+  // outputs, `x` those of one of xq_k inputs. beside: a half's launch waits for none of the other's.
   const auto each = [&](uint32_t part_n, uint32_t xq_k, auto&& launches) {
     for (uint32_t h = 0; h < halves; ++h) {
       Scratch b = half_of(h);
       b.part = static_cast<char*>(b_.part) + size_t(h) * M * part_n * 4;
-      b.xq = static_cast<char*>(b_.xq) + size_t(h) * M * xq_k * 2;
-      launches(b, ctrl_->as<Control>() + h, h);
+      b.x = b_.x.from(h * M, xq_k);
+      launches(b, static_cast<Control*>(b_.ctrl) + h, h);
     }
   };
   const auto beside = [&](uint32_t part_n, uint32_t xq_k, auto&& launches) {
     launch.list.group([&] { each(part_n, xq_k, launches); });
   };
-  const auto linear = [&](const Slot& w) { product(dev_, launch, s_, w, b_.xq, b_.part, rows, wide_lists); };
-  const auto table = [&](uint32_t h) { return tree_->as<mqb::draft_tree::TreeRow>() + size_t(h) * M; };
+  const auto linear = [&](const Slot& w) { mqb::blocks::StepLinear{.w = packed4(w)}.record(dev_, launch, rows, b_.x, b_.part); };
+  const auto table = [&](uint32_t h) { return static_cast<mqb::draft_tree::TreeRow*>(b_.tree) + size_t(h) * M; };
 
   // The post-add and the next norm: one launch, a work-group a row, where the build holds it, else its three phases
   // over the row's 256-column groups; the same words. Among several cards the first phase adds the cards' parts.
@@ -147,7 +136,8 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
     mqb::blocks::ArgList a;
     a.ptr(b.part);
     if (by_row) {
-      a.more(landing.all()).ptr(post_w).ptr(b.h).ptr(next_w).ptr(b.xq);
+      a.more(landing.all()).ptr(post_w).ptr(b.h).ptr(next_w);
+      b.x.out(a);
       return mqb::blocks::run_list(dev_, launch, {row_bin, several ? "residual_step_fp32_post_row_tp" : "residual_step_fp32_post_row", 832, 1, M},
                                    a.all());
     }
@@ -156,8 +146,10 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
         dev_, launch, {n.prep_ring, several ? "residual_step_fp32_post_a_tp" : "residual_step_fp32_post_a", several ? 128u : 256u, groups, M}, a.all());
     mqb::blocks::run(dev_, launch, {n.prep_ring, "residual_step_fp32_post_h", 256, groups, M}, b.post_a, b.post_ssa, groups, post_w, b.h,
                      next_w, b.post_ssh, b.post_mh, b.post_mn);
-    mqb::blocks::run(dev_, launch, {n.prep_ring, "residual_step_fp32_post_norm_quant", 256, groups, M}, b.h, next_w, b.post_ssh, b.post_mh,
-                     b.post_mn, groups, b.xq);
+    mqb::blocks::ArgList next;
+    next.ptr(b.h).ptr(next_w).ptr(b.post_ssh).ptr(b.post_mh).ptr(b.post_mn).num(groups);
+    b.x.out(next);
+    mqb::blocks::run_list(dev_, launch, {n.prep_ring, "residual_step_fp32_post_norm_quant", 256, groups, M}, next.all());
   };
   const auto post_add = [&](const void* post_w, const void* next_w) {
     const auto half = [&](const Scratch& b, Control*, uint32_t h) { post_add_half(b, h, post_w, next_w); };
@@ -169,7 +161,10 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
     embed_rows(dev_, launch, w_, n.prep_ring, M > 8 ? ctrl->wide_cur : ctrl->cur_token, b.h, M);
   });
   beside(d.hidden, d.hidden, [&](const Scratch& b, Control*, uint32_t) {
-    mqb::blocks::run(dev_, launch, {n.prep_ring, "residual_step_fp32_norm_quant", 512, 1, M}, b.h, w_.norm(d, 0, 0), b.xq);
+    mqb::blocks::ArgList a;
+    a.ptr(b.h).ptr(w_.norm(d, 0, 0));
+    b.x.out(a);
+    mqb::blocks::run_list(dev_, launch, {n.prep_ring, "residual_step_fp32_norm_quant", 512, 1, M}, a.all());
   });
 
   for (uint32_t l = 0; l < d.layers; ++l) {
@@ -201,21 +196,27 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
           .record(dev_, launch, ctrl, b.qv, {ly.k->ptr(), ly.v->ptr(), ring ? nullptr : ly.kv_so->ptr()}, parts,
                   more.all());
       if (ring) {
-        rest.ptr(b.g).ptr(b.xq);
+        rest.ptr(b.g);
+        b.x.out(rest);
         return mqb::blocks::StepFold{{n.attn_ring, "attention_step_fp32_reduce_gate_quant", s_.q_heads() * 32u, 1, M}}.record(
             dev_, launch, ctrl, parts, rest.all());
       }
       rest.ptr(b.g).ptr(b.attn_out).ptr(b.sw_amax);
       mqb::blocks::StepFold{{n.attn_pages, "attention_step_fp32_reduce_gate_h2", 64, 2u * s_.q_heads(), M}}.record(
           dev_, launch, ctrl, parts, rest.all());
-      mqb::blocks::run(dev_, launch, {n.prep_ring, "residual_step_fp32_quant_row", 256, s_.q_n() / 256u, M}, b.attn_out, b.sw_amax,
-                       2u * s_.q_heads(), s_.q_n(), b.xq);
+      mqb::blocks::ArgList a;
+      a.ptr(b.attn_out).ptr(b.sw_amax).num(2u * s_.q_heads()).num(s_.q_n());
+      b.x.out(a);
+      mqb::blocks::run_list(dev_, launch, {n.prep_ring, "residual_step_fp32_quant_row", 256, s_.q_n() / 256u, M}, a.all());
     });
     linear(ly.o);
     post_add(w_.norm(d, l, 1), w_.norm(d, l, 2));
     linear(ly.gate_up);
     beside(2 * s_.inter(), s_.inter(), [&](const Scratch& b, Control*, uint32_t) {
-      mqb::blocks::run(dev_, launch, {n.prep_ring, "residual_step_fp32_swiglu_quant_sg", 1024, 1, M}, b.part, b.xq);
+      mqb::blocks::ArgList a;
+      a.ptr(b.part);
+      b.x.out(a);
+      mqb::blocks::run_list(dev_, launch, {n.prep_ring, "residual_step_fp32_swiglu_quant_sg", 1024, 1, M}, a.all());
     });
     linear(ly.down);
     post_add(w_.norm(d, l, 3), w_.norm_in(d, l + 1));

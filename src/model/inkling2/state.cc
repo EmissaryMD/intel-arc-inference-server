@@ -35,22 +35,18 @@ std::array<CardRows, 2> rings(const Share& s, uint32_t request, const Inkling2Vi
   const size_t row = s.part.kv_n() * kBf16, offset = s.view(request).ring + size_t(v.kv_slot) * kRing * row;
   return {{{s.state.ring_k->as<uint8_t>() + offset, row, offset}, {s.state.ring_v->as<uint8_t>() + offset, row, offset}}};
 }
+}  // namespace
 
 // The pool's rows of every full visit's keys, then values, then their scales.
 std::vector<CardRows> kv_tensors(const Share& s) {
-  const size_t row = s.part.kv_n() * (s.shape.kv8 ? 1 : kBf16), scale = s.part.kv_heads() * kBf16;
-  std::vector<CardRows> out;
-  const auto add = [&](const Buffer& mem, size_t row_bytes) {
-    for (uint32_t slot = 0; slot < s.desc.full_visits; ++slot) {
-      const size_t offset = slot * s.kv_rows() * row_bytes;
-      out.push_back({mem->as<uint8_t>() + offset, row_bytes, offset});
-    }
+  const size_t row = s.part.kv_n() * (s.shape.kv8 ? 1 : kBf16), scale = s.shape.kv8 ? s.part.kv_heads() * kBf16 : 0;
+  const auto of = [&](const Buffer& mem, size_t row_bytes) -> std::vector<mqb::speculation::LayerRows> {
+    return {{.first = {.base = mem ? mem->as<uint8_t>() : nullptr, .row_bytes = row_bytes},
+             .layers = s.desc.full_visits, .apart = s.kv_rows() * row_bytes}};
   };
-  add(s.kv.full_k, row), add(s.kv.full_v, row);
-  if (s.shape.kv8) add(s.kv.full_k_scale, scale), add(s.kv.full_v_scale, scale);
-  return out;
+  return mqb::speculation::layer_tensors(
+      {of(s.kv.full_k, row), of(s.kv.full_v, row), of(s.kv.full_k_scale, scale), of(s.kv.full_v_scale, scale)});
 }
-}  // namespace
 
 void state_pieces(const Share& s, uint32_t request, uint32_t pos, bool load, const std::byte* image,
                   std::vector<CopyPiece>& out) {
@@ -105,21 +101,6 @@ void snapshot_visit(const Share& s, l0::CmdList& list, uint32_t request, uint32_
   }
   for (const Rows& r : histories(s, request, visit))
     list.copy(image + own.begin[r.tensor] + r.first * r.row_bytes, at(*r.mem, r.offset), r.count * r.row_bytes);
-}
-
-void kv_pieces(const Share& s, uint32_t begin, uint32_t end, std::span<const uint32_t> pages,
-               bool load, std::vector<CopyPiece>& out) {
-  mqb::speculation::kv_pieces(seat(s), kv_tensors(s), begin, end, pages, load, out);
-}
-
-void page_pieces(const Share& s, uint32_t page, uint32_t rows, std::vector<CopyPiece>& out) {
-  mqb::speculation::page_pieces(seat(s), kv_tensors(s), page, rows, out);
-}
-
-size_t kv_row_bytes(const Share& s) {
-  size_t n = 0;
-  for (const CardRows& t : kv_tensors(s)) n += t.row_bytes * s.part.cards;
-  return n;
 }
 
 }  // namespace model::inkling2

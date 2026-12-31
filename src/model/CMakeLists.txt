@@ -24,7 +24,7 @@ target_link_libraries(b70_inkling2_model PUBLIC b70_model)
 add_library(b70_muse_model STATIC ${CMAKE_SOURCE_DIR}/src/model/muse15/muse15.cc)
 target_include_directories(b70_muse_model PUBLIC ${CMAKE_SOURCE_DIR}/src)
 
-# --- Mistral 5 Nano Preview --------------------------------------------------------
+# --- Mistral 5 Nano ----------------------------------------------------------------
 # The text model as data, read from the release's params.json (model/mistral5/mistral5.h). Host only.
 add_library(b70_mistral5_model STATIC ${CMAKE_SOURCE_DIR}/src/model/mistral5/mistral5.cc)
 target_include_directories(b70_mistral5_model PUBLIC ${CMAKE_SOURCE_DIR}/src)

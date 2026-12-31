@@ -51,12 +51,11 @@ void check_walk(const mqb::blocks::Matrix& w, uint32_t M, uint32_t max_k, uint32
 
 // The shared walk: the rows rotated and quantised once (`quantised`: their producer did), then the weight, as many
 // 1024-column slabs of it at a time as w8_slab holds at this K (gate||up's K 5120: 3072 columns, down's 17408: 1024) -
-// fewer, larger launches, the same bytes. `f32`: x is fp32 rows (fp32_operands()).
+// fewer, larger launches, the same bytes. `gated`: gate||up, which ends in its SiLU. `f32`: x is fp32 rows (fp32_operands()).
 void walk(Context& cx, KernelCache& kc, Int8State& q, const mqb::blocks::Matrix& w, const void* x, uint32_t M,
-          mqb::blocks::Sums out, void* to, uint32_t ldc, bool quantised, bool f32) {
+          mqb::blocks::Sums out, bool gated, void* to, uint32_t ldc, bool quantised, bool f32) {
   const std::pair<l0::Mem, l0::Mem>& sc = q.scales(cx, kc, w);   // cached after the first call
   const uint32_t Mp = pad256(M), Kq = int8_padded_k(w.K);
-  const bool silu = out == mqb::blocks::Sums::Silu || out == mqb::blocks::Sums::SiluF32;
   require(!quantised || w.K == Kq, "a quantised linear's K is not whole rotation blocks");
   if (!quantised)
     mqb::blocks::RotatedRows{w.K, f32}.record(block_kernels(kc), block_launches(cx, Phase::kI8Quant), Mp, x,
@@ -65,7 +64,7 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const mqb::blocks::Matrix&
   const mqb::blocks::PromptInt8 linear{.weight = {w, q.sign_bits(Kq).ptr(), sc.second.ptr()},
                                   .scales = sc.first.ptr(),
                                   .out = out,
-                                  .silu_table = silu ? kc.silu_table(cx) : nullptr,
+                                  .gate = gated ? std::optional(silu_gate(cx, kc, M, 0)) : std::nullopt,
                                   .columns = slab_cols(w.K, w.N, q.max_k()),
                                   .slab = q.w8_slab().ptr(),
                                   .unpacked = res ? res->ptr() : nullptr};
@@ -200,12 +199,12 @@ void linear_i8(Context& cx, KernelCache& kc, const LinearRows& s, Int8State& q,
   check_walk(w, M, q.max_k(), std::min(q.chunk_cap(), s.rows));
   if (resid) {   // the sums folded into the bf16 residual in the store, `partials` untouched
     require(!out && !bf16_out, "the residual fold replaces partials, not a tensor-parallel or bf16 output");
-    return walk(cx, kc, q, w, xa, M, mqb::blocks::Sums::Residual, resid, w.N, quantised, f32);
+    return walk(cx, kc, q, w, xa, M, mqb::blocks::Sums::Residual, false, resid, w.N, quantised, f32);
   }
   require(out != nullptr || s.partial_bytes >= size_t(pad256(M)) * w.N * 4,
           "`partials` is smaller than the [pad256(M)][N] fp32 this linear writes");
-  walk(cx, kc, q, w, xa, M, bf16_out ? mqb::blocks::Sums::Bf16 : mqb::blocks::Sums::F32, out ? out : s.partials, w.N,
-       quantised, f32);
+  walk(cx, kc, q, w, xa, M, bf16_out ? mqb::blocks::Sums::Bf16 : mqb::blocks::Sums::F32, false,
+       out ? out : s.partials, w.N, quantised, f32);
 }
 
 void linear_i8_silu(Context& cx, KernelCache& kc, const LinearRows& s, Int8State& q,
@@ -220,7 +219,7 @@ void linear_i8_silu(Context& cx, KernelCache& kc, const LinearRows& s, Int8State
   // kernel's "atom 0 is gate" true of the global column too.
   static_assert(kNs % 32 == 0, "the slab width must keep the gate||up 32-column phase");
   // out_f32: the epilogue's fp32 rows (fp32_down()), down's quantiser reads them
-  walk(cx, kc, q, w, x, M, out_f32 ? mqb::blocks::Sums::SiluF32 : mqb::blocks::Sums::Silu,
+  walk(cx, kc, q, w, x, M, out_f32 ? mqb::blocks::Sums::F32 : mqb::blocks::Sums::Bf16, true,
        out_f32 ? static_cast<void*>(out_f32) : out, ldx, quantised, false);
 }
 

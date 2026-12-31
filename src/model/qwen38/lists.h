@@ -1,6 +1,6 @@
 #pragma once
-// Qwen3.8-27B's decode lists as data: which lists a card records (the table, model::ListRow) and, beside each row, the
-// form its launches take. Host arithmetic; a list exists where its kernels are built at the card's shapes.
+// Qwen3.8-27B's decode lists as data: the rows its kernels are built for at the card's shapes, out of which the platform
+// makes the table (mqb/berghain/lists.h), and, beside each row of it, the form its launches take. Host arithmetic.
 //
 // A request that steps alone has lists of its own, bound to its state; several requests' rows share lists that read a
 // table of rows. A verified row leaves the delta-net state alone: its rows wait beside the state until the request's
@@ -31,8 +31,8 @@ enum class Form : uint8_t {
 };
 struct ListForm {
   Form form = Form::Own;
-  bool deep = false;       // Own: the attention that is faster over a long context
-  bool coarse = false;     // Own: the head's 2-bit copy picks the candidates its int8 rows rank; no whole row of logits
+  bool coarse = false;     // the ids: the head's 2-bit copy picks the candidates its int8 rows rank
+  bool whole = true;       // the whole int8 head: its rows of logits are kept, and give the ids where `coarse` does not
 };
 
 struct ListsAsk {
@@ -43,8 +43,10 @@ struct ListsAsk {
   bool step_head = false;            // the model's own drafting head
   bool taps = false;                 // a block drafter reads rows
   uint32_t draft_most = 0;           // the drafts a step verifies at most
+  uint32_t most = UINT32_MAX;        // the most rows of a step (CopyAsk::step_rows)
   bool trees = false;                // ... which may branch
   bool one_form = false;             // every list rounds a row alike
+  bool deterministic = false;        // CopyAsk's
   bool coarse = false;               // the head's 2-bit copy is held
   bool mover = true;                 // a row mover's kernel is built (mqb::blocks::RowMover)
   // Whether a binary is built, by its name; and whether the best ids of `rows` rows can be read (null: no).

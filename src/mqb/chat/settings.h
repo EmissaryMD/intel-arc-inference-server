@@ -26,8 +26,8 @@ struct Release {
 };
 
 struct Sampling {
-  std::optional<Presence> presence{};   // none: no penalty
-  std::optional<Release> release{};     // none: the checkpoint's own generation_config.json says it
+  std::optional<Release> release;     // null: the checkpoint's own generation_config.json says it
+  std::optional<Presence> presence;   // null: no penalty
 };
 
 }  // namespace mqb::chat

@@ -53,6 +53,27 @@ class Mailed final : public CardSum {
   const bool by_row_;
 };
 
+class RowsSummed final : public CardSum {
+ public:
+  RowsSummed(const model::CardSeat::Landing& l, uint32_t hidden, std::string binary)
+      : l_(l), out_(l.out[0]), in_(l.in[0]), H_(hidden), binary_(std::move(binary)) {}
+  // A box is free again once the crossing between has arrived: an even number of them a list, so that the next list
+  // finds the turns as this one did.
+  void record(Launcher& launch, l0::CmdList& into, uint32_t rows, void* sums, uint32_t) override {
+    const size_t box = turn_ * size_t(l_.rows) * H_ * 4;
+    turn_ ^= 1;
+    launch(into, binary_, "cards_rows_sum", kernels::drafter::kWg, {H_ / kernels::drafter::kWg, rows}, sums, at(out_, box),
+           at(in_, box), l_.state, tp::spin_rounds(tp::Wait::Word, l_.limit), H_);
+  }
+
+ private:
+  const model::CardSeat::Landing l_;
+  void *const out_, *const in_;   // (the seat lends the landings' lists of pointers)
+  const uint32_t H_;
+  const std::string binary_;
+  uint32_t turn_ = 0;
+};
+
 }  // namespace
 
 std::unique_ptr<CardSum> folded_sum(Taps& taps, uint32_t rank, void* own) {
@@ -65,6 +86,13 @@ std::unique_ptr<CardSum> mailed_sum(const model::CardSeat::Landing& landing, uin
 model::LandingAsk mail_landing(uint32_t rows, uint32_t hidden) {
   return {.rows = rows, .turns = 2, .row_bytes = size_t(hidden) / 2 * 4,
           .counter_bytes = rows / kRows * counters(hidden)};
+}
+
+std::unique_ptr<CardSum> rows_sum(const model::CardSeat::Landing& landing, uint32_t hidden, std::string binary) {
+  return std::make_unique<RowsSummed>(landing, hidden, std::move(binary));
+}
+model::LandingAsk rows_landing(uint32_t rows, uint32_t hidden) {
+  return {.rows = rows, .turns = 2, .row_bytes = size_t(hidden) * 4};
 }
 
 }  // namespace mqb::speculation::dflash

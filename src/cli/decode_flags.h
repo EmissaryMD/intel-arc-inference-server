@@ -6,7 +6,7 @@
 #include "cli/flags.h"
 #include "cli/n_gram_location.h"
 #include "cli/pipeline_args.h"   // cli::Parallel
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 
 namespace cli::decode {
 
@@ -85,7 +85,7 @@ struct Flags {
           "the prompt pass: bf16, or int8, which is faster and less exact (how much: the\n"
           "table below). A model whose int8 pass needs it also gets --kv-cache int8.",
           "l0")]]
-  Arg<mqb::prefill::PrefillBackend> prefill_backend;
+  Arg<mqb::prefill::Pass> prefill_backend;
 };
 
 }  // namespace cli::decode

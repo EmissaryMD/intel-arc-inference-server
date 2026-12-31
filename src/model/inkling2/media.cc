@@ -52,8 +52,7 @@ class Pictures final : public img::PictureUnits {
 }  // namespace
 
 std::unique_ptr<mqb::media_tower::Units> media_units(const mqb::media_tower::Ask& ask, const mqb::media_tower::ImageTower& tower) {
-  if (ask.kind != mqb::media_tower::Kind::Image || !has_tower(std::string(ask.dir))) return nullptr;
-  return std::make_unique<Pictures>(ask, tower);
+  return mqb::media_tower::units_of<Pictures>(ask, mqb::media_tower::Kind::Image, has_tower, tower);
 }
 
 }  // namespace model::inkling2

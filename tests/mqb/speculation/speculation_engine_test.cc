@@ -487,6 +487,18 @@ void test_passes(std::span<l0::Context* const> ctx) {
   uint32_t steps = 0;   // what the price book counts
   for (const auto& x : p) steps += x.depth;
   CHECK_EQ(steps, 3u);
+  // ... and the same again behind another ask, whose stages other requests draft in
+  const std::vector<mqb::speculation::PassRows> once(p.begin(), p.end());
+  a[0].depth = 1;
+  a[1].depth = 3;
+  p = c.spec.passes(s, a);
+  CHECK_EQ(p.size(), size_t(3));
+  a[0].depth = 3;
+  a[1].depth = 1;
+  p = c.spec.passes(s, a);
+  CHECK(std::ranges::equal(p, once, [](const auto& x, const auto& y) {
+    return x.rows == y.rows && x.requests == y.requests && x.depth == y.depth;
+  }));
   // a list over several requests that takes shorter blocks than a request's own: two deep blocks are two passes
   const mqb::speculation::DraftTable deep{c.n(), 8, 16, {{16, 0, 16, 1, 16}, {16, 0, 16, 4, 8}, {32, 0, 16, 8, 8}}};
   CHECK(mqb::speculation::draft_table_error(deep) == nullptr);

@@ -4,7 +4,7 @@
 //   list_tables_test [--print]
 // Holds, for every table: the first list is the plain step; none is for more requests than the copy holds; a step of one
 // request finds a list, and of every number up to the copy's where a drafter or the kernels do not forbid it; and every list
-// has a form it is recorded in. Where a drafter's drafts may branch, a step of any number of the copy's requests finds a list
+// has a form it is recorded in, and stands in every form of its head where the copy holds a shorter one (one_head.h). Where a drafter's drafts may branch, a step of any number of the copy's requests finds a list
 // of trees at least as wide as its widest list of chains, of the rows written down here for each model (trees_are).
 // --print: each different table once, a list a line, and for every copy the number of its table. Two builds that record the
 // same lists in the same forms print the same text: the steps stand in the table's order, by which a round takes the first of
@@ -22,6 +22,7 @@
 #include "model/model_family.h"
 #include "model/inkling2/lists.h"
 #include "model/muse15/lists.h"
+#include "model/one_head.h"
 #include "model/qwen38/desc.h"
 #include "model/qwen38/lists.h"
 #include "model/qwen4/lists.h"
@@ -47,7 +48,7 @@ std::string line_of(const ListRow& r) {
   if (!r.deal.empty()) s += " deal";
   for (const uint8_t d : r.deal) s += " " + std::to_string(d);
   const auto flag = [&](const char* name, bool on) { s += on ? std::string(" ") + name : ""; };
-  flag("exact", r.exact), flag("at-start", r.at_start), flag("logits", r.logits), flag("bound", r.bound);
+  flag("exact", r.exact), flag("at-start", r.at_start), flag("logits", r.logits), flag("both", r.both), flag("bound", r.bound);
   flag("grouped", r.grouped), flag("paged", r.paged), flag("whole", r.whole);
   return s;
 }
@@ -83,7 +84,7 @@ std::vector<ListRow> told(uint32_t requests, std::span<const ListRow> rows) {
 // `form(i)`: how list i is recorded, as the model says it; `several`: a step of any number of the copy's requests has
 // a list (else the engine steps them in turn).
 template <class Form>
-void hold(const std::string& copy, uint32_t requests, std::span<const ListRow> rows, size_t forms, bool several, Form&& form) {
+void hold(const std::string& copy, uint32_t requests, bool deterministic, std::span<const ListRow> rows, size_t forms, bool several, Form&& form) {
   ++copies;
   const auto held = [&](bool ok, const char* what) {
     if (!ok) std::fprintf(stderr, "%s: %s\n", copy.c_str(), what);
@@ -91,6 +92,7 @@ void hold(const std::string& copy, uint32_t requests, std::span<const ListRow> r
   };
   held(!rows.empty() && rows[0].role == ListRole::Step && rows[0].rows == 1, "the first list is not the plain step");
   held(rows.size() == forms, "a list without a form");
+  held(one_head(rows, deterministic), "an id no request reads the row of comes from another head in another list");
   held(std::ranges::all_of(rows, [&](const ListRow& r) { return r.held_by(requests); }), "a list for more requests than the copy's");
   for (uint32_t n = 1; n <= (several ? requests : 1); ++n)
     held(std::ranges::any_of(rows, [n](const ListRow& r) {
@@ -157,7 +159,7 @@ void of_qwen4() {
             hold(copy_name(d->name, cards, n) + ", " + std::to_string(drafts) + " drafts" + also(own, "own head") + also(trees, "trees") +
                       also(host, "host experts") + also(deterministic, "deterministic") + also(!built, "nothing optional built") +
                       also(best, "best ids"),
-                  n, t.rows, t.forms.size(), built && !host && !deterministic, [&](size_t i) {
+                  n, deterministic, t.rows, t.forms.size(), built && !host && !deterministic, [&](size_t i) {
                     const ListForm& f = t.forms[i];
                     return " | form " + std::to_string(int(f.form)) + " rows " + std::to_string(f.rows) + " stage " +
                            std::to_string(f.stage) + (f.tree ? " tree" : "");
@@ -192,13 +194,13 @@ void of_qwen38() {
           hold(copy_name(one.name, cards, n) + ", " + std::to_string(drafts) + " drafts" + also(own, "own head") + also(taps, "block drafter") +
                     also(trees, "trees") + also(kv8, "int8 K/V") + also(one_form, "one form") + also(coarse, "coarse head") +
                     also(!built, "nothing optional built") + also(best, "best ids"),
-                n, t.rows, t.forms.size(), own || taps || n <= 8, [&](size_t i) {
+                n, false, t.rows, t.forms.size(), own || taps || n <= 8, [&](size_t i) {
                   const ListForm& f = t.forms[i];
-                  return " | form " + std::to_string(int(f.form)) + (f.deep ? " deep" : "") + (f.coarse ? " coarse" : "") +
+                  return " | form " + std::to_string(int(f.form)) + (f.coarse ? " coarse" : "") +
                          (i == 0 ? " | scratch " + std::to_string(t.scratch_rows) : "");
                 });
           if (trees && built && drafts == 7)
-            trees_are(copy_name(one.name, cards, n), n, t.rows, [&](uint32_t) { return n == 1 ? 16u : 32u; });
+            trees_are(copy_name(one.name, cards, n), n, t.rows, [&](uint32_t k) { return k == 1 ? 16u : 32u; });
         }
 }
 
@@ -206,17 +208,19 @@ void of_inkling() {
   using namespace model::inkling2;
   for (const uint32_t cards : {1u, 2u})
     for (uint32_t n = 1; n <= kACard * cards; ++n)
-      for (uint32_t bits = 0; bits < 8; ++bits) {
-        const bool deep = bits & 1, trees = bits & 2, deterministic = bits & 4;
+      for (uint32_t bits = 0; bits < 4; ++bits) {
+        const bool trees = bits & 1, deterministic = bits & 2;
         CopyAsk ask;
         ask.requests = n, ask.deterministic = deterministic, ask.draft_trees = trees;
-        const Lists t(ask, cards, deep, trees);
-        hold(copy_name("Inkling 2 Mini", cards, n) + also(trees, "trees") + also(deterministic, "deterministic") + also(!deep, "no deep attention"),
-              n, t.rows, t.recipes.size(), true, [&](size_t i) {
-                const Lists::Recipe& r = t.recipes[i];
-                return " | runs " + std::to_string(std::min(r.runs, t.rows[i].rows)) + (r.deep ? " deep" : "") + (r.tree ? " tree" : "");
+        const Lists t(ask, cards, trees);
+        const std::vector<ListRow>& rows = t.table.rows;
+        hold(copy_name("Inkling 2 Mini", cards, n) + also(trees, "trees") + also(deterministic, "deterministic"),
+              n, deterministic, rows, t.table.made.size(), true, [&](size_t i) {
+                const bool step = rows[i].role == ListRole::Step || rows[i].role == ListRole::Tree;
+                return " | runs " + std::to_string(step ? std::min(t.runs(uint32_t(i)), rows[i].rows) : 0) + (rows[i].reads_far() ? " far" : "") +
+                       (rows[i].role == ListRole::Tree || i == t.keep_tree ? " tree" : "");
               });
-        if (trees) trees_are(copy_name("Inkling 2 Mini", cards, n), n, t.rows, [](uint32_t) { return 16u; });
+        if (trees) trees_are(copy_name("Inkling 2 Mini", cards, n), n, rows, [](uint32_t) { return 16u; });
       }
 }
 
@@ -228,14 +232,14 @@ void of_muse_and_mistral() {
       const std::vector<ListRow> t = muse::lists(n, built);
       hold("Muse Glimmer 1.5, " + std::to_string(n) + " requests" + also(!built.rows32, "no 32 rows") + also(built.tree8, "trees of 8") +
                 also(built.tree16, "trees of 16"),
-            n, t, t.size(), true, none);
+            n, false, t, t.size(), true, none);
       if (built.tree8 && built.tree16)
         trees_are("Muse Glimmer 1.5", n, t, [&](uint32_t k) { return k == 1 || !built.rows32 ? 16u : 32u; });
     }
     for (const bool trees : {false, true}) {
       const std::vector<ListRow> t = mqb::blocks::row_lists(n, trees);
-      hold("Mistral 5, " + std::to_string(n) + " requests" + also(trees, "trees"), n, t, t.size(), true, none);
-      if (trees) trees_are("Mistral 5", n, t, [n](uint32_t) { return std::min(64u, 16 * n); });
+      hold("Mistral 5, " + std::to_string(n) + " requests" + also(trees, "trees"), n, false, t, t.size(), true, none);
+      if (trees) trees_are("Mistral 5", n, t, [](uint32_t k) { return std::min(64u, 16 * k); });
     }
   }
 }

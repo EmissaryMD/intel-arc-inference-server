@@ -11,18 +11,19 @@ namespace mqb::experts {
 Ahead::Ahead(l0::Context& c, const Part& part, size_t piece_bytes) : piece(piece_bytes), ctx(c) {
   const uint32_t n = uint32_t(part.layers.size());
   E = part.shape.experts;
+  if (part.ahead > 0) most = kAheadPlaces;
+  size_t largest = 0;
   for (const Layer& l : part.layers) {
     gu.push_back(l.gate_up);
     dn.push_back(l.down);
     mirror.push_back(l.host.base);
     mirror_bytes.push_back(l.host.bytes);
-    buffer = std::max(buffer, l.host.bytes);
+    largest = std::max(largest, l.host.bytes);
   }
   std::vector<uint64_t> t(size_t(n) * 2 * E);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   imm.copy(t.data(), part.table, t.size() * 8);
-  if (buffer > 0)
-    for (auto& b : stage) b = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, buffer);
+  if (largest > 0) stage = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, std::max(part.ahead, kAheadBuffers * largest));
   for (uint32_t L = 0; L < 5; ++L) plan(L, t);   // no lend yet: every level the load's table
   rows = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, t.size() * 8);
   imm.copy(rows->ptr(), rows_at[0].data(), t.size() * 8);
@@ -36,24 +37,33 @@ Ahead::Ahead(l0::Context& c, const Part& part, size_t piece_bytes) : piece(piece
   qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
   ZE_CHECK(zeCommandListCreateImmediate(ctx.handle(), ctx.device(), &qd, &list));
 }
-// The level's staged rows over `t`: each layer's blocks the table reads from its mirror, in mirror order, moved into
-// the buffer (it holds the whole mirror); the contiguous ones copied as one run.
+// The level's places, and its staged rows over `t`: each layer's blocks the table reads from its mirror, in mirror order,
+// moved into the layer's place; the contiguous ones copied as one run.
 void Ahead::plan(uint32_t lv, std::vector<uint64_t> t) {
   std::vector<std::vector<Run>>& segs = segs_at[lv];
   segs.assign(mirror.size(), {});
+  // [layer]: each block read from the mirror: its address and table index
+  std::vector<std::vector<std::pair<uint64_t, uint32_t>>> all(mirror.size());
+  Places& at = places_at[lv] = {};
   for (uint32_t i = 0; i < mirror.size(); ++i) {
     if (!mirror[i]) continue;
-    const uint64_t base = reinterpret_cast<uint64_t>(mirror[i]), to = reinterpret_cast<uint64_t>(stage[i & 1]->ptr());
-    std::vector<std::pair<uint64_t, uint32_t>> host;   // each block read from the mirror: its address and table index
+    const uint64_t base = reinterpret_cast<uint64_t>(mirror[i]);
+    size_t bytes = 0;
     for (uint32_t e = 0; e < 2 * E; ++e) {
       const uint64_t a = t[size_t(i) * 2 * E + e];
-      if (a >= base && a + (e < E ? gu[i] : dn[i]) <= base + mirror_bytes[i]) host.push_back({a, e});
-    }
-    std::sort(host.begin(), host.end());
-    size_t off = 0;
-    for (const auto& [a, e] : host) {
       const size_t b = e < E ? gu[i] : dn[i];
-      contract_assert(off + b <= buffer);   // a layer's mirror fits a stage
+      if (a >= base && a + b <= base + mirror_bytes[i]) all[i].push_back({a, e}), bytes += b;
+    }
+    std::sort(all[i].begin(), all[i].end());
+    at.each = std::max(at.each, bytes);
+  }
+  if (at.each) at.n = uint32_t(std::min<size_t>(stage->size() / at.each, most));
+  contract_assert(at.n >= kAheadBuffers);   // so many of the largest mirror fit
+  for (uint32_t i = 0; i < mirror.size(); ++i) {
+    const uint64_t to = all[i].empty() ? 0 : reinterpret_cast<uint64_t>(stage->ptr()) + i % at.n * at.each;
+    size_t off = 0;
+    for (const auto& [a, e] : all[i]) {
+      const size_t b = e < E ? gu[i] : dn[i];
       if (!segs[i].empty() && reinterpret_cast<uint64_t>(segs[i].back().src) + segs[i].back().bytes == a)
         segs[i].back().bytes += b;
       else
@@ -83,8 +93,10 @@ View Ahead::view(bool issue_first, bool issue_rest, bool deferred) {
   View r;
   if (deferred) r.defer = &defer;
   if (issue_first) defer.clear();   // a set's walk consumes its own pieces: none left but a failed walk's
-  r.stage[0] = stage[0] ? stage[0]->ptr() : nullptr;
-  r.stage[1] = stage[1] ? stage[1]->ptr() : nullptr;
+  const Places& at = places_at[level < 5 ? level : 0];
+  r.stage = stage ? stage->as<uint8_t>() : nullptr;
+  r.places = at.n;
+  r.place = at.each;
   r.rows = rows->as<uint8_t>();
   r.segs = segs_at[level < 5 ? level : 0].data();
   r.piece = piece;
@@ -96,7 +108,7 @@ View Ahead::view(bool issue_first, bool issue_rest, bool deferred) {
 }
 void Reader::begin() {
   if (!v_.issue_first) return;
-  for (uint32_t l = first_; l < std::min(end_, first_ + 2); ++l) copy(l, nullptr);
+  for (uint32_t l = first_; l < std::min(end_, first_ + kAheadBuffers); ++l) copy(l, nullptr);
 }
 const void* Reader::arrived(uint32_t l, blocks::Recorder& to) {
   if (!copied(l)) return nullptr;
@@ -105,18 +117,19 @@ const void* Reader::arrived(uint32_t l, blocks::Recorder& to) {
   return v_.rows + size_t(l - first_) * 2 * experts_ * 8;
 }
 void Reader::release(uint32_t l, blocks::Recorder& to) {
+  if (v_.issue_first && l - first_ + kAheadBuffers < v_.places && l + kAheadBuffers < end_) copy(l + kAheadBuffers, nullptr);
   if (!v_.issue_rest) return;
   ze_event_handle_t released = v_.ev->handle(2 * (l - first_) + 1);
   to.signal(released);
-  if (l + 2 < end_) copy(l + 2, released);
+  if (l + v_.places < end_) copy(l + v_.places, released);
 }
-// Layer l's copies into its buffer behind `wait` (null: none), the last one signalling ready(l): on the view's list, or in
-// pieces on the crossings'.
+// Layer l's copies into its place behind `wait` (null: none), the last one signalling ready(l): on the view's list, or, but
+// for the first layers', in pieces on the crossings'.
 void Reader::copy(uint32_t l, ze_event_handle_t wait) {
   if (!copied(l)) return;
-  uint8_t* const stage = static_cast<uint8_t*>(v_.stage[(l - first_) & 1u]);
+  uint8_t* const stage = v_.stage + (l - first_) % v_.places * v_.place;
   const std::vector<Run>& segs = v_.segs[l - first_];
-  if (v_.defer && wait) {
+  if (v_.defer && l - first_ >= kAheadBuffers) {
     std::deque<Piece>& q = *v_.defer;
     const size_t at = q.size();
     for (const Run& g : segs)
@@ -153,9 +166,10 @@ void Ahead::reset() {
 }
 void Ahead::read_all() {
   use_level(0);
+  const Places& at = places_at[0];
   for (size_t i = 0; i < segs_at[0].size(); ++i)
     for (const Run& g : segs_at[0][i])
-      ZE_CHECK(zeCommandListAppendMemoryCopy(list, static_cast<uint8_t*>(stage[i & 1u]->ptr()) + g.off, g.src, g.bytes,
+      ZE_CHECK(zeCommandListAppendMemoryCopy(list, stage->as<uint8_t>() + i % at.n * at.each + g.off, g.src, g.bytes,
                                              nullptr, 0, nullptr));
 }
 

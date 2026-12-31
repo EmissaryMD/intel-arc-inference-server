@@ -37,6 +37,8 @@ struct Layer {
   blocks::StepLinear attn_kproj{}, mlp_kproj{};              // the convolutions' kernels
   const void *attn_base = nullptr, *mlp_base = nullptr;      // fp32 [side][tap][hidden]
   const void *in_norm = nullptr, *post_norm = nullptr;       // fp32 [hidden]
+  const void* rope = nullptr;                                // in place of Body::rope: a layer whose heads are not turned
+  bool whole = false;                                        // it reads the whole context (Ring::rows)
 };
 // DSpine's code bridge behind each layer.
 struct Bridge {
@@ -95,10 +97,15 @@ struct Kernel {
 struct DraftKernels {
   std::string prep{}, part{}, reduce{}, select{};
   uint32_t part_lanes = 0, part_positions = 0, part_blocks = 1;
+  // The attention's part in one launch a block over a context of any length (drafter/attn_context.cl), a ring's or by
+  // position, in place of `part`'s over every block's ring: its binary, and the parts it cuts the context in.
+  std::string context{};
+  uint32_t context_parts = 0;
 };
 struct FollowKernels {
   Kernel norm{};
   std::string store{};
+  std::string context{};   // the store by position, of the layers that read the whole context
 };
 
 // ---- the parts that differ by what they read ---------------------------------------------------------------------------
@@ -117,6 +124,10 @@ std::unique_ptr<CardSum> folded_sum(Taps& taps, uint32_t rank, void* own);
 std::unique_ptr<CardSum> mailed_sum(const model::CardSeat::Landing& landing, uint32_t hidden, uint32_t rank,
                                     Kernel kernel, bool by_row);
 model::LandingAsk mail_landing(uint32_t rows, uint32_t hidden);
+// Any rows in one launch that adds and sends, through a landing of the drafter's (rows_landing) whose two boxes the
+// crossings of a list take in turn.
+std::unique_ptr<CardSum> rows_sum(const model::CardSeat::Landing& landing, uint32_t hidden, std::string binary);
+model::LandingAsk rows_landing(uint32_t rows, uint32_t hidden);
 
 // The 16 best ids of each draft row on this card and their logits, into Scratch::cand and unary, by the model's head
 // over the final norm's rows (Scratch::x).
@@ -164,6 +175,9 @@ struct Packed4Head {
 std::unique_ptr<Ranking> packed4_ranking(Packed4Head head);
 model::LandingAsk ids_landing(uint32_t draft_rows);
 uint32_t packed4_top_chunks(uint32_t vocab);
+// A head whose product runs for any number of rows in one binary: every logit of this card's rows, then the best
+// Values::picks of them by `candidates` (drafter/candidate.cl at so many).
+std::unique_ptr<Ranking> rows_ranking(blocks::StepLinear head, std::string candidates);
 
 // A linear over a prompt's rows, in card memory nothing reads any more (PromptBind::scratch).
 class WideLinear {
@@ -188,6 +202,8 @@ std::unique_ptr<WideLinear> tiled_wide(l0::Context& ctx, const kernels::drafter:
                                        bool int4);
 // Packed 4-bit weights read as they are, 64 rows a turn.
 std::unique_ptr<WideLinear> packed4_wide(const kernels::drafter::Shape& shape, Kernel gemm, Kernel columns);
+// bf16 weights in tiles, unpacked a slab of columns at a time. `widest`: the most inputs of a weight.
+std::unique_ptr<WideLinear> bf16_wide(l0::Context& ctx, const kernels::drafter::Shape& shape, uint32_t widest);
 
 // ---- the recorder ----------------------------------------------------------------------------------------------------
 
@@ -207,16 +223,21 @@ struct Parts {
   Kernel embed{};                          // for a packed 4-bit embedding or one with a norm behind it
   std::string bridge{};                    // DSpine's
   std::string wide_kernels{};              // the prompt rows' norm and store
+  std::string wide_context{};              // ... and the store by position (FollowKernels::context)
   std::unique_ptr<CardSum> sum{};          // null: no linear is cut between cards
   std::unique_ptr<Ranking> ranking{};
   std::unique_ptr<WideLinear> wide{};
   Ends ends = Ends::Walks;
+  uint32_t first = 0;                      // Shares: the id its candidates are counted from
   bool gives_rows = true;                  // the selector's projection of the rows is this card's to give (Left::hid)
   bool projects_first = false;             // it is computed before the ranked ids cross, not behind them
   bool of_several = false;                 // Launcher's
   size_t bytes = 0;
   std::shared_ptr<void> weights{};         // what `body` points into
 };
+// The most rows of a step a block takes: those side by side in its projection of a step's rows (Values::projects), which the
+// lists that keep them read. UINT32_MAX: it projects none ahead, and those lists take a step of any rows in windows.
+inline uint32_t step_rows(const Values& v) { return v.projects.empty() ? UINT32_MAX : v.follows.back().stride; }
 std::unique_ptr<Recorder> make_block(l0::Context& ctx, Taps& taps, Parts parts);
 
 }  // namespace mqb::speculation::dflash

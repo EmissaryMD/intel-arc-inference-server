@@ -130,7 +130,7 @@ Work Card::settle(uint32_t request) {
     if (key.list == UINT32_MAX)
       throw std::logic_error("mqb card: the model's state is not settled and its table has no Settle list");
     key.requests[0] = uint8_t(request);
-    const model::StepRun run{request, q.pos, {}, {}, 0, pages_from(request, 0)};
+    const model::StepRun run{request, q.pos, {}, {}, 0, pages_of(request)};
     key.variant = share_.set_step(key, {&run, 1});
     push(work, take(key, q.pos).list->handle());
     settling_ = key;

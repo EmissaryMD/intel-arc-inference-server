@@ -162,10 +162,9 @@ class Context {
   // the counters after the caller has waited; it does not synchronize itself.
   void set_profiling(bool enabled);
   LaunchMetrics take_launch_metrics();
-  // profile_wait's phase waits on this list (on by default). A list that waits on another card's events (a tp
-  // wavefront) turns them off: a host wait there would wait for launches the host has not appended yet. Its
-  // launches are still timed; the caller reads them with take_launch_metrics().
-  void set_phase_waits(bool on);
+  // Whether profile_wait waits for this list at a phase's end: not where its commands wait for another card's
+  // (l0::CmdList::crossed), which the host may not have appended yet. Its launches are still timed; the caller reads them
+  // with take_launch_metrics().
   bool phase_waits() const;
 
  private:

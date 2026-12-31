@@ -30,9 +30,8 @@ struct ChunkShape {
   bool split = false;     // its gated residuals are split by rows between the cards
   mqb::prefill::Cuts cuts = mqb::prefill::Cuts::None;
   uint32_t scratch = 0;   // the rows the call's scratch is laid out for
-  // The card has a copy engine; an int3 layer's rotation has the kernels of its two parts; experts lie in host memory
-  // and are copied to the card ahead.
-  bool overlap = true, rotation = true, ahead = false;
+  // The card has a copy engine; an int3 layer's rotation has the kernels of its two parts.
+  bool overlap = true, rotation = true;
 };
 std::vector<ChunkUnit> chunk_units(const Qwen4ExpDesc& one, const ChunkShape& chunk);
 // The facts of those units, one each.

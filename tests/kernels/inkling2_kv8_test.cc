@@ -247,28 +247,6 @@ int main(int argc, char** argv) {
     };
     out = run_decode(false);
     if (!baseline.empty()) CHECK(run_decode(true) == out);
-    if (M > 1) {   // a deep verify's attention, the split prompt flash on Control (32 spans), matches too
-      l0::Module verify(ctx, kernels::path(kernels::attention::prompt_window(false) + "_KV8_PAIR_VERIFY"));
-      auto flash = verify.kernel("attention_prompt_window");
-      flash.group_size(kernels::attention::kPromptWindowGroup);
-      args(flash, qd.ptr(), kc.ptr(), vc.ptr(), ksd.ptr(), vsd.ptr(), od.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(),
-           gd.ptr(), pd.ptr());
-      list.launch(flash, 1, KV, kernels::attention::kWindowPartitions);
-      auto merge = verify.kernel("attention_prompt_window_merge");
-      merge.group_size(HD);
-      args(merge, pd.ptr(), od.ptr(), ctrl.ptr(), kernels::attention::kWindowPartitions, sd.ptr(), gd.ptr());
-      list.launch(merge, Q, M);
-      std::vector<uint16_t> got(out.size());
-      download(got, od);
-      std::vector<float> qb(q.begin(), q.begin() + got.size());
-      for (auto& x : qb) x = common::bf16_to_f32(common::f32_to_bf16(x));   // the flash's q
-      for (uint32_t m = 0; m < M; ++m)
-        for (uint32_t h : {0u, 2u, 7u, 23u}) {
-          const size_t at = (size_t(m) * Q + h) * HD;
-          compare(&got[at], twin(cache, &qb[at], &rel[(m * Q + h) * REL], table, sinks[m * 64 + h], &gate[at], pos + m, h),
-                  "deep verify", kOneP, kOnePErr);
-        }
-    }
     for (uint32_t m = 0; m < M; ++m)
       for (uint32_t h : {0u, 2u, 7u, 23u}) {
         const size_t at = (size_t(m) * Q + h) * HD;
@@ -276,7 +254,7 @@ int main(int argc, char** argv) {
                 "decode");
       }
   }
-  std::puts("Inkling int8 cache decode reader (M 1 and 8) and the deep verify's split flash match their double twin");
+  std::puts("Inkling int8 cache decode reader (M 1 and 8) matches its double twin");
 
   {
     std::vector<uint16_t> all(C * D::q_n), split(all.size());

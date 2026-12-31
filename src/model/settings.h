@@ -27,6 +27,7 @@
 #include "common/jsonc_reflect.h"
 #include "embeds/model_settings.h"   // the files' hashes: a compiler cache does not see what #embed reads
 #include "model/holders.h"
+#include "mqb/blocks/settings.h"
 #include "mqb/chat/settings.h"
 #include "mqb/experts/settings.h"
 #include "mqb/media_tower/settings.h"
@@ -212,7 +213,7 @@ struct CutRows {
 // `margin` 0: the pass keeps no state before a prompt's end, where a next turn would go on: a row's bits depend on the
 // chunk it is read in, and a prompt cut there would round apart from one that is not.
 struct CutPass {
-  // a run that goes on in the next chunk is cut on one of it
+  // a run that goes on in the next chunk is cut on one of it, counted as Cut::by_position says
   [[=Rule{}, =common::jsonc::Range{1, 65536}]] uint32_t multiple;
   // a run whose cut has at most so many rows goes whole to the next chunk; 0: any is cut
   [[=Free{}]] uint32_t whole = 0;
@@ -271,6 +272,9 @@ struct Cut {
   std::optional<CutWide> wide_l0_int8{};    // the int8 pass's own; none: it reads and starts as `rows` and `wider` say
   [[=Free{}]] uint32_t slack = 0;
   [[=Takes{Limit::Joined}]] bool joined;
+  // Where a pass's `multiple` counts from. true: from a prompt's position 0, for kernels that take rows together by their
+  // positions; false: from the run's first row in the chunk, for kernels that count from there, or read every row alone.
+  [[=Rule{}]] bool by_position;
   [[=Free{}]] uint32_t even = 0;
   [[=Free{}]] uint32_t even_from = 0;
   [[=Takes{Limit::Runs}, =common::jsonc::Range{1, 64}]] uint32_t runs;
@@ -349,22 +353,74 @@ struct RecurrentCall {
   [[=Rule{}, =common::jsonc::Range{64, 16384}]] uint32_t rows;
   Source source;
 };
+// The rows of a chunk whose sparse attention chooses its positions at once, at most: fewer where their scores have no room
+// (mqb/blocks/token_attention.h). The bits are the same at any number.
+struct ChoiceRows {
+  [[=Rule{}, =common::jsonc::Range{16, 4096}]] uint32_t rows;
+  Source source;
+};
 // Up to `rows` rows of a chunk the int8 pass multiplies in bf16, as the bf16 pass does: it decides those rows' bits.
 struct Int8Bf16 {
   [[=Free{}]] uint32_t rows;
   Source source;
 };
+// Where a sparse attention that chooses each row's positions does so by the largest score of each eight positions: from so
+// many positions on that a row of the chunk sees, for so many rows at once and more: a row is a work-group of its own there. The
+// lists are the same at any number, and in a build without those kernels.
+struct ChoiceTops {
+  [[=Rule{}, =common::jsonc::Range{4096, 1048576}]] uint32_t positions;
+  [[=Rule{}, =common::jsonc::Range{1, 4096}]] uint32_t rows;
+  Source source;
+};
+// From how many rows of a chunk on those of the routed experts are laid in the order of their sort in front of the first product,
+// which then reads rows that follow each other. The bits are the same at any number, and in a build without those kernels.
+struct LaidRows {
+  [[=Rule{}, =common::jsonc::Range{1, 16384}]] uint32_t rows;
+  Source source;
+};
+// Whether a product of a chunk ends, in the prompt pass so named, in what a launch of its own behind it makes of its sums
+// otherwise (mqb/blocks/ended_product.h): the same bits. A build without that product takes the launch. A plug-in that has one
+// way takes no other (Ending).
+enum class Ending {
+  Behind [[=common::Name("behind")]],
+  Within [[=common::Name("within")]],
+};
+struct InProduct {
+  [[=Free{}]] bool l0;
+  [[=Free{}]] bool l0_int8;
+  Source source;
+  constexpr bool on(bool int8_pass) const { return int8_pass ? l0_int8 : l0; }
+};
 
 struct Prompt {
   std::optional<Int8Line> int8{};   // none: what it changes is not measured
-  std::optional<BySplit<DirectRows>> direct_rows;            // null: the model has one way at every size
+  std::optional<BySplit<DirectRows>> direct_rows;            // null: every matrix is unpacked, or none
   std::optional<BySplit<Selection>> selection;               // null: no block selection is shared
   std::optional<BySplit<ShortCalls>> short_calls;            // null: the kernels have one binary for both
   std::optional<BySplit<RecurrentCall>> recurrent_call_rows;   // null: no delta net
+  [[=ReadBy{Read::ChoiceRows}]] std::optional<BySplit<ChoiceRows>> choice_rows;            // null: no attention that chooses each row's positions
+  // The rows of a prompt that go through a delta net's state in one block; a block ends at each multiple of it by position,
+  // where the state is kept and at a run's end. null: the rows go through it one by one, or there is no such net.
+  [[=Rule{}, =common::jsonc::Range{2, 64}, =ReadBy{Read::DeltaBlocks}]] std::optional<uint32_t> delta_blocks;
   std::optional<BySplit<Int8Bf16>> int8_bf16_rows;           // null: the int8 pass multiplies in int8 at every size
+  [[=ReadBy{Read::ChoiceTops}]] std::optional<BySplit<ChoiceTops>> choice_tops;   // null: every score is read, or no such attention
+  [[=ReadBy{Read::LaidRows}]] std::optional<BySplit<LaidRows>> laid_rows;         // null: the experts' form has one way, or there are none
+  // A feed-forward's first product and its activation, or gate || up and the gate's.
+  [[=Takes{Limit::Activation}]] BySplit<InProduct> activation_in_product;
+  // A product whose rows are added to another's, and that sum. null: the plug-in has no product that ends in one.
+  [[=Takes{Limit::Sum}]] std::optional<BySplit<InProduct>> sum_in_product;
   BySplit<RowSplit> row_split;
   BySplit<Exchange> exchange;
   BySplit<Cut> cut;
+  // A chunk that ended inside a block would part it: a row's bits would hang on where its prompt is cut.
+  constexpr std::string_view refusal() const {
+    if (!delta_blocks) return "";
+    const uint32_t rows = *delta_blocks;
+    for (const std::optional<Cut>& c : cut.v)
+      if (c && (!c->by_position || c->grid % rows != 0 || c->block % rows != 0 || c->l0.multiple % rows != 0 || c->l0_int8.multiple % rows != 0))
+        return "has delta_blocks and a cut that does not lie on them: by_position, with multiple, grid and block multiples of them";
+    return "";
+  }
 };
 
 // The drafters as a settings file names them; the values are the SpeculationEngine's numbers of its kinds.
@@ -408,6 +464,9 @@ struct BlockDrafter {
   [[=Rule{}]] uint32_t code = 0;                       // the code bridge's width
   [[=Rule{}]] double softcap = 0;                      // of a pick's score, behind the correction; 0: none there
   [[=Rule{}]] double eps = 1e-6;                       // its norms'
+  // --spec auto takes it where its checkpoint has been downloaded; else --spec dflash alone does
+  [[=Rule{}]] bool automatic = true;
+  [[=Rule{}]] std::optional<mqb::blocks::LinearInputs> linear_inputs;   // null: trained on bf16 activations
   // the checkpoints of it a user can download, the preferred first; none: no release of it is named
   [[=Told{}]] common::jsonc::List<std::string_view, 4> repos{};
   [[=Told{}]] common::jsonc::List<Outdated, 4> outdated{};
@@ -419,6 +478,7 @@ struct BlockDrafter {
       if (taps[i] <= taps[i - 1]) return "has taps that do not rise";
     if ((mask == 0) == (live == 0)) return "names its mask by neither an id nor the ids it is one of, or by both";
     if (whole_layers >= layers) return "has no layer with a window";
+    if (linear_inputs) return "was trained on quantised activations, which no drafter's linears read";
     return hidden != 0 && inter != 0 && layers != 0 && conv != 0 && picks != 0 && block > 1 && window != 0 && vocab != 0 && rank != 0 && eps > 0
                ? "" : "has a size that is not positive";
   }
@@ -478,6 +538,23 @@ struct Prices {
 struct Ngram {
   [[=Rule{}, =common::jsonc::Range{1, 1024}]] uint32_t reader_threads;   // reads in flight at the drive
   [[=Rule{}, =common::jsonc::Range{8, 1u << 30}]] uint32_t cache_rows;   // the table's rows kept in host memory
+  // the most cards on which the next step's first row is read ahead beside a step drafter
+  [[=Rule{}, =common::jsonc::Range{0, 64}]] uint32_t ahead_drafter_cards;
+};
+
+// From position `from` on a step's rows read their keys in another form, one that costs less there: each row by its own
+// position, whatever the step's rows and requests, so that its bits are the same in every list.
+struct FarSteps {
+  [[=Rule{}, =common::jsonc::Range{1, 1u << 20}]] uint32_t from;
+  Source source;
+};
+
+// The shorter of a model's two output heads: a 2-bit copy of the whole one finds a row's 64 candidates, whose own columns
+// rank them. It may miss the whole head's winner, so an id whose row no request reads comes from it in every decode list, and
+// a request writes the same ids alone and beside others. --deterministic: every id comes from the whole head.
+struct ShortHead {
+  [[=Free{}]] bool several;   // in the lists of several requests too; false: in a request's own alone, those of several have the whole head
+  Source source;
 };
 
 struct Settings {
@@ -488,6 +565,9 @@ struct Settings {
   Splits splits;
   // the requests at once a card
   [[=Takes{Limit::Requests}, =common::jsonc::Range{1, 64}]] uint32_t requests_a_card;
+  // The activations the model's linears were trained on, and so what a step hands them, the plain step and every list
+  // alike (mqb/blocks/linear.h, Rows::form_of); null: bf16 rows. The prompt pass has its own forms.
+  [[=Takes{Limit::LinearInputs}]] std::optional<mqb::blocks::LinearInputs> linear_inputs;
   Memory memory;
   Prompt prompt;
   Choices choices;
@@ -496,7 +576,10 @@ struct Settings {
   common::jsonc::List<BlockDrafter, 4> drafters{};   // none: no drafter with a checkpoint of its own runs beside it
   std::optional<mqb::experts::Settings> experts;   // null: every expert lies on the cards, or it has none
   std::optional<Ngram> ngram;                     // null: it has no n-gram table
-  mqb::chat::Sampling sampling{};
+  [[=ReadBy{Read::FarSteps}]] std::optional<FarSteps> far_steps;              // null: a step reads its keys in one form at every position
+  [[=ReadBy{Read::ShortHead}]] std::optional<BySplit<ShortHead>> short_head;   // null, or no entry for a split: every id comes from the whole head
+  constexpr const ShortHead* short_head_on(uint32_t cards) const { return short_head ? short_head->find(cards) : nullptr; }
+  mqb::chat::Sampling sampling;
 
   // The numbers of cards a copy of the model can lie on, rising.
   constexpr common::jsonc::List<uint32_t, 4> cards() const {

@@ -24,7 +24,7 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr char kMagic[8] = {'B', '7', '0', 'P', 'F', 'X', 'D', '1'};
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
 constexpr uint32_t kMaxIds = 1u << 24;            // a header claiming more is not ours
 constexpr size_t kMaxQueuedBytes = size_t(2) << 30;   // the stores' steady flow (past_queue writes are not counted)
 constexpr size_t kMaxTouches = 4096;

@@ -90,8 +90,8 @@ uint32_t attn_wave_from(const model::ModelDesc& d, mqb::mnemosyne::KvCache kv, u
   return attn_wave_from(kv == mqb::mnemosyne::KvCache::Int8 ? int8 : bf16, C);
 }
 
-bool kv8_int8_scores(const model::ModelDesc& d, mqb::prefill::PrefillBackend b, uint32_t, uint32_t) {
-  return b == mqb::prefill::PrefillBackend::L0Int8 && flash_fold_heads(d);
+bool kv8_int8_scores(const model::ModelDesc& d, mqb::prefill::Pass b, uint32_t, uint32_t) {
+  return b == mqb::prefill::Pass::L0Int8 && flash_fold_heads(d);
 }
 
 bool kv8_split_in_place(const model::ModelDesc& d, uint32_t pos, uint32_t C) {
@@ -132,7 +132,7 @@ void attn_prep_chunk(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, m
 }
 
 void attn_chunk(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, uint32_t pos, uint32_t C, const uint16_t* q,
-                const model::q38::KvLayer& kv, mqb::prefill::PrefillBackend backend, const void* pages) {
+                const model::q38::KvLayer& kv, mqb::prefill::Pass backend, const void* pages) {
   const model::ModelDesc& d = s.desc();
   const uint32_t q_heads = d.fa_q_heads, kv_heads = d.fa_kv_heads;
   require(flash_fold_heads(d), "the flash attention is built at 24 / 4 and 12 / 2 heads");

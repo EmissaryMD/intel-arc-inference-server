@@ -60,16 +60,18 @@ Work Card::begin(const Step& step) {
       throw std::runtime_error("mqb card: request " + std::to_string(r.request) + " at " + std::to_string(q.pos) +
                                " has no room for " + std::to_string(share) + " rows in " +
                                std::to_string(ask_.max_len));
+    if (q.pos < row.far && (q.pos + share > row.far || (i != 0 && runs.back().pos >= row.far)))
+      throw std::logic_error("mqb card: the run of request " + std::to_string(r.request) + " crosses position " +
+                             std::to_string(row.far) + ", or stands behind one past it");
     reach = std::max(reach, q.pos + share);
     runs.push_back({r.request, q.pos, r.ids, r.parent, row0, {}});
     shares.push_back(share);
   }
   // every run's pages before anything is written: a step that cannot have them all changes nothing
   if (pool_) {
-    const uint32_t behind = share_.kv_behind();
     for (uint32_t i = 0; i < n; ++i) {
       const uint32_t pos = runs[i].pos;
-      pool_->need(runs[i].request, pos + shares[i], pos - std::min(pos, behind), pos, "a step", "its rows' K/V");
+      pool_->need(runs[i].request, pos + shares[i], pos - std::min(pos, behind_), pos, "a step", "its rows' K/V");
     }
     for (model::StepRun& r : runs) r.pages = pool_->pages_of(r.request);
   }

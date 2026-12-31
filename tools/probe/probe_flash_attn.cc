@@ -44,11 +44,9 @@
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/gemm_l0.h"
 #include "mqb/prefill/kernels.h"
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 
 namespace {
-
-using mqb::prefill::PrefillBackend;
 using model::q38::PrefillScratch;
 using model::q38::PrefillScratchDims;
 using mqb::prefill::arg_val;

@@ -27,7 +27,7 @@ inline void check_ask(const ModelFamily& family, const CopyAsk& ask, uint32_t ra
   if (ask.max_len == 0 || ask.max_len > info.trained_context)
     throw std::invalid_argument(name + ": a request holds 1 to " + std::to_string(info.trained_context) +
                                 " positions, not " + std::to_string(ask.max_len));
-  if (const uint32_t most = info.limits->rows(ask.pass == PromptPass::L0Int8); ask.chunk_rows == 0 || ask.chunk_rows > most)
+  if (const uint32_t most = info.limits->rows(ask.pass == mqb::prefill::Pass::L0Int8); ask.chunk_rows == 0 || ask.chunk_rows > most)
     throw std::invalid_argument(name + ": a prompt chunk holds 1 to " + std::to_string(most) + " rows, not " +
                                 std::to_string(ask.chunk_rows));
   if (!info.writes) {

@@ -291,6 +291,10 @@ class Packed4Form final : public Form {
     if (cards.size() > 2) return no("the drafter lies on one card or on two, not on " + std::to_string(cards.size()));
     return true;
   }
+  uint32_t step_rows(const DFlashDesc& d, uint32_t cards, uint32_t requests) const override {
+    const Build* const build = built_for(d);
+    return build ? dflash::step_rows(values_of({.build = build, .d = d, .cards = cards, .requests = requests})) : UINT32_MAX;
+  }
   std::vector<Plan> plan(const DFlashDesc& d, std::span<Taps* const> cards, const Load& load) const override {
     std::vector<Plan> out;
     for (uint32_t r = 0; r < cards.size(); ++r) {

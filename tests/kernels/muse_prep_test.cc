@@ -16,6 +16,7 @@
 #include "common/bf16.h"
 #include "common/fq4.h"
 #include "kernels/kernels.h"
+#include "kernels/step_codes.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -145,6 +146,17 @@ void same16(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want,
   if (n) std::fprintf(stderr, "%s: %zu of %zu differ\n", what, n, want.size());
   bad += n;
 }
+// A step's codes against the values the recipe's linear reads, bf16(c * s): the same words, but a code of 0 has no sign.
+void same_codes(Dev& dev, const StepCodes& c, std::vector<uint16_t> want, const char* what) {
+  size_t wrong = 0;
+  std::vector<uint16_t> got = c.values(dev, &wrong);
+  for (std::vector<uint16_t>* v : {&got, &want})
+    for (uint16_t& w : *v)
+      if ((w & 0x7FFF) == 0) w = 0;
+  same16(got, want, what);
+  if (wrong) std::fprintf(stderr, "%s: %zu group sums are not their codes'\n", what, wrong);
+  bad += wrong;
+}
 // The gate / SwiGLU outputs: the card's exp may move a value one bf16 ulp, so a code one step: within the larger
 // step, and the same steps nearly everywhere.
 void near_q(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want, const char* what) {
@@ -212,14 +224,14 @@ int main() {
       for (uint32_t k = 0; k < H; ++k) x[k] = bf16_to_f32(h[k]);
       const float r = rstd_of(x, WG, RMS_EPS);
       for (uint32_t k = 0; k < H; ++k) x[k] = rf(x[k] * r * g[k]);
-      void* d_xq = dev.zeros(H * 2);
+      const StepCodes codes(dev, 1, H);
       l0::Kernel k = mod.kernel("residual_step_fp32_norm_quant");
       k.group_size(WG);
       k.arg_ptr(0, dev.up(h));
       k.arg_ptr(1, dev.up(g));
-      k.arg_ptr(2, d_xq);
+      codes.bind(k, 2);
       dev.run(k, 1, 1);
-      same16(dev.down<uint16_t>(d_xq, H), quant(x), "norm_q");
+      same_codes(dev, codes, quant(x), "norm_q");
     }
 
     // --- q|k|v|g
@@ -422,7 +434,7 @@ int main() {
       void* d_ssh = dev.zeros(PG * 4);
       void* d_mh = dev.zeros(PG * 4);
       void* d_mn = dev.zeros(PG * 4);
-      void* d_xq2 = dev.zeros(H * 2);
+      const StepCodes codes(dev, 1, H);
       void* d_part2 = dev.up(part);
       void* d_post2 = dev.up(post);
       void* d_next2 = dev.up(next);
@@ -453,10 +465,10 @@ int main() {
       kn.arg_ptr(3, d_mh);
       kn.arg_ptr(4, d_mn);
       kn.arg(5, PG);
-      kn.arg_ptr(6, d_xq2);
+      codes.bind(kn, 6);
       dev.run(kn, PG, 1);
       same16(dev.down<uint16_t>(d_h2, H), wh2, "post_a+h+norm_q h");
-      same16(dev.down<uint16_t>(d_xq2, H), quant(z2), "post_a+h+norm_q xq");
+      same_codes(dev, codes, quant(z2), "post_a+h+norm_q xq");
     }
 
     // --- SwiGLU
@@ -479,7 +491,7 @@ int main() {
       // decode's two-kernel form: the same values
       void* d_h = dev.zeros(I * 2);
       void* d_am = dev.zeros((I / 256) * 4);
-      void* d_xq2 = dev.zeros(I * 2);
+      const StepCodes codes(dev, 1, I), codes_sg(dev, 1, I);
       l0::Kernel kh = mod.kernel("residual_step_fp32_swiglu_h");
       kh.group_size(256);
       kh.arg_ptr(0, d_part);
@@ -493,9 +505,9 @@ int main() {
       kq.arg_ptr(1, d_am);
       kq.arg(2, I / 256);
       kq.arg(3, I);
-      kq.arg_ptr(4, d_xq2);
+      codes.bind(kq, 4);
       dev.run(kq, I / 256, 1);
-      same16(dev.down<uint16_t>(d_xq2, I), dev.down<uint16_t>(d_xq, I), "swiglu_h + quant_row (against swiglu_q)");
+      same_codes(dev, codes, dev.down<uint16_t>(d_xq, I), "swiglu_h + quant_row (against swiglu_q)");
       // LUT form at ns = 1: bit for bit against swiglu_q
       const std::vector<float> p1 = normal(size_t(2) * I, 1.5f);
       void* d_p1 = dev.up(p1);
@@ -518,13 +530,12 @@ int main() {
       dev.run(ksw, 1, 1);
       same16(dev.down<uint16_t>(d_x1t, I), dev.down<uint16_t>(d_x1, I), "swiglu_q_tab (against swiglu_q)");
       // Single-WG decode SwiGLU at ns = 1: bit for bit against swiglu_q
-      void* d_x1sg = dev.zeros(I * 2);
       l0::Kernel ksg = mod.kernel("residual_step_fp32_swiglu_quant_sg");
       ksg.group_size(1024);
       ksg.arg_ptr(0, d_p1);
-      ksg.arg_ptr(1, d_x1sg);
+      codes_sg.bind(ksg, 1);
       dev.run(ksg, 1, 1);
-      same16(dev.down<uint16_t>(d_x1sg, I), dev.down<uint16_t>(d_x1, I), "swiglu_q_sg (against swiglu_q)");
+      same_codes(dev, codes_sg, dev.down<uint16_t>(d_x1, I), "swiglu_q_sg (against swiglu_q)");
     }
 
     // --- the soft-capped head

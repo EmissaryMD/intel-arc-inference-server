@@ -4,7 +4,6 @@
 // the stop and the failure, and asks nothing else of a model.
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -13,6 +12,8 @@
 #include "mqb/prefill/order.h"
 
 namespace mqb::prefill {
+
+class HostSource;
 
 class PromptUnits {
  public:
@@ -34,32 +35,38 @@ class PromptUnits {
     return nullptr;
   }
 
-  // The host half before the call's first walk, the card's lists idle: every part's ids, positions and image rows
-  // staged, each run's state named, what the scratch lent between prompts taken back for the plan's rows, reads from
-  // the drive started. The plan and the runs stay as they are until end() or dropped(), and so does whatever it
+  // The host half before the call's first walk, the card's lists idle: every part's positions staged (its ids and the rows
+  // of files are there: Chunk::ids, Chunk::files), each run's state named, what the scratch lent between prompts taken back for the plan's rows. The plan and the runs stay as they are until end() or dropped(), and so does whatever it
   // allocates or records for the call.
   virtual void begin(const Plan& plan, std::span<const Run> runs) = 0;
 
-  // `prompt` waits for its turn and will be read from `from` on, its first call at most `rows` of it: what that call
-  // reads from the drive may start now, behind everything a call has asked for. Letting go the return ends what has not
-  // begun. Asked of the first card; any thread, also while a call runs.
-  virtual std::shared_ptr<void> expect(std::span<const uint32_t> prompt, uint32_t from, uint32_t rows) {
-    (void)prompt, (void)from, (void)rows;
-    return {};
-  }
+  // The rows of a prompt that the host brings while the cards read it (host_rows.h); null: the model reads none. Asked once,
+  // of the first card. A part then says where its rows will lie (Part::brought), and the unit that reads them waits for them
+  // (arrive).
+  virtual HostSource* host_rows() { return nullptr; }
 
   // What is true of the chunk's units, the same on every card (order.h): asked before begin(), once a value of
   // Chunk::cuts. From them XMXCaesar finds the order of the chunks in flight, and how far they are cut. One card: a chunk
-  // is one unit.
+  // is one unit. Where a card computes one alone, asked too for chunks of no call (cut.h, typical()), which have rows, a split
+  // and parts of a position and rows, and nothing else.
   virtual std::vector<Unit> units(const Chunk& chunk) const {
     (void)chunk;
     return {Unit{}};
   }
 
+  // Where this card copies experts ahead of the chunks of walk `walk` (Unit::ahead): into how many places, each a layer's; 0:
+  // it copies none. Asked of every card, before begin(). The one with the fewest places binds the order of all, which is the same
+  // on every card.
+  virtual uint32_t copies_ahead(const Plan& plan, uint32_t walk) const {
+    (void)plan;
+    (void)walk;
+    return 0;
+  }
+
   // This card's commands of the chunk's unit `unit` of units(), appended to its prompt list, behind its units before and
   // whatever other chunks' units the order puts between. A unit ends where rows cross (at.send), where the chunk ends, or
-  // at a cut. False: it was the chunk's last. The model records here whatever lies inside the chunk: image rows
-  // over the embedding, a snapshot image behind the layer whose state a later part or chunk rewrites (Part::snap),
+  // at a cut. False: it was the chunk's last. The model records here whatever lies inside the chunk: the rows
+  // of files over the embedding (files_over), a snapshot image behind the layer whose state a later part or chunk rewrites (Part::snap),
   // the taps of Part::tap0 on into the staging, the hidden rows a head reads.
   virtual bool unit(const Chunk& chunk, uint32_t unit, At& at) = 0;
 
@@ -75,9 +82,6 @@ class PromptUnits {
     (void)chunk;
     (void)at;
   }
-
-  // The host's work once a chunk's last unit is recorded on every card.
-  virtual void recorded(const Chunk& chunk) { (void)chunk; }
 
   // Where a part's staged taps lie once its chunk's units are recorded: the rows of Part::tap0 on, and scratch of
   // the chunk that nothing reads any more, for the drafter's launches. XMXCaesar hands them to the copy
@@ -104,10 +108,6 @@ class PromptUnits {
     (void)chunk;
     return {};
   }
-
-  // The host's work once a chunk has ended on every card while later chunks run (Chunk::lands). Call::stored for its
-  // snapshot points follows.
-  virtual void landed(const Chunk& chunk) { (void)chunk; }
 
   // The host's work once a walk's lists have ended, `ran` of its chunks: what the next walk's commands are made of
   // (rows read back, a part computed on the host). Not called for a failed walk.
@@ -144,18 +144,5 @@ class PromptUnits {
     return {};
   }
 };
-
-// PromptUnits::image of a chunk whose images lie behind each other, `bytes` each: `snaps`, in the order of the parts, name
-// the part of the plan each belongs to (`part`) and its place (`image`), `part0` the chunk's first, `at(image)` where it lies.
-template <class Snaps, class At>
-PromptUnits::Image images_of(const Chunk& chunk, uint32_t part0, const Snaps& snaps, size_t bytes, At&& at) {
-  PromptUnits::Image all;
-  for (const auto& s : snaps)
-    if (s.part >= part0 && s.part < part0 + chunk.parts.size()) {
-      if (!all.base) all.base = at(s.image);
-      all.bytes += bytes;
-    }
-  return all;
-}
 
 }  // namespace mqb::prefill

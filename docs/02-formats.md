@@ -74,8 +74,8 @@ Our exports use group 64.
 
 The loader turns a checkpoint's tensors into the layouts the kernels read, a layout for each kind of weight
 ([13-loader.md](13-loader.md#forms-on-the-card)). AutoRound's and GPTQ's int4, group 64 or 128, end in the same bytes per
-weight, so which tool made a checkpoint has no effect on speed. Inkling 2 Mini's experts and Muse Glimmer 1.5's linears keep
-the codes and scales of the release, so their output is the release's.
+weight, so which tool made a checkpoint has no effect on speed. Inkling 2 Mini's and
+Mistral 5 Nano's experts and Muse Glimmer 1.5's linears keep the codes and scales of the release.
 
 ## Forms per model
 
@@ -86,6 +86,7 @@ the codes and scales of the release, so their output is the release's.
 | Qwen3.8-Flash-Next | int4, group 64; routed experts int3, group 64 | as Qwen4-35B-A3B |
 | Inkling 2 Mini | the release's: experts in NVFP4 and MXFP8 | attention, gate and output projections in int8, made at load |
 | Muse Glimmer 1.5 | the release's fractional int4, group 256 | vision tower in the release's int4 and int8, group 32 |
+| Mistral 5 Nano | delta net in int4, group 64; experts in the release's MXFP4 | attention projections, shared experts and dense layers in FP8, by the release's scales; router and latent projections in bf16; output head in int8, made at load |
 | d1-Omni-2B | bf16, or W8A8 | |
 | d1-2B | bf16 | |
 

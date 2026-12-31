@@ -51,6 +51,17 @@ static_assert(share_read(R"({"share": 0, "source": {"basis": "estimate"}})") &&
               !share_read(R"({"share": -0.1, "source": {"basis": "estimate"}})") &&
               !share_read(R"({"source": {"basis": "estimate"}})"));
 
+// what a step hands the linears: int8 codes for the model trained on them, bf16 rows for all others and every drafter
+consteval bool int8_rows(const Settings& of) {
+  for (const Settings* s : model::kAllSettings) {
+    if (s->linear_inputs.has_value() != (s == &of)) return false;
+    for (const model::BlockDrafter& d : s->drafters)
+      if (d.linear_inputs) return false;
+  }
+  return true;
+}
+static_assert(int8_rows(model::kMuse15));
+
 // drafts with branches
 static_assert(model::kQwen38.choices.draft_trees && model::kMuse15.choices.draft_trees);
 static_assert(!model::kQwen4.choices.draft_trees && !model::kFlashNext.choices.draft_trees &&
@@ -78,7 +89,8 @@ consteval bool rows_on(const std::optional<model::BySplit<T>>& v, uint32_t rows1
   return is(1, rows1) && is(2, rows2) && !v->find(4) && !v->find(8);
 }
 static_assert(rows_on(model::kQwen4.prompt.direct_rows, 192, 192) && rows_on(model::kFlashNext.prompt.direct_rows, 192, 192) &&
-              rows_on(model::kMuse15.prompt.direct_rows, 448, 320) && rows_on(model::kQwen38.prompt.direct_rows, 0, 0) &&
+              rows_on(model::kMuse15.prompt.direct_rows, 448, 320) && rows_on(model::kQwen38.prompt.direct_rows, 384, 384) &&
+              rows_on(model::kMistral5.prompt.direct_rows, 0, 384) &&
               rows_on(model::kInkling2.prompt.direct_rows, 0, 0) && rows_on(model::kD1.prompt.direct_rows, 0, 0));
 static_assert(rows_on(model::kQwen4.prompt.recurrent_call_rows, 512, 1024) &&
               rows_on(model::kFlashNext.prompt.recurrent_call_rows, 256, 16384) &&
@@ -86,6 +98,29 @@ static_assert(rows_on(model::kQwen4.prompt.recurrent_call_rows, 512, 1024) &&
               rows_on(model::kMuse15.prompt.recurrent_call_rows, 0, 0) &&
               rows_on(model::kInkling2.prompt.recurrent_call_rows, 0, 0) &&
               rows_on(model::kD1.prompt.recurrent_call_rows, 0, 0));
+static_assert(rows_on(model::kMistral5.prompt.choice_rows, 0, 128) && !model::kQwen4.prompt.choice_rows &&
+              !model::kFlashNext.prompt.choice_rows && !model::kQwen38.prompt.choice_rows && !model::kMuse15.prompt.choice_rows &&
+              !model::kInkling2.prompt.choice_rows && !model::kD1.prompt.choice_rows);
+static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) {
+  return s == &model::kMistral5 ? s->prompt.choice_tops->at(2).positions == 32768 && s->prompt.choice_tops->at(2).rows == 64 : !s->prompt.choice_tops;
+}));
+// Rows that go through a state in blocks: a cut between two chunks, two calls or at a kept state lies between two blocks.
+consteval bool blocks_read(const Settings& s, uint32_t rows) {
+  model::Prompt p = s.prompt;
+  p.delta_blocks = rows;
+  return p.refusal().empty();
+}
+static_assert(blocks_read(model::kMistral5, 16) && blocks_read(model::kMistral5, 64) && !blocks_read(model::kMistral5, 48) &&
+              !blocks_read(model::kQwen38, 16));
+static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) {
+  return s == &model::kMistral5 ? s->prompt.delta_blocks == 16u : !s->prompt.delta_blocks;
+}));
+
+// what ends an answer and samples one: the checkpoint's file for every model but the one whose release has none
+static_assert(model::kMistral5.sampling.release && !model::kMistral5.sampling.presence);
+static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) {
+  return s == &model::kMistral5 || (!s->sampling.release && (s == &model::kD1) == !s->sampling.presence);
+}));
 
 // the models of the Qwen4 family: the shared block selection, short calls, host experts and the n-gram table
 consteval bool qwen4_family(const Settings& s) {
@@ -94,7 +129,8 @@ consteval bool qwen4_family(const Settings& s) {
   const model::ShortCalls& calls = s.prompt.short_calls->at(2);
   return !s.prompt.selection->find(1) && sel.min_rows == 64 && sel.from == 32768 && !s.prompt.short_calls->find(1) &&
          calls.rows == 1024 && calls.from == 16384 && s.experts->copy_from_rows == 1280 && s.experts->copy_piece_mb == 24 &&
-         s.ngram->reader_threads == 128 && s.ngram->cache_rows == 1048576;
+         s.experts->copy_from_chunks == 2 && s.experts->pieces_from_rows == 8192 &&
+         s.ngram->reader_threads == 128 && s.ngram->cache_rows == 1048576 && s.ngram->ahead_drafter_cards == 1;
 }
 consteval bool none_of_them(const Settings& s) {
   return !s.prompt.selection && !s.prompt.short_calls && !s.experts && !s.ngram;
@@ -106,6 +142,19 @@ static_assert(none_of_them(model::kQwen38) && none_of_them(model::kMuse15) && no
 static_assert(model::kQwen38.prompt.int8_bf16_rows->at(1).rows == 320 && !model::kQwen4.prompt.int8_bf16_rows &&
               !model::kFlashNext.prompt.int8_bf16_rows && !model::kMuse15.prompt.int8_bf16_rows &&
               !model::kInkling2.prompt.int8_bf16_rows && !model::kD1.prompt.int8_bf16_rows);
+// How the feed-forward's first product ends, in the activation or in its sums: Muse's bf16 pass on one card and Mistral 5 Nano's on
+// two end in it where the build can, Inkling 2 Mini has a launch behind it, the others one product.
+constexpr bool ends(const Settings& s, bool l0, bool l0_int8) {
+  return std::ranges::all_of(s.prompt.activation_in_product.v, [&](const auto& p) { return !p || (p->on(false) == l0 && p->on(true) == l0_int8); });
+}
+static_assert(ends(model::kQwen4, true, true) && ends(model::kFlashNext, true, true) && ends(model::kQwen38, true, true) &&
+              ends(model::kD1, true, true) && ends(model::kInkling2, false, false) && ends(model::kMistral5, true, false));
+static_assert(model::kMuse15.prompt.activation_in_product.at(1).on(false) && !model::kMuse15.prompt.activation_in_product.at(1).on(true) &&
+              !model::kMuse15.prompt.activation_in_product.at(2).on(false) && !model::kMuse15.prompt.activation_in_product.at(2).on(true));
+static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) {
+  return s == &model::kMistral5 ? s->prompt.sum_in_product->at(2).on(false) && s->prompt.laid_rows->at(2).rows == 1024
+                                : !s->prompt.sum_in_product && !s->prompt.laid_rows;
+}));
 static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) { return s->requests_a_card == 8; }));
 
 // a pairs_from stands under "2" alone, and a model names a split
@@ -221,11 +270,14 @@ int main(int argc, char** argv) {
     });
   // five models: three values on two splits and the exchange on two cards, and the row split of each prompt pass
   // that has one (Muse Glimmer 1.5 and Qwen3.8-27B one, the others both), the prices of the splits that have them and
-  // their prompt calls' (nine);
+  // their prompt calls' (ten);
   // and d1 on its one card and Mistral 5 Nano on its two: compression, exchange, cut, the choice of the drafts and prices; and the prompt pass's
-  // numbers: six for each model of the Qwen4 family, two for Muse Glimmer 1.5, four for Qwen3.8-27B; and the share of the
-  // plain speed on each number of cards a model runs on (eleven)
-  CHECK_EQ(values, 100u);
+  // numbers: six for each model of the Qwen4 family, two for Muse Glimmer 1.5, six for Qwen3.8-27B; and the share of the
+  // plain speed on each number of cards a model runs on (eleven); and Inkling 2 Mini's far steps and how the feed-forward's
+  // first product of each model ends (eleven); and the rows whose positions Mistral 5 Nano chooses at
+  // once and those it multiplies with int4 weights as they lie, on its two; from where it chooses by the largest of eight,
+  // from where it lays the experts' rows, and its product that ends in a sum
+  CHECK_EQ(values, 123u);
   CHECK(measured > 0 && measured < values);
   // at run time a split without a value throws with the split in the text
   bool threw = false;

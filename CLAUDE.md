@@ -20,9 +20,14 @@ holds a machine's own rules; read it too when it is there.
 - A change to a model's planner, scratch sizes or prompt walk covers every pass and mode it reaches
   (`--prefill-backend l0` / `l0-int8`, `--kv-cache bf16` / `int8`, one card / `tp`), and the host-only plan test covers
   each combination at the default and the largest context.
+- A shared component is tested on the small test model (`tests/model/small_family*`, it needs no card), as one card and
+  as at least two, with one request and with several.
 
 ## Contracts
 
+- The engine is written once: `src/mqb` decides, a model in `src/model` states its shapes, launches and state. The
+  number of cards and of requests is a setting. What differs between models is a field of `config.jsonc`, under one name
+  in every model's file.
 - A verify row's bits do not depend on which list computes it (the plain step, 2..4, 5..8 or 16 rows, several
   requests' row lists): a kernel role computes the same bits at every row count. Another binary at some row counts is
   fine where its output is byte-equal. docs/19-reproducibility.md lists the cases that hold only with

@@ -815,7 +815,7 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     for (size_t i = 0; i < cand.blocks; ++i)
       if (chain[i]->end > d) need.push_back(chain[i]);
     need.push_back(best);
-    if (!bring_in(need)) continue;
+    if (!gimme_dat(need)) continue;
     out.kind = Plan::Restore;
     out.restart = best->end;
     out.state = best->state;
@@ -1045,7 +1045,7 @@ bool PrefixCache::promote(Entry* e) {
   return false;
 }
 
-bool PrefixCache::bring_in(const std::vector<Entry*>& need) {
+bool PrefixCache::gimme_dat(const std::vector<Entry*>& need) {
   size_t total = 0;
   for (const Entry* e : need) total += e->bytes;
   if (total > budget_) return false;     // more than the RAM tier can hold at once

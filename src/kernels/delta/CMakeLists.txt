@@ -714,3 +714,6 @@ endif()
 # Any number of rows in one binary
 add_ocloc_kernel(delta_product_H12_KD128_VD64_U3 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/delta/product.cl
                  DEFINES H=12 KD=128 VD=64 UPS=3 DEPENDS ${_any_rows_h} OPTIONS -cl-intel-256-GRF-per-thread)
+# ... and a prompt's rows through its state 16 tokens at a time
+add_ocloc_kernel(delta_product_blocks_H12_KD128_VD64_U3_C16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/delta/product_blocks.cl
+                 DEFINES H=12 KD=128 VD=64 UPS=3 C=16 OPTIONS -cl-intel-256-GRF-per-thread)

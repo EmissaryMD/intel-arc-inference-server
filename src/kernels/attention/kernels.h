@@ -299,6 +299,13 @@ inline std::string step_window(unsigned m, bool local) { return name("attn", {m,
 // cache): each row's bits the one-request step_window(m, local) gives it. Under --deterministic a request's own verify takes
 // the full visits' form too.
 inline std::string step_window_rows(unsigned m, bool local, bool kv8) { return name("attn_rows", {m, local, kv8}); }
+// Far into a chat, a step's decode attention over the whole context at any number of rows up to `m`, of one request or several
+// (attention/step_window_halves.cl; `split`: a card's heads of two): what the full visits' step_window_rows(m) folds.
+inline std::string step_window_halves(unsigned m, bool split, bool kv8, bool tree) {
+  return std::string("attention_rows_halves_M") + std::to_string(m) + (split ? "_Q12KV4" : "_Q24KV8") + "_F" + (kv8 ? "_KV8" : "") +
+         (tree ? "_TREE" : "") + "_PG2048";
+}
+inline constexpr uint32_t kHalvesGroup = 96;
 inline std::string prompt_window(bool local) { return name("prefill_attn", {local}); }
 
 // The bound form is prompt_window's `_PAIR`: a kv head's three q heads, two sub-groups each, on

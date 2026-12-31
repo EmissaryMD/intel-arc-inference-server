@@ -37,8 +37,8 @@ void check_sizes_qwen38() {
   const model::q38::PrefillScratchSizes s = model::q38::PrefillScratchDims::sizes(16384, q, 2048u);
   // ab_out at the a||b GEMM's pitch 256: 2048 x 256 x 4 B (1,048,576 B over the GEMV's 128 columns).
   CHECK_EQ(s.ab_out, size_t{2048} * 256 * 4);
-  CHECK_EQ(s.eager(), size_t{675397528});
-  CHECK_EQ(model::q38::PrefillScratchDims::sizes(131072, q, 2048u).eager(), size_t{675397528});
+  CHECK_EQ(s.eager(), size_t{675389336});
+  CHECK_EQ(model::q38::PrefillScratchDims::sizes(131072, q, 2048u).eager(), size_t{675389336});
   CHECK_EQ(s.slab, size_t{35651584});
   CHECK_EQ(s.pf_s, size_t{805306368});
   CHECK_EQ(s.pf_p, size_t{402653184});

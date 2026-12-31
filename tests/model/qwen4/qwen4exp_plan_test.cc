@@ -252,11 +252,8 @@ void scratches(const Qwen4ExpDesc& ours) {
         2 * n.scores);
     CHECK_EQ(q4::pf_lend_bytes(ours, L, q4::kPfC, nullptr, size_t(1) << 28),
              n.xg + n.h + n.partials + n.slab + n.gdn + n.o + n.q16 + n.attn_out + n.idx_f32 + n.xn + n.x +
-                 n.down_f32 + n.y + (size_t(2) << 28));
+                 n.down_f32 + n.y + (size_t(1) << 28));
   }
-  // two chunks in flight read through the read ahead when their rows together reach experts.copy_from_rows
-  CHECK(q4::pf_ring_staged(ours, 2048, 2048) && q4::pf_ring_staged(ours, 2048, 0) && q4::pf_ring_staged(ours, 640, 640));
-  CHECK(!q4::pf_ring_staged(ours, 1279, 0) && !q4::pf_ring_staged(ours, 640, 639) && !q4::pf_ring_staged(ours, 64, 64));
   // the sets that take the second binaries: short first chunks and deep ones of the kPfC walk, no wider walk
   CHECK(!q4::tp_short_set(ours, 2048, 0, 2048) && !q4::tp_short_set(ours, 2048, 7168, 1024));
   CHECK(q4::tp_short_set(ours, 2048, 3328, 768) && q4::tp_short_set(ours, 2048, 0, 1023) && q4::tp_short_set(ours, 2048, 16384, 2048));
@@ -292,9 +289,9 @@ q4::Model model_of(Qwen4ExpDesc d, const Ask& a, uint32_t max_len) {
 }
 Bytes with_tier(const q4::Model& m, std::vector<q4::DevicePlan>& p, const q4::Settled& s) {
   Bytes host{};
-  for (uint32_t r = 0; s.tier && r < m.cards; ++r) {
+  for (uint32_t r = 0; r < s.tier.size(); ++r) {
     std::vector<q4::DevicePlan> one{p[r]};
-    q4::apply_tier(one, m.cards > 1 ? model::q4_tp_card(m.desc, r) : m.desc, r ? *s.tier1 : *s.tier);
+    q4::apply_tier(one, m.cards > 1 ? model::q4_tp_card(m.desc, r) : m.desc, s.tier[r]);
     p[r] = one[0];
     host[r] = p[r].host_experts;
   }
@@ -311,13 +308,13 @@ void tiers(const Qwen4ExpDesc& ours) {
   const Bytes card{kLeft, kLeft};
   throws_naming(std::to_string(kLeft) + " B", [&] { q4::require_fits(plan, card); });   // every expert on one card
   const mqb::experts::Budget b = q4::expert_budget(ours, m.placement, plan, card);
-  // the budget is the plan less its routed experts, the read ahead's two buffers out of what is left
+  // the budget is the plan less its routed experts, the read ahead's memory out of what is left
   const size_t routed = size_t(ours.layers) * ours.experts * eb;
   const mqb::experts::Budget::Card& x = b.cards.at(0);
   CHECK(b.cards.size() == 1 && b.layers() == ours.layers && b.experts == ours.experts);
   CHECK(x.room.each == ours.layers * eb && x.room.whole == 0 && x.room.largest == eb);
   CHECK_EQ(x.other + routed, plan[0].total());
-  CHECK_EQ(x.room.bytes, kLeft - x.other - 2 * x.ahead);
+  CHECK_EQ(x.room.bytes, kLeft - x.other - x.ahead);
   size_t reads = 0;
   for (uint32_t l = 0; l < ours.layers; ++l) reads += q4::q4_layer_read_per_token(ours, l);
   CHECK_EQ(b.read_routed, size_t(48) * 10 * eb);
@@ -574,9 +571,9 @@ bool start(const std::string& what, const std::string& dir, const q4::Model& m, 
       CHECK(s.residual_slabs[r] == 0 || s.residual_slabs[r] == residuals);
       // the int8 pass's up linears are in the plan of every start, whatever is left for the slabs
       if (m.desc.pf_int8) CHECK(p[r].prefill_scratch >= q4::prefill_sizes(c, m.max_len, s.prompt_rows).total() + q4::hc_up_i8_bytes(c, 0, c.layers));
-      CHECK(p[r].total() + s.pool_borrow * seg.bytes[r] + s.mixer_slabs[r] + s.residual_slabs[r] <= bytes[r]);
-      if (s.tier && !(r ? s.tier1 : s.tier)->all()) {   // the read ahead's buffers hold every miss of a layer
-        const mqb::experts::Tier& t = r ? *s.tier1 : *s.tier;
+      CHECK(p[r].total() + s.pool.borrow * seg.bytes[r] + s.mixer_slabs[r] + s.residual_slabs[r] <= bytes[r]);
+      if (!s.tier.empty() && !s.tier[r].all()) {   // the read ahead's buffers hold every miss of a layer
+        const mqb::experts::Tier& t = s.tier[r];
         uint32_t n = c.experts;
         for (uint32_t l = 0; l < c.layers; ++l) n = std::min(n, t.n_vram(l));
         CHECK_EQ(p[r].prefill_scratch, q4::shares(m, s.prompt_rows)[r].prefill_scratch + 2 * mqb::experts::ahead_buffer(c.experts, n, q4::q4_expert_bytes_max(c)));

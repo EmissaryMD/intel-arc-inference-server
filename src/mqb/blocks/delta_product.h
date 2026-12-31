@@ -1,11 +1,13 @@
 #pragma once
 // A gated delta net whose token is several key-value updates of a head's state (kernels/delta/product.cl), for any rows of any
-// requests: a step's, a draft tree's and a prompt chunk's take the same launches. The products around it are the linear
-// layer's.
+// requests: a step's, a draft tree's and a prompt chunk's take the same launches, but that a prompt's rows may go through the
+// state in blocks (kernels/delta/product_blocks.cl). The products around it are the linear layer's.
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
+#include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/launch.h"
 
 namespace mqb::blocks {
@@ -43,7 +45,33 @@ struct DeltaProduct {
   template <class Kernel, class Launch>
   void walk(Kernel&& kernel, Launch&& launch, uint32_t n, const void* words, const void* runs, const void* path, const Memory& m,
             const Rows& r, void* out) const {
-    run(kernel, launch, at("delta_product_scan", values * 4, heads, n), words, runs, path, r.mixed, r.gates, m.state, out);
+    const Scan s = scan();
+    run(kernel, launch, Binding{s.binary, "delta_product_scan", kLanes * (s.values / kSubGroupValues), heads * (values / s.values), n},
+        words, runs, path, r.mixed, r.gates, m.state, out);
+  }
+  // A prompt chunk's rows in blocks of up to `tokens`: `table`, mqb::blocks::BlockWords a block, and `made`, room for made_bytes()
+  // that is free again behind the chunk's last walk.
+  struct Blocks {
+    uint32_t tokens = 0, n = 0;
+    const void* table = nullptr;
+    void* made = nullptr;
+  };
+  size_t made_bytes(size_t blocks, uint32_t tokens) const {
+    const size_t block = size_t(updates) * tokens;
+    return blocks * heads * (block + tokens) * block * 4;
+  }
+  std::string blocks_binary(uint32_t tokens) const { return named("delta_product_blocks") + "_C" + std::to_string(tokens); }
+  // What the tokens of every block do to each other, behind rows(). It reads no state: once a chunk.
+  template <class Kernel, class Launch>
+  void prepare(Kernel&& kernel, Launch&& launch, const Blocks& b, const Rows& r) const {
+    run(kernel, launch, Binding{blocks_binary(b.tokens), "delta_product_blocks", 0, heads, b.n}, b.table, r.mixed, r.gates, b.made);
+  }
+  // walk() over the blocks of `n` runs. `spans`: mqb::blocks::BlockSpan a run.
+  template <class Kernel, class Launch>
+  void walk_blocks(Kernel&& kernel, Launch&& launch, uint32_t n, const void* runs, const void* spans, const Blocks& b, const Memory& m,
+                   const Rows& r, void* out) const {
+    run(kernel, launch, Binding{blocks_binary(b.tokens), "delta_product_walk", 0, heads * (values / kBlockValues), n}, runs, spans, b.table,
+        r.mixed, r.gates, b.made, m.state, out);
   }
   // The three rows each run's request reads next, behind walk().
   template <class Kernel, class Launch>
@@ -58,9 +86,29 @@ struct DeltaProduct {
   }
 
  private:
-  Binding at(const char* entry, uint32_t lanes, uint32_t x, uint32_t y) const {
-    return {"delta_product_H" + std::to_string(heads) + "_KD" + std::to_string(keys) + "_VD" + std::to_string(values) + "_U" +
-                std::to_string(updates), entry, lanes, x, y};
+  static constexpr uint32_t kLanes = 16, kSubGroupValues = 4;   // a sub-group's lanes, and the value rows of the state it walks
+  static constexpr uint32_t kBlockValues = 16;                  // a work-group's value rows in blocks
+
+  std::string binary() const { return named("delta_product"); }
+  std::string named(const char* what) const {
+    return std::string(what) + "_H" + std::to_string(heads) + "_KD" + std::to_string(keys) + "_VD" + std::to_string(values) + "_U" +
+           std::to_string(updates);
+  }
+  Binding at(const char* entry, uint32_t lanes, uint32_t x, uint32_t y) const { return {binary(), entry, lanes, x, y}; }
+
+  // The walk's binary and the value rows of a head that a work-group of it takes. A row of the state reads its own value and
+  // the head's keys and gates, no other row: a head may be cut between rows, every bit the same, so that a few heads reach
+  // every core. A binary that cuts says the rows in its name, `_R<rows>`, and a build holds one at most; without it a
+  // work-group takes the whole head.
+  struct Scan {
+    std::string binary{};
+    uint32_t values = 0;
+  };
+  Scan scan() const {
+    const std::string whole = binary();
+    for (uint32_t rows = values / 2; rows >= kSubGroupValues; rows /= 2)
+      if (std::string cut = whole + "_R" + std::to_string(rows); KernelSet::built(cut)) return {std::move(cut), rows};
+    return {whole, values};
   }
 };
 

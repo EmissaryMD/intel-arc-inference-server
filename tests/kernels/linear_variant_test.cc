@@ -59,6 +59,9 @@ int main() {
       CHECK(v.find("_M" + std::to_string(M) + "_") != std::string::npos);
       CHECK_EQ(kernels::linear::small_m_tuning(t.K, t.N, t.S, t.layout), &t);
     }
+  // One row takes the same row wherever that is built for it, so that it keeps its bits in every list.
+  for (const kernels::linear::SmallMTuning& t : kernels::linear::kSmallMTuning)
+    CHECK_EQ(kernels::linear::pool_plain_tuning(t.K, t.N, t.S, t.layout), kernels::linear::gemm_sm_built_m(t).front() == 1 ? &t : nullptr);
   // An untuned shape keeps linear_step_int4 at every M (a made-up one).
   CHECK_EQ(kernels::linear::int4_linear_variant(4, 3072, 1024, 2, 0),
       kernels::linear::gemv_variant(4, 3072, 1024, 2, 0));

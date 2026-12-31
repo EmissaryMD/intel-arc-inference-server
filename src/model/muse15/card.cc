@@ -40,21 +40,20 @@ std::vector<CardRows> Weights::paged(const Dims& s) const {
 
 Card::Card(l0::Context& ctx, const Dims& dims, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint,
            uint32_t pool_pages, const Built& built, const CardSeat& seat, size_t spare)
-    : s_(dims), dev_(ctx, dims), table_(muse::lists(dims.requests, built)), stepped_(dims.requests),
-      media_(dims.requests) {
+    : s_(dims), dev_(ctx, dims), table_(muse::lists(dims.requests, built)), stepped_(dims.requests) {
   if (!seat.landings.empty()) land_ = seat.landings[0];
-  if (s_.at.cards > 1 && land_.out.empty()) throw std::logic_error("muse: a card among several without a landing");
   const Muse15Desc& d = s_.d;
 
   to_load_.emplace(table_of(w_, s_, std::move(checkpoint)));
   mqb::loader::allocate(*to_load_, ctx);
-  dev_.held.weights += to_load_->bytes(mqb::loader::Place::Card);
+  size_ = sizes(s_, to_load_->bytes(mqb::loader::Place::Card), most_rows(table_), has_trees(table_), pool_pages);
+  held_ = size_.memory();
   for (uint32_t l = 0; l < d.layers; ++l) {
     if (!d.is_sliding(l)) continue;
     Layer& ly = w_.layers[l];
     for (auto* ring : {&ly.k, &ly.v}) {
-      *ring = dev_.make(&Memory::state, size_t(s_.requests) * kRing * s_.ring_row());
-      dev_.now.fill((*ring)->ptr(), 0u, (*ring)->size());
+      *ring = dev_.make(size_.ring);
+      mqb::blocks::zero(dev_.now, *ring);
     }
   }
 
@@ -74,9 +73,8 @@ Card::Card(l0::Context& ctx, const Dims& dims, std::shared_ptr<const mqb::loader
     keepers_.push_back(std::move(k));
   }
   prompt_ = std::make_unique<Prompt>(s_, dev_, w_,
-                                     Prompt::Head{ctrl_->ptr(), ctrl_host_->ptr(), b_.part, b_.logits, b_.argmax_part,
-                                                  most_rows(table_) > kHalf},
-                                     pages_->ptr(), media_);
+                                     Prompt::Head{b_.ctrl, ctrl_host_->ptr(), b_.part, b_.logits, b_.argmax_part},
+                                     pages_->ptr(), size_);
 }
 
 Card::~Card() = default;
@@ -99,13 +97,12 @@ void Card::make_pool(uint32_t pages, size_t spare) {
     w_.layers[l].kv_so = pool_->tensor(s_.scales_row());
   }
   pool_->start(w_.paged(s_), dev_.now);
-  dev_.held.kv += pool_->bytes();
-  if (segments != 0) dev_.held.weights += segments * pool_->elastic()->segment_bytes();
+  held_.kv = pool_->bytes() + size_.page_table;
+  if (segments != 0) held_.weights += segments * pool_->elastic()->segment_bytes();
 
-  const size_t table = size_t(s_.requests) * s_.table_pages() * sizeof(uint32_t);
-  pages_ = dev_.make(&Memory::kv, table);
-  dev_.now.fill(pages_->ptr(), 0u, pages_->size());
-  pages_host_ = dev_.host(table);
+  pages_ = dev_.make(size_.page_table);
+  mqb::blocks::zero(dev_.now, pages_);
+  pages_host_ = dev_.host(size_.page_table);
   if (!s_.int8_pass) place_copies(spare - segments * seg_bytes);
 }
 
@@ -126,7 +123,7 @@ void Card::place_copies(size_t own) {
   for (Layer& ly : w_.layers)
     for (WeightCopy& w : ly.copies) {
       const CopyPlace& c = places.at(i++);
-      if (c.in == CopyPlace::In::Own) w.own = dev_.make(&Memory::weights, c.bytes);
+      if (c.in == CopyPlace::In::Own) w.own = dev_.make(c.bytes), held_.weights += c.bytes;
       if (c.in != CopyPlace::In::Segments) continue;
       w.lent = lent + c.at;
       w.lent_last = uint32_t((c.at + c.bytes - 1) / seg);
@@ -149,57 +146,94 @@ uint32_t Card::lend_pages(uint32_t pages) {
   if (given == 0) return 0;
   note_segments();
   const size_t bytes = given / kPoolSeg * pool_->elastic()->segment_bytes();
-  dev_.held.weights -= bytes;
-  dev_.held.kv += bytes;
+  held_.weights -= bytes;
+  held_.kv += bytes;
   return given;
 }
 
 void Card::take_back(uint32_t pages) {
   pool_->take_back(pages, [&](uint32_t) {
-    dev_.held.weights += pool_->elastic()->segment_bytes();
-    dev_.held.kv -= pool_->elastic()->segment_bytes();
+    held_.weights += pool_->elastic()->segment_bytes();
+    held_.kv -= pool_->elastic()->segment_bytes();
   });
   note_segments();
 }
 
-void Card::make_scratch() {
-  const Muse15Desc& d = s_.d;
-  const size_t R = most_rows(table_), H = d.hidden;
-  const auto at = [&](void*& p, size_t bytes) {
-    scratch_mem_.push_back(dev_.make(&Memory::scratch, bytes));
-    p = scratch_mem_.back()->ptr();
-  };
-  const size_t keys = std::max(kSlidingTgt, kFullTgt);
-  at(b_.h, R * H * 2);
-  at(b_.xq, R * s_.inter() * 2);
-  at(b_.part,
-     R * 4 * std::max({size_t(2) * s_.qkvg_n(), size_t(4) * H, size_t(2) * s_.inter(), size_t(4) * s_.vocab()}));
-  at(b_.qv, R * s_.q_n() * 2);
-  at(b_.g, R * s_.q_n() * 2);
-  at(b_.attn_acc, s_.q_heads() * keys * kHalf * d.head_dim * 4);
-  at(b_.attn_ms, s_.q_heads() * keys * kHalf * 8);
-  at(b_.attn_out, R * s_.q_n() * 2);
-  at(b_.logits, R * s_.vocab() * 4);
-  at(b_.argmax_part, R * s_.argmax_groups() * 2 * 4);
-  at(b_.sw_amax, R * (s_.inter() / 256) * 4);
-  at(b_.post_a, R * H * 2);
-  for (void** p : {&b_.post_ssa, &b_.post_ssh, &b_.post_mh, &b_.post_mn}) at(*p, R * (H / 256) * 4);
+Sizes sizes(const Dims& s, size_t loaded, uint32_t rows, bool trees, uint32_t pages) {
+  using mqb::blocks::Rows;
+  const Muse15Desc& d = s.d;
+  const size_t R = rows, H = d.hidden, C = kPrefillChunk, I = s.inter(), Q = s.q_n(), keys = std::max(kSlidingTgt, kFullTgt);
+  Sizes z{.loaded = loaded, .pool = pages * page_bytes(d, s.at.cards),
+          .page_table = size_t(s.requests) * s.table_pages() * sizeof(uint32_t),
+          .ring = size_t(s.requests) * kRing * s.ring_row(), .rings = 2 * d.sliding_before(d.layers),
+          .lanes = mqb::prefill::lanes_of(kMuse15, s.at.cards), .int8_pass = s.int8_pass};
+  z.step = {.h = R * H * 2,
+            .x_data = Rows::data_bytes(kRowsForm, rows, s.inter()),   // as wide as the widest linear's, down's
+            .x_scales = Rows::scales_bytes(kRowsForm),
+            .x_sums = Rows::sums_bytes(kRowsForm, s.inter()),
+            .part = R * 4 * std::max({size_t(2) * s.qkvg_n(), 4 * H, 2 * I, size_t(4) * s.vocab()}),
+            .qv = R * Q * 2,
+            .g = R * Q * 2,
+            .attn_acc = s.q_heads() * keys * kHalf * d.head_dim * 4,
+            .attn_ms = s.q_heads() * keys * kHalf * 8,
+            .attn_out = R * Q * 2,
+            .logits = R * s.vocab() * 4,
+            .argmax_part = R * s.argmax_groups() * 2 * 4,
+            .sw_amax = R * (I / 256) * 4,
+            .post_a = R * H * 2,
+            .post_ssa = R * (H / 256) * 4,
+            .post_ssh = R * (H / 256) * 4,
+            .post_mh = R * (H / 256) * 4,
+            .post_mn = R * (H / 256) * 4,
+            .ctrl = 2 * sizeof(Control),
+            .tree = trees ? kMostRows * sizeof(mqb::draft_tree::TreeRow) : 0};
+  const bool wire = tp_sums_int8(s.at.cards, s.int8_pass);
+  z.lane = {.ctrl = s.requests * sizeof(Control),
+            .ids = C * 4,
+            .h = C * H * 2,
+            .xq = C * I * 2,
+            .part = C * 2 * I * 2,
+            .q = C * Q * 2,
+            .g = C * Q * 2,
+            .attn = C * Q * 2,
+            .xq_i8 = s.int8_pass ? C * I : 0,
+            .xs = s.int8_pass ? C * 4 : 0,
+            .xsum = s.int8_pass ? C * (I / 256) * 4 : 0,
+            .peer = 2 * size_t(s.at.cards - 1) * C * H * 2,
+            .wire = wire ? C * mqb::fiber::UbersMeerFiber::int8_row_bytes(d.hidden) : 0};
+  z.prompt = {.wide_k = size_t(s.max_len) * s.kv_n() * 2,
+              .wide_v = size_t(s.max_len) * s.kv_n() * 2,
+              .silu = 65536 * 4,
+              .sigmoid = 65536 * 2,
+              .unpacked = s.int8_pass ? 0 : max_linear_kn(d, s.at.cards) * 2,
+              .last_rows = s.requests * H * 2};
+  z.taps = mqb::speculation::TappedSteps::bytes({.rows = tap_rows_of(s), .most = s.taps ? rows : 0}) +
+           mqb::speculation::TappedPrompts::bytes(Prompt::taps_of(s));
+  return z;
+}
 
-  ctrl_ = dev_.make(&Memory::scratch, 2 * sizeof(Control));
-  ctrl_host_ = dev_.host(2 * sizeof(Control));
-  if (has_trees(table_)) {
-    tree_ = dev_.make(&Memory::scratch, kMostRows * sizeof(mqb::draft_tree::TreeRow));
-    tree_host_ = dev_.host(kMostRows * sizeof(mqb::draft_tree::TreeRow));
-  }
+FamilyCard::Memory Sizes::memory() const {
+  using mqb::blocks::gpu_state::bytes;
+  FamilyCard::Memory m{.weights = loaded, .kv = pool + page_table, .state = rings * ring,
+                       .scratch = bytes(step) + lanes * bytes(lane) + bytes(prompt) + taps};
+  if (int8_pass) m.int8.push_back(Dims::kInt8Linears);
+  return m;
+}
+
+void Card::make_scratch() {
+  const uint32_t R = most_rows(table_);
+  scratch_ = mqb::blocks::allocate(dev_.ctx, size_.step);
+  static_cast<StepOf<void*>&>(b_) = mqb::blocks::places(scratch_);
+  b_.x = {.form = kRowsForm, .data = b_.x_data, .scales = b_.x_scales, .sums = b_.x_sums};
+  ctrl_host_ = dev_.host(size_.step.ctrl);
+  if (scratch_.tree) tree_host_ = dev_.host(size_.step.tree);
   // the best ids' partials and answers lie in the attention's partials, which the next list writes before it reads them
-  const size_t partials = s_.q_heads() * keys * kHalf * d.head_dim * 4;
-  if (mqb::blocks::TopLogits::scratch_bytes(s_.vocab(), uint32_t(R), kBest) > partials)
+  if (mqb::blocks::TopLogits::scratch_bytes(s_.vocab(), R, kBest) > size_.step.attn_acc)
     throw std::logic_error("muse: the attention's partials hold no best ids of " + std::to_string(R) + " rows");
   best_ = std::make_unique<mqb::blocks::TopLogits>(dev_.ctx, best_kernels(s_), s_.vocab(), kBest);
-  best_->warm(dev_.now, b_.logits, b_.attn_acc, partials);
-  best_host_ = dev_.host(best_bytes(uint32_t(R)));
-  taps_ = {dev_.ctx, {.rows = rows(), .most = s_.taps ? uint32_t(R) : 0}};
-  dev_.held.scratch += taps_.bytes();
+  best_->warm(dev_.now, b_.logits, b_.attn_acc, size_.step.attn_acc);
+  best_host_ = dev_.host(best_bytes(R));
+  taps_ = {dev_.ctx, {.rows = rows(), .most = s_.taps ? R : 0}};
 }
 
 // --- lists ---------------------------------------------------------------------------------------------------------
@@ -211,8 +245,8 @@ std::vector<ListWords> Card::words(const ListKey& key) {
     const auto t = std::ranges::find(keepers_, key.list, &Keeper::list)->mover->tables();
     return {{t.card, t.host, t.bytes}};
   }
-  std::vector<ListWords> w{{ctrl_->ptr(), ctrl_host_->ptr(), (l.rows > kHalf ? 2 : 1) * sizeof(Control)}};
-  if (l.role == ListRole::Tree) w.push_back({tree_->ptr(), tree_host_->ptr(), l.rows * sizeof(mqb::draft_tree::TreeRow)});
+  std::vector<ListWords> w{{b_.ctrl, ctrl_host_->ptr(), (l.rows > kHalf ? 2 : 1) * sizeof(Control)}};
+  if (l.role == ListRole::Tree) w.push_back({b_.tree, tree_host_->ptr(), l.rows * sizeof(mqb::draft_tree::TreeRow)});
   return w;
 }
 
@@ -304,29 +338,15 @@ void Card::state_pieces(uint32_t request, uint32_t pos, bool load, bool, std::ve
   mqb::speculation::ring_pieces(s_.at, w_.rings(s_), request, kRing, kRingKeep, pos, load, out);
 }
 
-void Card::kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                     std::vector<mqb::mnemosyne::CopyPiece>& out) {
-  mqb::speculation::kv_pieces(s_.at, w_.paged(s_), begin, end, pages, load, out);
-}
-
-void Card::page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) {
-  mqb::speculation::page_pieces(s_.at, w_.paged(s_), page, rows, out);
-}
-
 size_t Card::state_bytes() const {
   return size_t(s_.d.sliding_before(s_.d.layers)) * kRingKeep * s_.d.sliding_kv_bytes();
 }
-size_t Card::kv_row_bytes() const { return size_t(s_.d.global_before(s_.d.layers)) * s_.d.global_kv_bytes(); }
+std::vector<CardRows> Card::kv_tensors() const { return w_.paged(s_); }
 // "MUSE15", and the form of the image: whole rows of the K/V heads whatever the number of cards.
 uint64_t Card::kv_key() const { return 0x4D555345'31350001ull; }
 
-void Card::media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) {
-  if (rows && (!rows->pos.empty() || rows->shift != 0))
-    throw std::invalid_argument("muse: image rows by position only, no rotary positions of their own");
-  for (size_t i = 0; rows && i < rows->files.size(); ++i)
-    if (rows->files[i].rows.bf16->size() % s_.d.hidden != 0)
-      throw std::invalid_argument("muse: image rows are not whole rows of " + std::to_string(s_.d.hidden));
-  media_.at(request) = std::move(rows);
+void Card::media(uint32_t, std::shared_ptr<const mqb::media_tower::Placed> rows) {
+  if (rows) mqb::media_tower::check_indexed(*rows, s_.d.hidden, "Muse Glimmer 1.5: the image rows: ");
 }
 
 mqb::prefill::PromptUnits& Card::prompt_units(const PromptLists& prompt) {

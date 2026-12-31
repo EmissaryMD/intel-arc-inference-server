@@ -1,5 +1,7 @@
-// The descriptor of Mistral 5 Nano Preview against the release's params.json: its blocks, its widths, and the refusals
+// The descriptor of Mistral 5 Nano against the release's params.json: its blocks, its widths, and the refusals
 // of a file that asks for another model. Host only. argv[1] = tests/model/mistral5/
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -9,7 +11,10 @@
 
 #include "check.h"
 #include "common/json.h"
+#include "model/mistral5/chunk_units.h"
 #include "model/mistral5/mistral5.h"
+#include "mqb/blocks/token_attention.h"
+#include "mqb/prefill/order_rules.h"
 
 namespace {
 using namespace model::mistral5;
@@ -40,6 +45,55 @@ void refused(const std::string& text, const std::string& after, const std::strin
 }
 
 }  // namespace
+
+// The units of a prompt chunk: a sparse attention is one card's, dealt in turn, and reads more the deeper the chunk stands;
+// the experts read nothing of what crossed behind the mixer. Two chunks stand so far apart that the cards' sparse attentions
+// are beside each other. Where experts are copied ahead of them, two places bind them; kAheadPlaces leave them every order.
+void units(const Mistral5Desc& d) {
+  using Kind = ChunkUnit::Kind;
+  using mqb::prefill::Unit;
+  const std::vector<ChunkUnit> all = chunk_units(d);
+  constexpr uint64_t kRows = 4096;
+  const auto facts = [&](uint64_t pos, uint64_t cards) {
+    const uint64_t seen = kRows * (pos + kRows / 2);
+    return unit_facts(d, all, {.rows = kRows, .cards = cards, .cache = mqb::blocks::TokenAttention{}.touched(kRows, seen)});
+  };
+  for (const uint32_t cards : {1u, 2u, 4u}) {
+    const std::vector<Unit> first = facts(0, cards), deep = facts(1 << 19, cards);
+    uint32_t sparse = 0;
+    for (size_t u = 0; u < all.size(); ++u) {
+      const bool one = all[u].kind == Kind::Mixer && d.blocks[all[u].block].mixer == Mixer::Sparse;
+      CHECK_EQ(first[u].alone, one && cards > 1 ? sparse % cards : Unit::kEvery);
+      CHECK(one ? deep[u].bytes > 10 * first[u].bytes : deep[u] == first[u]);
+      CHECK_EQ(first[u].waits, all[u].kind != Kind::Experts);
+      sparse += one;
+    }
+    CHECK_EQ(sparse, d.sparse_blocks());
+    CHECK_EQ(std::ranges::max(first, {}, &Unit::ahead).ahead, d.expert_blocks());
+  }
+  for (const uint32_t cards : {2u, 4u})
+    for (const uint64_t pos : {uint64_t(0), uint64_t(24576), uint64_t(1040384)}) {
+      const mqb::prefill::test::Chunks chunks{facts(pos, cards), facts(pos + kRows, cards)};
+      mqb::prefill::test::Chunks shared = chunks;
+      for (std::vector<Unit>& c : shared)
+        for (Unit& u : c) u.alone = Unit::kEvery;
+      const auto order = [&](const mqb::prefill::test::Chunks& of, uint32_t places) {
+        return mqb::prefill::order(std::array{of, of, of}, 2, cards, places).steps;
+      };
+      const std::vector<uint32_t> steps = order(chunks, 0);
+      CHECK_EQ(mqb::prefill::test::problem(chunks, 2, 0, steps), std::string());
+      const mqb::prefill::test::Time now = mqb::prefill::test::time(chunks, cards, steps),
+                                     turns = mqb::prefill::test::time(chunks, cards, order(shared, 0)),
+                                     two = mqb::prefill::test::time(chunks, cards, order(chunks, 2)),
+                                     most = mqb::prefill::test::time(chunks, cards, order(chunks, mqb::experts::kAheadPlaces));
+      std::printf("two chunks from %u on, %u cards: %.1f ms, in turns %.1f, with two places for the read ahead %.1f, with %u %.1f\n", uint32_t(pos), cards,
+                  now.us / 1e3, turns.us / 1e3, two.us / 1e3, mqb::experts::kAheadPlaces, most.us / 1e3);
+      CHECK(now.us < 0.95 * turns.us);
+      CHECK(!mqb::prefill::test::problem(chunks, 2, 2, steps).empty() && now.us < 0.95 * two.us);
+      CHECK(most.us < 1.001 * now.us);
+      CHECK(now.us <= mqb::prefill::test::spaced_us(chunks, 2, 0, cards) * (1 + 1e-9));
+    }
+}
 
 int main(int argc, char** argv) {
   CHECK(argc > 1);
@@ -84,6 +138,8 @@ int main(int argc, char** argv) {
   CHECK(d.index.topk == 2048 && d.index.heads == 4 && d.index.dim == 128 && d.index.eps == 1e-6);
   CHECK(d.experts.count == 512 && d.experts.top == 10 && d.experts.hidden == 768 && d.experts.inter == 4096);
   CHECK(d.experts.shared_inter == 4096 && d.experts.scale == 3.16);
+
+  units(d);
 
   refused(text, "", "\"M-M-M*", "\"M-M-X*", "'hybrid_layer_pattern' has 'X' at 4");
   refused(text, "", "\"M-M-M*", "\"M--MM*", "'-' at 2 without a mixer");

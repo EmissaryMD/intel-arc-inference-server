@@ -146,6 +146,13 @@ inline uint64_t check_rows(const Placed& placed, uint32_t width, const std::stri
   return end;
 }
 
+// ... of a model whose positions are the token index, whatever the files: rows with positions of their own are refused.
+inline void check_indexed(const Placed& placed, uint32_t width, const std::string& who) {
+  if (!placed.pos.empty() || placed.shift != 0)
+    throw std::invalid_argument(who + "its positions are the token index: pos and shift must be empty");
+  check_rows(placed, width, who);
+}
+
 // f(the first row counted from `pos`, the rows, their bf16 values) for each run of files' rows of `placed` inside
 // positions [pos, pos + rows), in the request's order. `width`: the values a row. Null: nothing.
 template <class F>

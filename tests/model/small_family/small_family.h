@@ -25,7 +25,8 @@
 //     A request's state at a snapshot point is copied into one of a few images that go round, or read where it lives
 //   - taps for a drafter (mqb/speculation/speculation_engine.h, Taps): of every row a step or a prompt call computes
 //     two slots, what the first layer read and the recurrent state behind it, on every card; a kept path of a draft
-//     tree has them in order once its Keep list has run ("small-defers" taps no tree)
+//     tree has them in order once its Keep list has run ("small-defers" taps no tree). What a drafter keeps by position
+//     (CopyAsk::Taps::row_bytes) lies on the pool's pages beside the K/V rows, and is saved and loaded with them
 //   - a drafting layer of its own (StepHead), up to three drafts a request in lists of 1 and 4 rows: it reads the
 //     history back out of the K/V rows, so its draft is SmallText::draft() only where every kept row is in its place.
 //     "small-last": it lies whole on the last card, which writes each step's hidden rows into the others and signals an
@@ -41,6 +42,7 @@
 #include <vector>
 
 #include "model/model_family.h"
+#include "model/small_family/small_rows.h"
 #include "mqb/mnemosyne/kv_form.h"
 
 // It stands behind the registry (model/registry.h) like any model: a program that links small_registry.cc finds it
@@ -74,8 +76,10 @@ struct Options {
   uint32_t images = kImages;
   FileOptions files{};
   bool pool_experts = false;  // memory the pool borrows holds experts between its loans; else a prompt chunk's buffers do
-  bool host_experts = false;  // the CPU computes the experts in host memory for the lists of one request
+  bool host_experts = false;  // the CPU computes the experts in host memory for the lists of one request, while some are there
+  IdRows* host_rows = nullptr;   // the ids of a prompt's rows come from here (it outlives the copy); null: with the words
   bool int8_by_room = false;  // its last card multiplies a product in int8 the model does not name: refused
+  uint32_t far = 0;           // from this position on its rows have another form, in every list (model::ListRow::far); 0: none
   bool tree_kernels = true;   // false: a build without them, which has no Tree list whatever a copy asks for
 };
 
@@ -107,6 +111,8 @@ uint32_t sends_to_lose();
 // that names none, or `half_way` through its walk. spoiled(): the calls that did, by their runs.
 void spoil_prompts(uint32_t id, bool half_way);
 std::span<const uint32_t> spoiled();
+// The steps whose list hands experts off to the CPU, every copy's together.
+uint32_t steps_handed_off();
 // Whether a copy of it has pages to lend (at first it has).
 void lends_pages(bool on);
 

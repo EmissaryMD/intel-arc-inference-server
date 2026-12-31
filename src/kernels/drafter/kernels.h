@@ -569,6 +569,33 @@ inline constexpr PackedBuild kPackedBuilds[] = {
      .linear_wide = {"linear_prompt_int4_offset_A8_B1_S4", "linear_prompt_int4_offset"}},
 };
 
+// The drafters whose kernels take any rows of any requests from one row table, laid out for `rows` rows and eight blocks,
+// each by its whole shape, at the halves of two cards: one binary a kernel, whatever the list. A layer's context is a ring
+// of the window's positions, or lies by position for the last `whole_layers`, which read all of it.
+struct RowsBuild {
+  Shape whole;
+  float eps;
+  unsigned layers, whole_layers, picks;   // `picks`: the candidates of a row
+  unsigned rows;
+  unsigned context_parts;                 // the parts the attention cuts a context in (drafter/attn_context.cl's TGT)
+  const char *prep, *context, *reduce, *wide, *candidates, *sum;
+};
+inline constexpr RowsBuild kRowsBuilds[] = {
+    {.whole = {3072, 12288, 24, 8, 128, 4096, 4096, 16, 4, 256, 262144, 262144, 2 * kM, 128},
+     .eps = 1e-6f,
+     .layers = 5,
+     .whole_layers = 1,
+     .picks = 32,
+     .rows = 64,
+     .context_parts = 40,
+     .prep = "drafter_prep_H3072_M64_TP",
+     .context = "drafter_attn_context_Q12KV4_M64",
+     .reduce = "drafter_attn_reduce_Q12KV4_M64",
+     .wide = "drafter_project_wide_H3072_TP",
+     .candidates = "drafter_candidate_N131072_K32",
+     .sum = "cards_rows_sum"},
+};
+
 // Whether embed_norm_variant is built at the drafter's hidden width.
 inline constexpr bool embeds_normed(const Shape& s) { return s.H == kInkling.H; }
 

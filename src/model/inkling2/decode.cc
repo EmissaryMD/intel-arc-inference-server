@@ -201,46 +201,50 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
 
   void* part = at(s_.scratch.attention_parts);
   void* out = at(s_.scratch.attn_output);
-  const mqb::blocks::BatchRow* const table = t.rows() ? t.table : v.window ? nullptr : t.form.own_rows;
-  // the walk by `form`, `z` runs or halves of the rows side by side, `more` behind the relative logits; the fold by `attn`
+  // the walk by `form`, `z` runs or halves of the rows side by side, `more` behind the relative logits; the fold by `attn`, whose
+  // rows are `table`'s where it reads one
   const mqb::blocks::StepParts parts{part};
-  const auto read = [&](const std::string& form, uint32_t z, const mqb::blocks::ArgList& more) {
+  const auto read = [&](const std::string& form, uint32_t z, const mqb::blocks::ArgList& more, const mqb::blocks::Control* ctl) {
     mqb::blocks::ArgList tail;
     tail.ptr(relative).ptr(rel).more(more.all());
     mqb::blocks::StepWalk{{form, "attention_step_window", 128, p.kv_heads(), kPartitions, z}, /*scales_behind=*/true}.record(
-        s_.kernels, t.into, t.view.ctl, q, {c.k, c.v, c.ks, c.vs}, parts, tail.all());
+        s_.kernels, t.into, ctl, q, {c.k, c.v, c.ks, c.vs}, parts, tail.all());
   };
-  const auto fold = [&](const std::string& attn) {
+  const auto fold = [&](const std::string& attn, const mqb::blocks::BatchRow* table) {
     mqb::blocks::ArgList rest;
     rest.ptr(out).ptr(own_sinks).ptr(gate);
     if (table) rest.ptr(table);
     mqb::blocks::StepFold{{attn, "attention_step_window_reduce", 128, p.q_heads(), m}}.record(s_.kernels, t.into, t.view.ctl, parts,
                                                                                 rest.all());
   };
-  if (table) {
-    // a work-group a run of one request's rows; a row's blocks and sums are its own list's
-    const std::string attn = p.split() ? kernels::attention::tp_step_window_rows(m, v.window != 0,
-        kv8) : kernels::attention::step_window_rows(m, v.window != 0, kv8);
-    mqb::blocks::ArgList more;
-    more.ptr(table).num(ring_rows);
-    if (!v.window) more.ptr(all_pages);
-    if (t.tree) more.ptr(t.tree);
-    read(attn + (t.tree ? kTreeForm : ""), t.rows() ? std::min(m, t.form.runs) : 1, more);
-    return fold(attn);
-  }
-  if (t.form.deep && !v.window) {
-    // the prompt pass's attention over key spans, then its merge: every span's work-group is busy
-    const std::string deep = deep_attention(p, kv8);
-    const auto spans = [&](const auto&... keys) {
-      s_.launch_3d(t.into, deep, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, p.kv_heads(),
-          kPartitions, q, c.k, c.v,
-                   keys..., out, t.view.ctl, relative, rel, sinks, gate, part, t.view.pages);
-    };
-    if (kv8) spans(c.ks, c.vs);
-    else spans();
-    s_.launch(t.into, deep, "attention_prompt_window_merge", D::head_dim, p.q_heads(), m, part, out, t.view.ctl, kPartitions,
-              own_sinks, gate);
-    return;
+  const bool far = t.form.far && !v.window;
+  if (t.rows() || far) {
+    // a work-group a run of one request's rows; a row's blocks and sums are its own list's. A list with rows far on takes the
+    // binaries of the rows its far form is built for, and its rows before them, which stand first, in the other form
+    const uint32_t rows = far ? (m <= kRows ? kRows : kStepRows) : m;
+    const std::string attn = p.split() ? kernels::attention::tp_step_window_rows(rows, v.window != 0,
+        kv8) : kernels::attention::step_window_rows(rows, v.window != 0, kv8);
+    const mqb::blocks::BatchRow* const table = t.rows() ? t.table : t.form.own_rows;
+    if (t.rows()) {
+      mqb::blocks::ArgList more;
+      more.ptr(table).num(ring_rows);
+      if (!v.window) more.ptr(all_pages);
+      if (t.tree) more.ptr(t.tree);
+      read(attn + (t.tree ? kTreeForm : ""), std::min(m, t.form.runs), more, far ? &s_.card_words().step_near : t.view.ctl);
+    }
+    if (far) {
+      const auto walk = [&](const auto&... tail) {
+        s_.launch_3d(t.into, far_attention(p, rows, kv8, t.tree != nullptr), "attention_rows_halves", kernels::attention::kHalvesGroup,
+                     t.rows() ? std::min(m, t.form.runs) : 1, p.kv_heads(), kPartitions, t.view.ctl, q, c.k, c.v, tail...);
+      };
+      const auto cache = [&](const auto&... tail) {
+        if (kv8) walk(c.ks, c.vs, part, relative, rel, table, all_pages, tail...);
+        else walk(part, relative, rel, table, all_pages, tail...);
+      };
+      if (t.tree) cache(t.tree);
+      else cache();
+    }
+    return fold(attn, table);
   }
   // the rows over the grid's z, where that keeps the card's work-groups busy
   const uint32_t row_split = m > 1 && (p.split() || m >= kernels::attention::kOneCardAttnRowSplitFrom) ?
@@ -251,8 +255,8 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
   const std::string decode = attn + (row_split > 1 ? "_RS2" : "") + (v.window ? "" : "_PAGED");
   mqb::blocks::ArgList more;
   if (!v.window) more.ptr(t.view.pages);
-  read(decode, row_split, more);
-  fold(attn);
+  read(decode, row_split, more, t.view.ctl);
+  fold(attn, nullptr);
 }
 
 // The routed experts over the activations, their output convolution and the partial sum into `next`.
@@ -404,10 +408,9 @@ void Decode::step(const Into& into, const StepForm& form, const View& view) {
   void *logits = at(s_.scratch.logits), *parts = at(s_.scratch.argmax_parts);
   if (form.candidates) {
     s_.candidate_head().record(s_.kernels, into, t.activ(0), logits, at(s_.scratch.head_scratch), parts, m);
-  } else {
-    s_.linear(into, kRoot + "unembed.weight", m, t.activ(0), logits);
-    best.parts(s_.kernels, into, logits, parts, m);
   }
+  if (form.logits) s_.linear(into, kRoot + "unembed.weight", m, t.activ(0), logits);
+  if (!form.candidates) best.parts(s_.kernels, into, logits, parts, m);
   best.pick(s_.kernels, into, view.ctl, parts);
 }
 

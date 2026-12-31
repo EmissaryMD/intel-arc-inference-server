@@ -10,6 +10,7 @@
 #include "mqb/draft_tree/rows.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/mnemosyne/kv_form.h"
+#include "mqb/prefill/cut.h"
 #include "mqb/prefill/prefill_chunks.h"
 
 // Muse Glimmer 1.5's measures that more than one of its parts reads: the rings, the global layers' key blocks and
@@ -31,10 +32,6 @@ inline constexpr uint32_t kPrefillChunk = 4096;
 inline bool tp_sums_int8(uint32_t cards, bool pf_w4a8) {
   return mqb::fiber::UbersMeerFiber::sums_int8(model::kMuse15.prompt.exchange, cards, pf_w4a8);
 }
-// The prompt chunks in flight on `cards` cards sharing the copy, each with a lane of buffers (the settings').
-inline constexpr uint32_t prefill_lanes(uint32_t cards) {
-  return cards > 1 ? model::kMuse15.prompt.exchange.at(cards).lanes : 1;
-}
 inline constexpr uint32_t kDflashM = 16;
 inline constexpr uint32_t kDflashRing = 2048;
 // The layers whose outputs its drafter reads.
@@ -53,7 +50,7 @@ inline constexpr uint32_t kSnapRows = mqb::prefill::kRestoreGrid + mqb::prefill:
 inline constexpr uint32_t split_rows(uint32_t tp_world) { return model::kMuse15.prompt.cut.at(tp_world).l0_int8.whole; }
 // `l0` chunks of up to this many rows (the settings' prompt.direct_rows) multiply straight from the packed weights;
 // longer ones unpack each weight to bf16 first, the same bits.
-inline constexpr uint32_t direct_rows(uint32_t tp_world) { return model::kMuse15.prompt.direct_rows->at(tp_world).rows; }
+inline constexpr uint32_t direct_rows(uint32_t tp_world) { return mqb::prefill::direct_rows(model::kMuse15, tp_world); }
 
 // A prompt chunk's post-adds (the sum of the cards' partials, the post norm, the residual add, the next norm and its
 // activation) are split by rows between the cards that share the copy, by the model's settings

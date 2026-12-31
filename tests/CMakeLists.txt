@@ -51,7 +51,7 @@ add_test(NAME ubers_meer_mailbox_test COMMAND ubers_meer_mailbox_test)
 # links small_family and finds it behind the registry (tests/model/small_family/small_family.h)
 add_library(small_family OBJECT model/small_family/small_family.cc model/small_family/small_kernels.cc
             model/small_family/small_experts.cc
-            model/small_family/small_media.cc model/small_family/small_registry.cc)
+            model/small_family/small_media.cc model/small_family/small_registry.cc model/small_family/small_rows.cc)
 target_include_directories(small_family PUBLIC ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(small_family PUBLIC b70_l0 b70_model b70_mqb_chat b70_mqb_expert_layer)
 add_executable(small_family_test model/small_family_test.cc)
@@ -423,10 +423,10 @@ target_link_libraries(reconfigure_server_test PRIVATE b70_server)
 add_test(NAME reconfigure_server_test COMMAND reconfigure_server_test)
 
 # the rounds of all requests (src/mqb/berghain) over a made-up model whose clock the tests set (mqb/berghain/fake.h). Host only.
-foreach(t book planner safeguard reader copy round)
+foreach(t book lists planner safeguard reader copy round)
   add_executable(berghain_${t}_test mqb/berghain/${t}_test.cc)
   target_include_directories(berghain_${t}_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(berghain_${t}_test PRIVATE b70_mqb_berghain)
+  target_link_libraries(berghain_${t}_test PRIVATE b70_mqb_berghain b70_mqb_lists)
   add_test(NAME berghain_${t}_test COMMAND berghain_${t}_test)
 endforeach()
 
@@ -1035,6 +1035,14 @@ add_dependencies(muse_sm_fq4_test kernel_linear_rows_int4_offset kernel_linear_r
                  kernel_linear_rows_int4_offset_KS3_M16)
 add_test(NAME muse_sm_fq4_test COMMAND muse_sm_fq4_test)
 set_tests_properties(muse_sm_fq4_test PROPERTIES LABELS muse_gpu)
+# The int8 codes of her activations times the same weights: the values, and a row's bits in every list.
+add_executable(muse_rows_int8_test kernels/muse_rows_int8_test.cc)
+target_include_directories(muse_rows_int8_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_rows_int8_test PRIVATE b70_l0 b70_mqb_loader b70_muse_model)
+b70_target_kernel_dir(muse_rows_int8_test)
+add_dependencies(muse_rows_int8_test kernel_linear_rows_int8_int4_offset_M16)
+add_test(NAME muse_rows_int8_test COMMAND muse_rows_int8_test)
+set_tests_properties(muse_rows_int8_test PROPERTIES LABELS muse_gpu)
 # residual/step_fp32.cl's kernels against their chains on the host, both layer kinds.
 add_executable(muse_prep_test kernels/muse_prep_test.cc)
 target_include_directories(muse_prep_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -1115,7 +1123,8 @@ add_dependencies(muse_rows_exact_test ${_muse_exact_step_kernels} ${_muse_exact_
 target_link_libraries(muse_linear_exact_test PRIVATE b70_mqb_loader b70_muse_model)
 add_dependencies(muse_linear_exact_test kernel_linear_rows_int4_offset kernel_linear_rows_int4_offset_M8 kernel_linear_rows_int4_offset_KS3_M8
                  kernel_linear_rows_int4_offset_KS3_M16 kernel_linear_prompt_int4_offset_A8_B1_S4 kernel_linear_prompt_int8_int4_offset_RG8
-                 kernel_residual_step_fp32_M4096_W2048_R8192 kernel_residual_step_fp32_M4096_W2048_R8192_TP)
+                 kernel_residual_step_fp32_M4096_W2048_R8192 kernel_residual_step_fp32_M4096_W2048_R8192_TP
+                 kernel_residual_step_fp32_M4096_I8 kernel_residual_step_fp32_M4096_I8_TP kernel_linear_prompt_bf16_T0_B16_RG8)
 add_dependencies(muse_attn_exact_test ${_muse_exact_attn_kernels} ${_muse_exact_pool_kernels} kernel_residual_step_fp32_M4096_W0
                  kernel_residual_step_fp32_M4096_W0_TP kernel_attention_prompt_fp32_Q32KV2_W2048_R8192 kernel_attention_prompt_fp32_Q32KV2_F
                  kernel_attention_prompt_fp32_Q32KV2_F_SPLIT kernel_attention_prompt_fp32_Q16KV1_W2048_R8192
@@ -1398,7 +1407,9 @@ foreach(_case
     "4;splits.2: the plug-in does not run on 2 cards"
     "5;limits_bad.cc: field 'Bare::rows' names no holder"
     "6;drafters.0..inter is not what the drafter.s kernels are compiled for"
-    "7;experts.host is not what the plug-in is built for")
+    "7;experts.host is not what the plug-in is built for"
+    "8;far_steps is set, the plug-in does not read it"
+    "9;prompt.activation_in_product.2.l0_int8 asks for behind, the plug-in takes within .2 cards")
   list(GET _case 0 _n)
   list(GET _case 1 _says)
   add_test(NAME model_limits_refusal_${_n}_test
@@ -1425,6 +1436,13 @@ add_executable(kv8_sim_test common/kv8_sim_test.cc)
 target_include_directories(kv8_sim_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(kv8_sim_test PRIVATE b70_mqb_loader)
 add_test(NAME kv8_sim_test COMMAND kv8_sim_test ${CMAKE_CURRENT_SOURCE_DIR}/common/kv8_sim_fixture.safetensors)
+
+# ... and its int4 choice of a sparse attention's blocks (tools/oracle/qsa_int4.py, qwen4exp_ref.py forced --selection int4)
+# against the host twin qwen4exp_kernels_test holds the kernels to, on tools/oracle/qsa_int4_fixture.py's rows. No device.
+add_executable(qsa_int4_sim_test kernels/qsa_int4_sim_test.cc)
+target_include_directories(qsa_int4_sim_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qsa_int4_sim_test PRIVATE b70_mqb_loader)
+add_test(NAME qsa_int4_sim_test COMMAND qsa_int4_sim_test ${CMAKE_CURRENT_SOURCE_DIR}/kernels/qsa_int4_fixture.safetensors)
 
 # Fix round A: the pieces a large host <-> device copy is cut into (src/common/copy_chunks.h). No device.
 add_executable(copy_chunks_test common/copy_chunks_test.cc)
@@ -1505,7 +1523,7 @@ set_tests_properties(muse15_test PROPERTIES LABELS muse)
 # Mistral 5's descriptor against the release's params.json. Host only.
 add_executable(mistral5_test model/mistral5/mistral5_test.cc)
 target_include_directories(mistral5_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(mistral5_test PRIVATE b70_mistral5_model)
+target_link_libraries(mistral5_test PRIVATE b70_mistral5_model b70_mqb_prefill)
 add_test(NAME mistral5_test COMMAND mistral5_test ${CMAKE_SOURCE_DIR}/tests/model/mistral5)
 # Its table of weights over the release's files: skips (77) without them.
 add_executable(row_lists_test mqb/blocks/row_lists_test.cc)
@@ -1529,16 +1547,16 @@ set_tests_properties(cpu_expert_latent_test PROPERTIES LABELS cpu TIMEOUT 600)
 add_executable(any_rows_test kernels/any_rows_test.cc)
 target_include_directories(any_rows_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_compile_options(any_rows_test PRIVATE -ffp-contract=off)
-target_link_libraries(any_rows_test PRIVATE b70_prefill_host b70_mistral5_cpu_expert b70_l0)
+target_link_libraries(any_rows_test PRIVATE b70_prefill_host b70_mistral5_cpu_expert b70_row_lists b70_l0)
 b70_target_kernel_dir(any_rows_test)
 add_dependencies(any_rows_test kernel_linear_rows_tiles_bf16 kernel_linear_rows_tiles_fp8 kernel_linear_rows_tiles_int8
-                 kernel_residual_streams_D3072 kernel_delta_product_H12_KD128_VD64_U3 kernel_sparse_attention_tokens_fp8
+                 kernel_linear_rows_tiles_int4 kernel_experts_rotate_int3_x_D768 kernel_experts_rotate_int3_x_D3072
+                 kernel_residual_streams_D3072 kernel_delta_product_H12_KD128_VD64_U3
+                 kernel_delta_product_blocks_H12_KD128_VD64_U3_C16 kernel_sparse_attention_tokens_fp8
                  kernel_sparse_attention_tokens_bf16 kernel_experts_latent_E512_T10_L768_I2048
                  kernel_experts_latent_E512_T10_L768_I4096 kernel_experts_latent_E512_T10_L768_I2048_CPU
-                 kernel_experts_latent_prompt_E512_T10_L768_I2048 kernel_head_rows_best_V131072 kernel_experts_prompt_sort_E512_T10)
-add_test(NAME any_rows_test COMMAND any_rows_test)
-set_tests_properties(any_rows_test PROPERTIES TIMEOUT 1800)
-
+                 kernel_experts_latent_prompt_E512_T10_L768_I2048 kernel_head_rows_best_V131072 kernel_experts_prompt_sort_E512_T10
+                 kernel_linear_prompt_bf16_T0 kernel_linear_prompt_bf16_T0_B16)
 
 # config.json's max_position_embeddings (text_config or top level), the
 # bound of --max-len. Host only; inline JSON.
@@ -1695,6 +1713,8 @@ if(DEFINED ENV{B70_DATA})
 elseif(NOT DEFINED CACHE{B70_ORACLE})
   set(B70_ORACLE "${CMAKE_BINARY_DIR}/no-reference-data" CACHE PATH "The CPU reference sets' root (B70_DATA unset)")
 endif()
+add_test(NAME any_rows_test COMMAND any_rows_test --delta-rows "${B70_ORACLE}/nemochonk/delta-rows")
+set_tests_properties(any_rows_test PROPERTIES TIMEOUT 1800)
 get_cmake_property(_b70_cache CACHE_VARIABLES)
 foreach(v IN LISTS _b70_cache)
   if("$CACHE{${v}}" MATCHES "^${CMAKE_SOURCE_DIR}/oracle-out-")
@@ -1827,8 +1847,13 @@ add_test(NAME prefill_scratch_fp32_operands_test COMMAND prefill_scratch_test ${
 # `b70-decode:`, the prefix `main`'s catch-all prints on every rejection (and
 # which `usage()`'s own "b70-decode <snapshot-or-repo>" lines do not match).
 # HF_HOME names no folder: what a refusal says never hangs on the checkpoints this machine has downloaded.
+# ONE_CARD: on the driver that is not there (l0/ze_null_preload.cc), which shows one card.
 function(b70_cli_reject name)
-  cmake_parse_arguments(R "" "EXPECT" "" ${ARGN})
+  cmake_parse_arguments(R "ONE_CARD" "EXPECT" "" ${ARGN})
+  set(_cards)
+  if(R_ONE_CARD)
+    set(_cards env LD_PRELOAD=$<TARGET_FILE:ze_null_preload> B70_NULL_CARDS=1)
+  endif()
   if(NOT R_EXPECT)
     set(R_EXPECT "b70-decode:")
   endif()
@@ -1853,7 +1878,7 @@ then
   echo "b70_cli_reject: exit 1, but the message does not contain '$expect'" >&2
   exit 1
 fi
-]==] b70_cli_reject "${R_EXPECT}" $<TARGET_FILE:b70-decode> ${R_UNPARSED_ARGUMENTS})
+]==] b70_cli_reject "${R_EXPECT}" ${_cards} $<TARGET_FILE:b70-decode> ${R_UNPARSED_ARGUMENTS})
   set_tests_properties(${name} PROPERTIES TIMEOUT 60
     ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1;HF_HOME=${CMAKE_BINARY_DIR}/no-hf-cache" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
 endfunction()
@@ -2434,6 +2459,12 @@ target_include_directories(order_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SO
 target_link_libraries(order_test PRIVATE b70_mqb_prefill)
 add_test(NAME order_test COMMAND order_test)
 
+# the host memory of a state's images at a prompt call's snapshot points (mqb/prefill/state_images.h)
+add_executable(state_images_test mqb/prefill/state_images_test.cc)
+target_include_directories(state_images_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(state_images_test PRIVATE ze_null b70_mqb_prefill)
+add_test(NAME state_images_test COMMAND state_images_test)
+
 # XMXCaesar with a model of three units a chunk on lists that run nothing: a call's plan against the engines' cutting
 # rules, and the walk's order, snapshot calls, taps, stop, failure and head at 1, 2 and 4 cards (host).
 add_executable(xmx_caesar_test mqb/prefill/xmx_caesar_test.cc)
@@ -2461,6 +2492,11 @@ add_executable(blocks_linear_test mqb/blocks/linear_test.cc)
 target_include_directories(blocks_linear_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(blocks_linear_test PRIVATE ze_null b70_prefill_host b70_runtime b70_l0)
 add_test(NAME blocks_linear_test COMMAND blocks_linear_test)
+# the turns and groups of an attention over chosen positions (mqb/blocks/token_attention.h)
+add_executable(token_attention_test mqb/blocks/token_attention_test.cc)
+target_include_directories(token_attention_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(token_attention_test PRIVATE ze_null b70_l0)
+add_test(NAME token_attention_test COMMAND token_attention_test)
 # whether a binary holds an entry (mqb/blocks/kernel_set.h): asked of the binary, and one that is not there is an error
 add_executable(kernel_set_test mqb/blocks/kernel_set_test.cc)
 target_include_directories(kernel_set_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -3813,6 +3849,15 @@ target_include_directories(mistral5_dflash_desc_test PRIVATE ${CMAKE_SOURCE_DIR}
 target_link_libraries(mistral5_dflash_desc_test PRIVATE b70_dflash_model)
 add_test(NAME mistral5_dflash_desc_test COMMAND mistral5_dflash_desc_test)
 set_tests_properties(mistral5_dflash_desc_test PROPERTIES LABELS "host;mistral5;dflash")
+# on the card: the kernels of the block drafters whose lists take any rows from one table, against their host twins
+add_executable(drafter_rows_kernels_test kernels/drafter_rows_kernels_test.cc)
+target_include_directories(drafter_rows_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(drafter_rows_kernels_test PRIVATE b70_l0)
+b70_target_kernel_dir(drafter_rows_kernels_test)
+add_dependencies(drafter_rows_kernels_test kernel_drafter_prep_H3072_M64_TP kernel_drafter_attn_context_Q12KV4_M64
+                 kernel_drafter_attn_reduce_Q12KV4_M64 kernel_drafter_candidate_N131072_K32 kernel_cards_rows_sum)
+add_test(NAME drafter_rows_kernels_test COMMAND drafter_rows_kernels_test)
+set_tests_properties(drafter_rows_kernels_test PROPERTIES SKIP_RETURN_CODE 77 LABELS dflash TIMEOUT 300)
 add_executable(flash_next_dflash_desc_test model/flash_next/flash_next_dflash_desc_test.cc)
 target_include_directories(flash_next_dflash_desc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(flash_next_dflash_desc_test PRIVATE b70_dflash_model b70_qwen4exp_model)
@@ -4102,6 +4147,20 @@ foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
 endforeach()
 add_test(NAME inkling2_pool_kernels_test COMMAND inkling2_pool_kernels_test)
 
+# card 0: Inkling 2 Mini's decode attention far into a chat: its words against the rules it states, and in every list
+add_executable(inkling2_halves_test kernels/inkling2_halves_test.cc)
+target_include_directories(inkling2_halves_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling2_halves_test PRIVATE b70_l0)
+b70_target_kernel_dir(inkling2_halves_test)
+add_ocloc_kernel(halves_steps SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kernels/halves_steps.cl)
+add_dependencies(inkling2_halves_test kernel_halves_steps)
+foreach(name IN LISTS B70_INKLING_KERNELS)
+  if(name MATCHES "^attention_rows_halves_|^attention_step_window_M(8|16)_T32_Q(24KV8|12KV4)_.*_F(_KV8)?_ROWS$")
+    add_dependencies(inkling2_halves_test kernel_${name})
+  endif()
+endforeach()
+add_test(NAME inkling2_halves_test COMMAND inkling2_halves_test)
+
 # no card: Inkling 2 Mini's plug-in on the driver that is not there: its lists, its plan against what a share
 # allocates, a chat's bytes between one card and two, its prompt chunks' order. Only the checkpoint's headers are read.
 add_executable(inkling2_family_test model/inkling2/inkling2_family_test.cc)
@@ -4109,7 +4168,6 @@ target_include_directories(inkling2_family_test PRIVATE ${CMAKE_SOURCE_DIR}/src 
 target_link_libraries(inkling2_family_test PRIVATE ze_null b70_inkling2_family b70_mqb_engine_sides)
 add_test(NAME inkling2_family_test COMMAND inkling2_family_test ${B70_INKLING_SNAPSHOT})
 set_tests_properties(inkling2_family_test PROPERTIES SKIP_RETURN_CODE 77)
-
 # no card, no checkpoint: every model's table of decode lists for what a start can ask of it (--print writes them out)
 add_executable(list_tables_test model/list_tables_test.cc)
 target_include_directories(list_tables_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -4236,7 +4294,7 @@ if(B70_TOKENIZER_ENABLED)
   target_include_directories(mistral_chat_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(mistral_chat_test PRIVATE b70_server b70_tokenizer b70_model_registry b70_chat_formats)
   add_test(NAME mistral_chat_test COMMAND mistral_chat_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
-    ${B70_MISTRAL5_TEKKEN_JSON} "$ENV{B70_DATA}/quant/nemochonk-gdn-int4/calib")
+    ${B70_MISTRAL5_TEKKEN_JSON} "$ENV{B70_DATA}/quant/nemochonk-int4/calib")
   set_tests_properties(tekken_test mistral_chat_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The serial server's prompt encode (tok::Tokenizer::encode_extending: the ids of the previous prompt's shared start
@@ -4300,6 +4358,13 @@ target_include_directories(muse15_lists_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${C
 target_link_libraries(muse15_lists_test PRIVATE b70_family_muse15_host b70_muse_model)
 add_test(NAME muse15_lists_test COMMAND muse15_lists_test)
 
+# ... and no wider than what a drafter beside the model takes of a step
+add_executable(step_rows_test model/step_rows_test.cc)
+target_include_directories(step_rows_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_compile_definitions(step_rows_test PRIVATE B70_TEST_MODELS="${CMAKE_SOURCE_DIR}/tests/model")
+target_link_libraries(step_rows_test PRIVATE b70_family_muse15 b70_mqb_engine_sides b70_mqb_speculation_kinds b70_mqb_loader b70_muse_model)
+add_test(NAME step_rows_test COMMAND step_rows_test)
+
 add_executable(muse15_card_test model/muse15/muse15_card_test.cc)
 target_include_directories(muse15_card_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse15_card_test PRIVATE ze_null b70_family_muse15 b70_mqb_engine_sides b70_mqb_speculation_kinds
@@ -4310,7 +4375,13 @@ set_tests_properties(muse15_card_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(mistral5_card_test model/mistral5/mistral5_card_test.cc)
 target_include_directories(mistral5_card_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(mistral5_card_test PRIVATE ze_null b70_family_mistral5 b70_mqb_engine_sides b70_mqb_speculation_kinds)
+target_compile_definitions(mistral5_card_test PRIVATE B70_TEST_MODELS="${CMAKE_SOURCE_DIR}/tests/model")
 add_test(NAME mistral5_card_test COMMAND mistral5_card_test)
+add_executable(mistral5_checkpoints_test model/mistral5/mistral5_checkpoints_test.cc)
+target_include_directories(mistral5_checkpoints_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mistral5_checkpoints_test PRIVATE ze_null b70_family_mistral5 b70_mqb_engine_sides b70_mqb_speculation_kinds)
+target_compile_definitions(mistral5_checkpoints_test PRIVATE B70_TEST_MODELS="${CMAKE_SOURCE_DIR}/tests/model")
+add_test(NAME mistral5_checkpoints_test COMMAND mistral5_checkpoints_test)
 set_tests_properties(mistral5_card_test PROPERTIES SKIP_RETURN_CODE 77)
 
 b70_hf_snapshot(B70_MUSE15_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4
@@ -4337,6 +4408,27 @@ add_executable(experts_tier_test mqb/experts/tier_test.cc)
 target_include_directories(experts_tier_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(experts_tier_test PRIVATE b70_mqb_experts_plan)
 add_test(NAME experts_tier_test COMMAND experts_tier_test)
+add_executable(experts_start_test mqb/experts/start_test.cc)
+target_include_directories(experts_start_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(experts_start_test PRIVATE b70_mqb_experts)
+add_test(NAME experts_start_test COMMAND experts_start_test)
+add_executable(experts_ahead_test mqb/experts/ahead_test.cc)
+target_include_directories(experts_ahead_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(experts_ahead_test PRIVATE ze_null b70_mqb_experts b70_mqb_prefill)
+add_test(NAME experts_ahead_test COMMAND experts_ahead_test)
+add_executable(experts_host_test mqb/experts/host_test.cc)
+target_include_directories(experts_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(experts_host_test PRIVATE small_family ze_null b70_mqb_experts)
+add_test(NAME experts_host_test COMMAND experts_host_test)
+add_executable(experts_prompt_reads_test mqb/experts/prompt_reads_test.cc)
+target_include_directories(experts_prompt_reads_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(experts_prompt_reads_test PRIVATE b70_mqb_prefill)
+add_test(NAME experts_prompt_reads_test COMMAND experts_prompt_reads_test)
+add_executable(prompt_inputs_test mqb/prefill/inputs_test.cc)
+target_include_directories(prompt_inputs_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(prompt_inputs_test PRIVATE ze_null b70_mqb_prefill)
+b70_target_kernel_dir(prompt_inputs_test)
+add_test(NAME prompt_inputs_test COMMAND prompt_inputs_test)
 # the host-RAM expert on the CPU (src/mqb/experts/cpu): AVX2 (and AVX-512 where present) against the scalar fp32 twin. Host only.
 add_executable(cpu_expert_q4_test mqb/experts/cpu_expert_q4_test.cc)
 target_include_directories(cpu_expert_q4_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -4562,18 +4654,18 @@ set(B70_HOST_TESTS
   jsonc_reflect_test model_settings_test model_settings_refusal_test
   inkling2_variant_names_test
   inkling_server_test int4_test json_test
-  kernel_dir_test kv8_sim_test kv8_test kv_elastic_test
+  kernel_dir_test kv8_sim_test kv8_test kv_elastic_test qsa_int4_sim_test
   requests_as_data_lint
   list_tables_test
   kv_copier_lint kv_mnemosyne_door_lint kv_one_memory_lint ubers_meer_exchange_lint plugin_order_lint plugin_interface_lint kv_pool_model_test kv_pool_test linear_variant_test
   lm_head_int8_test
   loop_guard_test memory_plan_test metrics_test minja_ext_test mistral_chat_test model_desc_test
-  moe_ref_test mqb_copier_test mistral5_card_test muse15_card_test muse15_lists_test muse15_test muse_fq4_fixture_test muse_server_test muse15_tokenizer_test template_muse15_test
+  moe_ref_test mqb_copier_test mistral5_card_test mistral5_checkpoints_test muse15_card_test muse15_lists_test step_rows_test muse15_test muse_fq4_fixture_test muse_server_test muse15_tokenizer_test template_muse15_test
   no_truncation_test openai_test chat_history_test grammar_bounds_test
   pcie_link_test pf_moe_ref_test
   pipeline_args_test prefix_cache_size_test qwen38_pieces_test prefix_cache_test prefix_cache_holes_test prefix_disk_test prefix_server_test
-  berghain_book_test berghain_planner_test berghain_safeguard_test berghain_reader_test berghain_copy_test berghain_round_test
-  experts_tier_test written_once_test probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
+  berghain_book_test berghain_lists_test berghain_planner_test berghain_safeguard_test berghain_reader_test berghain_copy_test berghain_round_test
+  experts_prompt_reads_test prompt_inputs_test experts_tier_test experts_start_test experts_ahead_test experts_host_test written_once_test probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
   qwen4exp_ple_stage_test qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test
   qwen4exp_snapshot_test qwen4exp_test
@@ -4747,8 +4839,21 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
   b70_serve_reject(cli_reject_serve_no_effect_goes_on ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen38-text --port 0 --host-experts cpu --max-num-seqs 33
     EXPECT "--max-num-seqs 33: --parallel auto runs at most 32 requests of Qwen3.8-27B at once")
   list(APPEND _serve_refusals cli_reject_serve_no_effect_goes_on)
+  # Mistral 5 runs on two cards only: one card and a copy on each of two are refused.
+  b70_serve_reject(cli_reject_serve_mistral5_one ${CMAKE_CURRENT_SOURCE_DIR}/model/mistral5 --port 0 --parallel 1
+    EXPECT "--parallel 1 puts a copy of the model on one card - Mistral 5 Nano runs on two cards: use --parallel tp")
+  list(APPEND _serve_refusals cli_reject_serve_mistral5_one)
+  b70_serve_reject(cli_reject_serve_mistral5_replica ${CMAKE_CURRENT_SOURCE_DIR}/model/mistral5 --port 0 --parallel replica
+    EXPECT "--parallel replica puts a copy of the model on one card - Mistral 5 Nano runs on two cards: use --parallel tp")
+  list(APPEND _serve_refusals cli_reject_serve_mistral5_replica)
   list(APPEND B70_HOST_TESTS ${_serve_refusals})
 endif()
+# b70-decode's: one card asked for, and --parallel auto where the driver shows one
+b70_cli_reject(cli_reject_mistral5_one ${CMAKE_CURRENT_SOURCE_DIR}/model/mistral5 --ids ${B70_OK_IDS} --n 4 --parallel 1
+  EXPECT "--parallel 1 puts a copy of the model on one card - Mistral 5 Nano runs on two cards: use --parallel tp")
+b70_cli_reject(cli_reject_mistral5_auto_one_card ONE_CARD ${CMAKE_CURRENT_SOURCE_DIR}/model/mistral5 --ids ${B70_OK_IDS} --n 4
+  --parallel auto EXPECT "Mistral 5 Nano runs on two cards (one card visible): --parallel tp needs two")
+list(APPEND B70_HOST_TESTS cli_reject_mistral5_one cli_reject_mistral5_auto_one_card)
 list(APPEND B70_HOST_TESTS flash_split_rule_test)
 list(APPEND B70_HOST_TESTS serve_memory_test)
 # b70-serve's lines (cli/serve_lines.h): the pool line, the mode's text, the listening line and the round costs' line
@@ -4794,7 +4899,7 @@ if(TARGET gdn_intra_names_test)
   list(APPEND B70_HOST_TESTS gdn_intra_names_test)
 endif()
 list(APPEND B70_HOST_TESTS mtp_kind_test dspark_kind_test dflash_forms_test ring_aside_test)
-list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_pages_test small_family_full_pool_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
+list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test token_attention_test state_images_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_pages_test small_family_full_pool_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
 list(APPEND B70_HOST_TESTS inkling2_family_test kernel_set_test)
 # no card and no checkpoint: every weight a model or a tower computes while it loads reads only what its line names
 add_executable(computed_weights_test model/computed_weights_test.cc)
@@ -4987,7 +5092,8 @@ set_tests_properties(wait_rounds_names_test PROPERTIES LABELS "tp;host")
 # prompts, a short one and one of thousands of ids, and its references, an ids file and `fp32[,bf16[,second fp32]]` each: _2 where two
 # cards round otherwise, _int8 on the int8 K/V cache where the model has such a set. _cards_: where not one and two; _passes_:
 # where not both prompt passes;
-# _judged_: another checkpoint its references are of; _picture_: a folder of pictures' references, its cases and form.
+# _judged_, _drafted_: another checkpoint its references, its drafter's are of; _picture_: a folder of pictures' references,
+# its cases and form.
 set(_p "${CMAKE_CURRENT_SOURCE_DIR}/golden/prompts")
 set(_family_qwen38 "${B70_TEST_SNAPSHOT}" "${_p}/prose.ids" "${_p}/long.ids")
 set(_family_muse15 "${B70_MUSE15_SNAPSHOT}" "${_p}/muse_prose.ids" "${_p}/muse_long.ids")
@@ -5012,6 +5118,9 @@ set(_rows_muse15 --unit-rows 1e-5)   # how an id's embedding becomes its first l
 set(_free_qwen38 --draft own)   # its lists for more than 8 requests are a copy's with a drafter
 set(_free_qwen38_int8 --by-chunk)   # its int8 pass takes bf16 products in a chunk of up to 640 rows
 set(_ties_muse15_2 --tied-drafts)   # its drafter's lists over several requests round otherwise than a request's own there
+# The positions a start with the checkpoint's own drafter keeps where the others keep 65,536: with 8 requests on one card its
+# layers' states take 2.5 GB, and beside the image tower that leaves so many.
+set(_own_floor_inkling2 59392)
 set(_draft_inkling2 --draft own)   # the copy's test with the checkpoint's own drafter beside it
 set(_family_qwen4 "${B70_QWEN4_MOE_SNAPSHOT}" "${_p}/q4exp_short.ids" "${_p}/q4exp_4k.ids")
 set(_family_flash_next "${B70_FLASH_NEXT_SNAPSHOT}" "${_p}/q4exp_short.ids" "${_p}/q4exp_4k.ids")
@@ -5029,25 +5138,49 @@ endforeach()
 set(_answer_qwen4 "${_q}/tuned35b/q4exp_4k.ids" "${_q}/tuned35b-f32-hc8/q4exp_4k.golden.safetensors")
 set(_picture_qwen4 "${_q}/image" wide long --judge fp32hc8headint8)
 set(_n "${B70_ORACLE}/nemochonk")
-set(_family_mistral5 mistralai/NemoChonk-Nano-95B-A7B-Preview "${_n}/prompts/code.ids" "${_n}/prompts/4k.ids")
+set(B70_MISTRAL5_INT4 urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound CACHE STRING
+    "Mistral 5 Nano with its gated delta in int4: a repo of the HF cache or a folder")
+set(_release_mistral5 mistralai/NemoChonk-Nano-95B-A7B-Preview)
+set(_family_mistral5 "${B70_MISTRAL5_INT4}" "${_n}/prompts/code.ids" "${_n}/prompts/4k.ids")
 set(_cards_mistral5 2)
 set(_passes_mistral5 l0)
-foreach(_t code cjk 4k agentic)
-  list(APPEND _judge_mistral5 "${_n}/prompts/${_t}.ids"
-       "${_n}/golden/fp32/${_t}.golden.safetensors,${_n}/golden/bf16/${_t}.golden.safetensors")
+foreach(_t code cjk 4k agentic)   # the same prompts, each checkpoint against references of its own weights
+  foreach(_s "" -int4)
+    list(APPEND _judge_mistral5${_s} "${_n}/prompts/${_t}.ids"
+         "${_n}${_s}/golden/fp32/${_t}.golden.safetensors,${_n}${_s}/golden/bf16/${_t}.golden.safetensors")
+  endforeach()
 endforeach()
-set(_starts_mistral5 own)
+set(_starts_mistral5 own TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+# its table of weights too, whose test runs over the release's files as well (mistral5_tensors_test)
+add_test(NAME mistral5_tensors_int4_test COMMAND mistral5_tensors_test "${B70_MISTRAL5_INT4}" "${_n}-int4/served.safetensors")
+set_tests_properties(mistral5_tensors_int4_test PROPERTIES LABELS "host;checkpoint" SKIP_RETURN_CODE 77)
+# the release, with the gated delta in bf16: the plan, and the judge on two cards
+if(TARGET family_plan_test)
+  add_test(NAME family_plan_mistral5_release_test COMMAND family_plan_test "${_release_mistral5}")
+  set_tests_properties(family_plan_mistral5_release_test PROPERTIES LABELS "host;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+add_test(NAME family_judge_mistral5_release_2_l0_test COMMAND family_judge_test "${_release_mistral5}" ${_judge_mistral5} --cards 2)
+set_tests_properties(family_judge_mistral5_release_2_l0_test PROPERTIES LABELS "checkpoint;two_cards" SKIP_RETURN_CODE 77 TIMEOUT 900)
+set(_judge_mistral5 ${_judge_mistral5-int4})
+set(_drafted_mistral5 "${_release_mistral5}")
 # the drafters a start is held for (family_start_test)
 set(_starts_qwen38 "${B70_DFLASH_SNAPSHOT}" urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound "${B70_DSPINE_PACKED_SNAPSHOT}")
 set(_starts_muse15 "${B70_MUSE15_DFLASH_SNAPSHOT}")
 set(_starts_inkling2 "${B70_INKLING_DFLASH2}" own)
 set(_starts_qwen4 urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound)
+# ... and beside which every list a copy has without --deterministic is held against the one-row step as exactly as with it
+# (family_copy_default_*): of the models whose lists all compute that step's bits
+set(_default_qwen38 "${B70_DFLASH_SNAPSHOT}" own)
+set(_default_muse15 "${B70_MUSE15_DFLASH_SNAPSHOT}")
+set(_default_inkling2 own)
+set(_default_mistral5 own)
 # the chunk widths past 2,048 rows that read a prompt to the same bytes
 set(_wide_qwen4 4096 16384)
 set(_wide_flash_next 4096 16384)
 # the drafters whose drafts have references: the drafter, then the references
 set(_drafts_qwen38 "${B70_DFLASH_SNAPSHOT}")
 set(_drafts_inkling2 "${B70_INKLING_DFLASH2}" "${_i}/df2-drafts/code.txt" "${_i}/df2-drafts/chat.txt")
+set(_drafts_mistral5 TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 "${B70_ORACLE}/nemochonk/df2-drafts/code.txt")
 foreach(_n own/code own/prose own/cjk agentic)   # own: over the rows the engine's own model leaves (--dump-taps)
   list(APPEND _drafts_qwen38 "${B70_ORACLE}/qwen38/df2-drafts/${_n}.txt")
 endforeach()
@@ -5061,6 +5194,22 @@ foreach(_f qwen38 muse15 inkling2 qwen4 flash_next mistral5)
   if(TARGET family_plan_test)
     add_test(NAME family_plan_${_f}_test COMMAND family_plan_test "${_snapshot}")
     set_tests_properties(family_plan_${_f}_test PROPERTIES LABELS "host;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 300)
+    set(_n 0)
+    foreach(_d ${_starts_${_f}})   # ... beside each drafter a start may have
+      math(EXPR _n "${_n} + 1")
+      set(_x "")
+      if(_d STREQUAL "own" AND _own_floor_${_f})
+        set(_x --floor ${_own_floor_${_f}})
+      endif()
+      add_test(NAME family_plan_${_f}_drafter${_n}_test COMMAND family_plan_test "${_snapshot}" --draft "${_d}" ${_x})
+      set_tests_properties(family_plan_${_f}_drafter${_n}_test PROPERTIES LABELS "host;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 300)
+      # a step's rows beside it, with every binary of the build and with each variant's own alone
+      foreach(_b "" _own)
+        add_test(NAME family_rows_${_f}_${_n}${_b}_test COMMAND family_plan_test "${_snapshot}" --rows --draft "${_d}")
+        set_tests_properties(family_rows_${_f}_${_n}${_b}_test PROPERTIES LABELS "host;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 300)
+      endforeach()
+      set_tests_properties(family_rows_${_f}_${_n}_own_test PROPERTIES ENVIRONMENT B70_EXTRA_KERNELS=0)
+    endforeach()
   endif()
   if(_f STREQUAL qwen4 OR _f STREQUAL flash_next)
     add_test(NAME ${_f}_pool_test COMMAND qwen4_pool_test "${_snapshot}")
@@ -5074,6 +5223,9 @@ foreach(_f qwen38 muse15 inkling2 qwen4 flash_next mistral5)
   endif()
   if(NOT DEFINED _judged_${_f})
     set(_judged_${_f} "${_snapshot}")
+  endif()
+  if(NOT DEFINED _drafted_${_f})
+    set(_drafted_${_f} "${_snapshot}")
   endif()
   # what a start counts for the drafters, without a card; Flash-Next's experts would fill the host's memory
   if(NOT _f STREQUAL flash_next)
@@ -5105,7 +5257,7 @@ foreach(_f qwen38 muse15 inkling2 qwen4 flash_next mistral5)
       list(GET _drafts_${_f} 0 _drafter)
       list(SUBLIST _drafts_${_f} 1 -1 _refs)
       if(_drafter)
-        add_test(NAME family_drafts_${_f}_${_c}_test COMMAND family_drafts_test "${_snapshot}" --draft "${_drafter}" ${_refs}
+        add_test(NAME family_drafts_${_f}_${_c}_test COMMAND family_drafts_test "${_drafted_${_f}}" --draft "${_drafter}" ${_refs}
                  --cards ${_c})
         set_tests_properties(family_drafts_${_f}_${_c}_test PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77 TIMEOUT 900)
       endif()
@@ -5117,6 +5269,13 @@ foreach(_f qwen38 muse15 inkling2 qwen4 flash_next mistral5)
       add_test(NAME family_copy_drafts_${_f}_${_n}_${_c}_test COMMAND family_copy_test "${_snapshot}" "${_one}" "${_long}"
                --cards ${_c} --draft "${_d}" --trees --lists ${_ties_${_f}_${_c}})
       set_tests_properties(family_copy_drafts_${_f}_${_n}_${_c}_test PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77 TIMEOUT 900)
+    endforeach()
+    set(_n 0)
+    foreach(_d ${_default_${_f}})
+      math(EXPR _n "${_n} + 1")
+      add_test(NAME family_copy_default_${_f}_${_n}_${_c}_test COMMAND family_copy_test "${_snapshot}" "${_one}" "${_long}"
+               --cards ${_c} --draft "${_d}" --trees --lists --default ${_ties_${_f}_${_c}})
+      set_tests_properties(family_copy_default_${_f}_${_n}_${_c}_test PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77 TIMEOUT 900)
     endforeach()
     # chunks of more than 2,048 rows, whose kernels are builds of their own
     foreach(_rows ${_wide_${_f}})
@@ -5161,6 +5320,12 @@ foreach(_f qwen38 muse15 inkling2 qwen4 flash_next mistral5)
                  --cards ${_c} --int8-kv)
         set_tests_properties(family_judge_${_f}_${_c}_kv8_test PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77
                              TIMEOUT 900)
+      endif()
+      if(_f MATCHES "^(qwen38|qwen4|flash_next)$" AND _pass STREQUAL l0)
+        # the same with the drafting head, whose K/V rows need the next id
+        add_test(NAME family_copy_points_head_${_f}_${_c}_test COMMAND family_copy_test "${_snapshot}" "${_one}" "${_long}"
+                 --cards ${_c} --draft own --requests 1 --points 8193)
+        set_tests_properties(family_copy_points_head_${_f}_${_c}_test PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77 TIMEOUT 900)
       endif()
       if((_f STREQUAL qwen4 OR _f STREQUAL flash_next OR _f STREQUAL mistral5) AND _pass STREQUAL l0)
         # the list of 16 rows of one request is a copy's with the drafting head

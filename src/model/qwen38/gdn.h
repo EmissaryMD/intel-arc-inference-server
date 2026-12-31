@@ -30,6 +30,8 @@ void gdn_calls(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, Prefill
 // The prompt pass's rows go to gdn_calls in calls of at most this many. The six launches against one call at C 2048 /
 // 4096 (gdn_chunk_test --slices): one card 256 rows, x0.933 / 0.958; a card of two 1024, x0.990 / 0.975.
 uint32_t gdn_call_rows(const model::ModelDesc& d);
+// The description of a card of two: 8 / 24 heads.
+bool half_heads(const model::ModelDesc& d);
 
 // The dense hybrid on one card and on a tp card (prefill_ab_on_gemm): the a||b runs as the dense GEMM (tiled_gemm on its
 // B slab, made once by the model - still one launch) into ab_out at pitch pf_route_slab_pitch(N), which

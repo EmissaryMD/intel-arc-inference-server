@@ -29,7 +29,8 @@ class BlockKind final : public Kind {
   Wants wants(const Load& load) const override {
     const DFlashDesc d = read(load);
     if (!mine(d)) throw std::runtime_error(not_mine(d));
-    return {.layers = d.taps, .window = d.max_window(), .most = load.most ? load.most : d.max_k()};
+    return {.layers = d.taps, .window = d.whole_layers() != 0 ? UINT32_MAX : d.max_window(),
+            .row_bytes = size_t(d.whole_layers()) * d.kv_n() * 2 * 2, .most = load.most ? load.most : d.max_k()};
   }
 
   void check(const Load& load, const model::Settings& settings) const override {
@@ -51,6 +52,13 @@ class BlockKind final : public Kind {
     if (!std::ranges::equal(t.layers, d.taps))
       return say = "the model does not tap the layers the drafter reads", false;
     return form(d, cards, load, say) != nullptr;
+  }
+
+  uint32_t step_rows(const Load& load, uint32_t cards, uint32_t requests) const override {
+    const DFlashDesc d = read(load);
+    uint32_t rows = UINT32_MAX;
+    for (const Form* f : forms()) rows = std::min(rows, f->step_rows(d, cards, requests));
+    return rows;
   }
 
   std::vector<size_t> plan(std::span<Taps* const> cards, const Load& load) const override {

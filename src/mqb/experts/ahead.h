@@ -1,12 +1,15 @@
 #pragma once
 // The experts in host memory read ahead of a prompt's chunk. A chunk's products would read them over the link; instead a
-// layer's mirror blocks - the ones the table still reads from the mirror, in mirror order - are copied into one of two
-// device buffers, each as large as the card's largest mirror, on a copy-engine list while the layers before compute.
-// Layer l uses buffer l & 1: its copy waits for the experts' products of layer l - 2 to release that buffer, and the
-// layer's own products wait for the copy and read through a staged row, the table's row with every copied block pointing
-// into the buffer. The table is the loans' at the prompt's level (mqb/experts/lend.h, Lend::at): an expert lent to the
+// layer's mirror blocks - the ones the table still reads from the mirror, in mirror order - are copied into one of
+// several places in card memory on a copy-engine list while the layers before compute. The memory is
+// kAheadBuffers times the card's largest mirror, or what the plan has for chunks that stand further apart (Part::ahead). There
+// it is cut into as many places as it has for the largest layer the table reads from the mirror, up to kAheadPlaces: the more
+// of the experts are lent to the card, the more.
+// Layer l uses place l % places: its copy waits for the experts' products of the layer so many before to release it, and
+// the layer's own products wait for the copy and read through a staged row, the table's row with every copied block pointing
+// into the place. The table is the loans' at the prompt's level (mqb/experts/lend.h, Lend::at): an expert lent to the
 // scratch is read from its copy there and not copied again. The same bytes are read from the card instead of host
-// memory: bitwise. Two cards' chunks in flight share each layer's copy (the last chunk releases the buffer).
+// memory: bitwise. Two cards' chunks in flight share each layer's copy (the last chunk releases the place).
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +31,7 @@ namespace mqb::experts {
 
 struct Run {
   const void* src;   // a run of mirror blocks
-  size_t off;        // its place in the buffer
+  size_t off;        // where in its layer's place
   size_t bytes;
 };
 // A piece of a deferred layer copy: after `wait` (or none), `done` signalled by the layer's last piece (or none).
@@ -40,13 +43,15 @@ struct Piece {
 };
 // A chunk's view of the read ahead.
 struct View {
-  void* stage[2] = {nullptr, nullptr};
+  uint8_t* stage = nullptr;
+  uint32_t places = kAheadBuffers;           // `place` bytes each
+  size_t place = 0;
   const uint8_t* rows = nullptr;             // device u64 [layer][2][experts]: the staged rows
   const std::vector<Run>* segs = nullptr;    // host [layer]: its copies (none: reads in place)
   ze_command_list_handle_t list = nullptr;   // the copy-engine list the copies run on
   const l0::SyncEventPool* ev = nullptr;     // staged(l) = ev[2 l], released(l) = ev[2 l + 1]
-  bool issue_first = true;                   // this walk copies the first two layers (of several chunks: the first)
-  bool issue_rest = true;                    // this walk releases each buffer and copies the layers after (the last)
+  bool issue_first = true;                   // this walk copies the layers no place is released for (of several chunks: the first)
+  bool issue_rest = true;                    // this walk releases each place and copies the layers after (the last)
   // Long chunks whose crossings between the cards run on the same copy engine: the layers after the first two are copied
   // on the crossings' list, a piece after each crossing or at a block's start, instead of on `list` beside it - the
   // engine time-slices the two lists, and a crossing queued beside a layer's whole copy would wait for it.
@@ -60,10 +65,11 @@ class Reader {
   using Crossings = std::function<void(const std::function<void(ze_command_list_handle_t)>&)>;
   Reader(const View& view, uint32_t first, uint32_t end, uint32_t experts, Crossings crossings)
       : v_(view), first_(first), end_(end), experts_(experts), crossings_(std::move(crossings)) {}
-  void begin();   // in front of the first layer: the first two layers' copies
+  void begin();   // in front of the first layer: the first kAheadBuffers layers' copies
   // Layer l's products wait for its copy and read through the row it gives; null: nothing of the layer is copied.
   const void* arrived(uint32_t l, blocks::Recorder& to);
-  // Behind layer l's products its buffer is free: the layer two on is copied into it.
+  // Behind layer l's products its place is free: the layer that has it next is copied into it. In front of those that wait for
+  // one, the layer kAheadBuffers on is copied into a place nobody had yet.
   void release(uint32_t l, blocks::Recorder& to);
   // The next deferred pieces onto the crossings' list. Fed at each block's start they run beside the block and land before
   // its crossing; fed after each crossing they would run into the short launches after an expert layer's crossing and hold
@@ -79,7 +85,7 @@ class Reader {
   uint32_t first_, end_, experts_;
   Crossings crossings_;
 };
-// The buffers, rows, events and list of one card. The events are reset by reset() while every list that signals or
+// The places, rows, events and list of one card. The events are reset by reset() while every list that signals or
 // waits on them is idle.
 struct Ahead {
   Ahead(l0::Context& ctx, const Part& part, size_t piece_bytes);
@@ -88,14 +94,13 @@ struct Ahead {
   Ahead& operator=(const Ahead&) = delete("owns card memory and Level Zero objects; pass it by reference");
   View view(bool issue_first, bool issue_rest, bool deferred = false);
   void reset();
-  void read_all();   // every layer's copies into its buffer on the list, no events (the caller waits)
+  void read_all();   // every layer's copies into its place on the list, no events (the caller waits)
   // the staged rows and copies over each table the loans' levels hold (Lend::at); level 0 until then
   void plan_levels(const std::array<std::vector<uint64_t>, 5>& at);
   // before a prompt, every list idle: the staged rows of the loans' level `level` onto the device
   void use_level(uint32_t level);
   const size_t piece;                        // the bytes a deferred copy's pieces take
-  std::unique_ptr<l0::Mem> stage[kAheadBuffers], rows;   // the stages: none when every expert is resident
-  size_t buffer = 0;                         // each stage's bytes: the card's largest mirror
+  std::unique_ptr<l0::Mem> stage, rows;      // the places: none when every expert is resident
   std::unique_ptr<l0::SyncEventPool> ev;
   std::deque<Piece> defer;   // the deferred pieces not yet on the crossing list (View::defer)
   ze_command_list_handle_t list = nullptr;
@@ -104,9 +109,17 @@ struct Ahead {
   std::vector<size_t> mirror_bytes;
   std::vector<size_t> gu, dn;         // each layer's gate||up and down block bytes (a layer of another form's differ)
   uint32_t E = 0;
+  uint32_t most = kAheadBuffers;      // places
   std::array<std::vector<uint64_t>, 5> rows_at;                 // host: the staged rows over each level's table
   std::array<std::vector<std::vector<Run>>, 5> segs_at;   // each level's copies, a layer each
   uint32_t level = 0;                                           // the level whose rows the device holds
+  struct Places {
+    uint32_t n = kAheadBuffers;
+    size_t each = 0;   // the largest layer's copies; 0: the level copies nothing
+  };
+  std::array<Places, 5> places_at;                              // each level's
+  // How many layers of experts the chunks of a walk at `level` may stand apart; 0: it copies nothing.
+  uint32_t places(uint32_t level) const { return places_at[level].each ? places_at[level].n : 0; }
   void plan(uint32_t level, std::vector<uint64_t> table);
 };
 

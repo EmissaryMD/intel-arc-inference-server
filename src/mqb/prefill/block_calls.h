@@ -4,10 +4,10 @@
 #include <array>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 
 #include "mqb/blocks/args.h"
+#include "mqb/blocks/linear.h"
 #include "mqb/blocks/recorder.h"
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/kernels.h"
@@ -28,6 +28,11 @@ struct BlockLaunches {
     if (phase) profile_wait(cx, *phase);
   }
 };
+// SiLU as a prompt product's activation, read from the card's bf16 table, gate and up in turns of 16 columns. The table is
+// written ahead of the first product that reads it: a chunk of at most `short_rows` rows takes tiles that need none.
+inline blocks::Gate silu_gate(Context& cx, KernelCache& kc, uint32_t rows, uint32_t short_rows) {
+  return {.table = rows > short_rows ? kc.silu_table(cx) : nullptr};
+}
 // The same with each launch given its arguments: in a group the list checks by them that its launches share no buffer
 // they do not name.
 struct GroupLaunches {
@@ -51,7 +56,6 @@ struct BlockRecorder final : blocks::Recorder {
   void copy(void* dst, const void* src, size_t bytes) override { cx.copy(dst, src, bytes); }
   void signal(ze_event_handle_t e) override { cx.signal(e); }
   void wait(ze_event_handle_t e) override { cx.wait_event(e); }
-  void reset(ze_event_handle_t) override { throw std::logic_error("a prompt's list sets no event back"); }
   void stage(Stage s) override {
     profile_wait(cx, s == Stage::Sorted ? Phase::kMoeSort : s == Stage::Gathered ? Phase::kMoeGather : Phase::kMoeGemm);
   }

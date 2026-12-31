@@ -65,7 +65,7 @@ folder and file, e.g. `attention/step.cl`.
 | folder | what its kernels compute |
 |---|---|
 | `attention/` | attention over the KV cache, and the int8 cache's writers and readers |
-| `sparse_attention/` | block-sparse attention: the choice of blocks (`select.cl`) and the attention over them |
+| `sparse_attention/` | block-sparse attention: the choice of blocks (`select.cl`) and the attention over them; the choice of single positions and the attention over those (`tokens.cl`) |
 | `delta/` | the delta-net layer |
 | `linear/` | the linears, one file a weight format; the conversion of int4 and bf16 weights (`unpack_*`); the int8 pass's rotation (`rotate*.h`) |
 | `experts/` | routing and the routed experts, one file a weight format |
@@ -476,6 +476,23 @@ host reference in `lfm3_kernels_test`.
 The downsampler runs 256 output rows (2,048 frames) at a time, and each chunk carries the frames its first row needs, so
 the result does not depend on the chunking.
 
+### Mistral 5 Nano
+
+One binary a step for any number of rows, of any requests: the launch's grid says how many, and a table of words a row
+(`src/kernels/row_words.h`) whose it is, its position and the rows in front of it. A row's bits are the same in a list of
+one row and of 64.
+
+| source | what it does |
+|---|---|
+| `residual/streams.cl` | writes an update into the three residual streams, both cards' parts of it added, and reads their weighted sum through an RMSNorm, as bf16 and rounded to E4M3 with a scale for 32 columns; the squared ReLU; a prompt chunk's rows too |
+| `linear/rows_tiles.cl` | a linear over tiles of 16 outputs by 64 inputs: bf16, FP8 with block scales, int4 in groups of 64, or int8 with an fp32 scale a row; and the same weights unpacked to bf16 for a prompt chunk |
+| `delta/product.cl` | the delta net: the convolution of four taps, three updates of a head's 64 x 128 state a token, the output's gate and norm. A row of a draft tree starts from its parent's state, and a second walk keeps what stands |
+| `delta/product_blocks.cl` | the same updates for a prompt chunk, 16 tokens of a request at a time: first what a block's tokens do to each other, then each request's blocks through its state |
+| `sparse_attention/tokens.cl` | the FP8 K, V and keys into the pool's pages; the scores of every position, the 2,048 best of them with the lower position first among equal ones, and the attention over those |
+| `experts/latent.cl` | the sigmoid router with its bias, and the experts of a step in a row of 768: two MXFP4 matrices around a squared ReLU, read by the table of their addresses, the CPU's share left out |
+| `experts/latent_prompt.cl` | the same for a prompt chunk's rows sorted by expert |
+| `head/rows_best.cl` | each row's best id, the lower of two equal ones, and the normaliser of its softmax |
+
 ### Muse Glimmer 1.5
 
 Muse Glimmer 1.5 adds `GEMV_FQ4` (with `FQ4_SIGNED=1` and `GEMV_NCOL=2` on wide N) to `src/kernels/linear/step_int4.cl` and
@@ -485,12 +502,13 @@ source and compiled binaries are byte-identical. Its kernels:
 | source | what it does |
 |---|---|
 | `linear/step_int4.cl` (`GEMV_FQ4=1`, `FQ4_SIGNED=1`, `GEMV_NCOL=2`) | Decode GEMV over layout-0 group-256 `fractional_q4` weights: exact `bf16((q + o) * s)` in registers (`intel_convert_bfloat16_as_ushort`), 2D block reads (`GEMV_BLOCK2D=8`), `GEMV_AHEAD=2/4`, and `GEMV_NCOL=2` on `gate\|up` and `lm_head` (528-565 GB/s across all five Muse shapes). |
-| `residual/step_fp32.cl` | Every op between linears in decode (`M=1..16`) and prefill (`M=4096`): normed int4 embedding, sandwich centred norms (`1 + w`, `1e-5` / `1e-8`), per-token int8 activation quantization (both bf16 `QUANT_ROW` and vectorized 4-wide `OUT_I8=1` for `l0-int8`), q/k weightless norm + 3.87 scale + half-split RoPE (sliding) or 4-bit interleaved K/V pack (global), LUT-based sigmoid gate and SwiGLU, 3-phase multi-WG decode post-add (`ns=1` fast path, 0.93 ms across 104 sites) and single-WG vectorized `residual_step_fp32_swiglu_quant_sg` (`WG=1024`, 0.27-0.42 ms across `M=1..16`), soft-capped fp32 head, `residual_step_fp32_dequant`, and `residual_step_fp32_kv_widen` (one-pass 4-bit to bf16 global K/V widener). The `_PG2048` builds write and read the global cache through the KV pool's page table |
+| `residual/step_fp32.cl` | Every op between linears in decode (`M=1..16`) and prefill (`M=4096`): normed int4 embedding, sandwich centred norms (`1 + w`, `1e-5` / `1e-8`), per-token int8 activation quantization (a step's rows as int8 codes with their scale and group sums; a prompt's as bf16 `QUANT_ROW`, or codes with `OUT_I8=1` for `l0-int8`), q/k weightless norm + 3.87 scale + half-split RoPE (sliding) or 4-bit interleaved K/V pack (global), LUT-based sigmoid gate and SwiGLU, 3-phase multi-WG decode post-add (`ns=1` fast path, 0.93 ms across 104 sites) and single-WG vectorized `residual_step_fp32_swiglu_quant_sg` (`WG=1024`, 0.27-0.42 ms across `M=1..16`), soft-capped fp32 head, `residual_step_fp32_dequant`, and `residual_step_fp32_kv_widen` (one-pass 4-bit to bf16 global K/V widener). The `_PG2048` builds write and read the global cache through the KV pool's page table |
 | `attention/step_fp32.cl` | Decode attention at 32 query / 2 KV heads (GQA 16, head dim 128, `grid.z = M` row-parallel): 34-block split-KV over the 8,192-row bf16 sliding ring (`WINDOW=2048`) and split-KV in up to 128 blocks of at least 128 keys over packed 4-bit global K/V (`WINDOW=0`, `TGT=128`), with fp32 online softmax (first-tile rescale skip), single-WG fused `attention_step_fp32_reduce_gate_quant` (32 SGs = 32 Q heads, zero-SLM broadcast weights, direct int8 quant) |
 | `attention/prompt_fp32.cl` | Prompt-pass flash attention (PAIR RB=2, 2 SGs/row, KT=64, heavy-first causal triangle dispatch): fp32 `exp2` + hi/lo bf16 P, one binary for `l0` and `l0-int8`, zero register spills |
 | `linear/prompt_int4_offset.cl` | Direct on-the-fly `fractional_q4` prefill GEMM for short chunks (`C <= 448` on one card, `C <= 320` on two, zero dequant, zero bf16 weight scratch), bitwise the `residual_step_fp32_dequant + linear_prompt_bf16_T0_B16_RG8` path |
 | `linear/prompt_int8_int4_offset.cl` | Native group-256 W4A8 prefill GEMM (`--prefill-backend l0-int8`) using Battlemage `i8 x s4 k32` XMX DPAS on pre-flipped signed `fractional_q4` nibbles, `RASTER_G=8` L2 tiling, int32 group accumulation and fp32 group-256 rescale (`accf += xsum * ((o + 8) * s) + acci * s`), zero dequant, zero spills |
-| `linear/rows_int4_offset.cl` | Small-M (`M = 1..16`) XMX bf16 DPAS `fractional_q4` g256 (`AHEAD=2` 128-K pair loop, `as_uint((ushort2))` / `ushort16` pack, `FQ_KS=3` on `q|k|v|g` and `FQ_KS=4` on all other linears, `M8`/`M16` split, 128 GRF, 0 spills, 566 GB/s at `M=1` / 501 GB/s at `M=16`) and bf16 (`BF_KS=4`) GEMMs shared by Muse decode/verify (`M=1,2,4,8,16` bitwise row-independent) and the DFlash 2 drafter |
+| `linear/rows_int4_offset.cl` | Small-M (`M = 1..16`) XMX bf16 DPAS `fractional_q4` g256 (`AHEAD=2` 128-K pair loop, `as_uint((ushort2))` / `ushort16` pack, `FQ_KS=3` on `q|k|v|g` and `FQ_KS=4` on all other linears, `M8`/`M16` split, 128 GRF, 0 spills, 566 GB/s at `M=1` / 501 GB/s at `M=16`) and bf16 (`BF_KS=4`) GEMMs of the DFlash 2 drafter and of the head behind a prompt's last row (bitwise row-independent) |
+| `linear/rows_int8_int4_offset.cl` | Muse decode and verify linears, 1 to 16 rows: the int8 codes of her activations times the 4-bit codes as they lie (`i8 x s4 k32` DPAS), exact int32 sums a group of 256 inputs, two fused fp32 steps a group in four fixed parts, then the row's scale. A row's bits are the same in every list |
 | `embedding/int4_offset.cl` | DFlash 2 anchor raw `fractional_q4` embedding gather + mask row fill, target residual tap scatter (`[1, 13, 25, 37, 49]`), and fp32-to-bf16 / bf16-to-fp32 helpers (128 GRF, 0 spills) |
 | `drafter/select.cl` (`MAXR=15`) | Shared DFlash 2 selector kernel extended under `#if MAXR > 8 && !defined(DSPINE)` for 16-row blocks (0 spills; existing `MAXR <= 8` binaries unchanged) |
 | `media/tower_int4_int8.cl` | Muse Glimmer 1.5's vision tower, the kernels of its own: `int4_affine` and `int8_symmetric` gs=32 dequant, the patch embedding's interpolated position rows, the gather into window order and back, q, k and v with their biases and 2D RoPE, the 2x2 spatial merge and the weightless RMSNorm of the image tokens. Its LayerNorm (`media/layer_norm.cl`, `HIDDEN=1536`, eps 1e-5), GELU (`media/epilogue.cl`) and window or full attention (`media/flash_attn.cl`, 96 per head) are the towers' shared kernels |

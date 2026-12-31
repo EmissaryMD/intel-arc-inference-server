@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
-#include <meta>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -28,20 +27,7 @@
 namespace model::inkling2 {
 namespace {
 using common::ExpertFpFormat;
-using mqb::blocks::gpu_state::bytes, mqb::blocks::gpu_state::fields;
-
-// One buffer an entry of the sizes.
-template <template <class> class S>
-S<Buffer> allocate(l0::Context& ctx, const S<size_t>& sizes) {
-  S<Buffer> out;
-  mqb::blocks::gpu_state::allocate<l0::Mem>(ctx, out, sizes, [](std::string_view) { return l0::MemKind::Device; });
-  return out;
-}
-template <class S>
-void zero(l0::CmdList& list, const S& buffers) {
-  template for (constexpr auto m : fields<S>())
-    if (const Buffer& b = buffers.[:m:]) list.fill(b->ptr(), 0, b->size());
-}
+using mqb::blocks::allocate, mqb::blocks::gpu_state::bytes, mqb::blocks::zero;
 
 // One expert's gate and up as s4 blocks (experts/prompt_int8_shared.cl): a 136-word tile a 16 columns and 64 k, then the outer scale.
 size_t s4_expert_bytes(const Part& part) {
@@ -127,20 +113,19 @@ StateLayout::StateLayout(const D& d, const Part& part, uint32_t cards) {
 }
 
 Shape shape_of(const CopyAsk& ask, uint32_t cards) {
-  if (ask.pass == PromptPass::L0Int8 && ask.kv != KvForm::Int8)
+  if (ask.pass == mqb::prefill::Pass::L0Int8 && ask.kv != KvForm::Int8)
     throw std::invalid_argument("Inkling 2 Mini: the int8 prompt pass runs on the int8 K/V cache");
   if (!ask.taps.layers.empty() && !std::ranges::equal(ask.taps.layers, kTapVisits))
     throw std::invalid_argument("Inkling 2 Mini: its lists leave the rows behind visits 5, 23, 41 and 48 for a drafter; "
                                 "this one reads others");
   const bool own = ask.drafter == mqb::speculation::kDSpark;
   const Lists lists = lists_of(ask, cards);
-  const auto pass = ask.pass == PromptPass::L0Int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0;
-  mqb::prefill::Cut cut = mqb::prefill::cut_of(kInkling2, cards, pass, ask.deterministic);
+  mqb::prefill::Cut cut = mqb::prefill::cut_of(kInkling2, cards, ask.pass, ask.deterministic);
   return {.requests = ask.requests, .max_len = ask.max_len, .pool_pages = ask.pool_pages,
           .lanes = cut.lanes,
           .prompt_rows = ask.chunk_rows, .kv8 = ask.kv == KvForm::Int8,
-          .int8_pass = ask.pass == PromptPass::L0Int8, .taps = own || !ask.taps.layers.empty(), .own_drafter = own,
-          .trees = lists.keep_tree != UINT32_MAX, .step_rows = most_rows(lists.rows), .cut = std::move(cut)};
+          .int8_pass = ask.pass == mqb::prefill::Pass::L0Int8, .taps = own || !ask.taps.layers.empty(), .own_drafter = own,
+          .trees = lists.keep_tree != UINT32_MAX, .step_rows = most_rows(lists.table.rows), .cut = std::move(cut)};
 }
 
 static mqb::speculation::TapRows tap_rows(const Shape& shape) {
@@ -174,6 +159,7 @@ bool trees_built(const Part& p, bool kv8) {
     for (const ExpertFpFormat f : {ExpertFpFormat::Nvfp4, ExpertFpFormat::Mxfp8}) of.push_back(kernels::experts::fp4_rows(m, f));
   }
   return mqb::blocks::RowMover::built() &&
+         std::ranges::all_of(kTreeRows, [&](uint32_t m) { return mqb::blocks::KernelSet::built(far_attention(p, m, kv8, true)); }) &&
          std::ranges::all_of(of, [](const std::string& name) { return mqb::blocks::KernelSet::built(name + kTreeForm); });
 }
 
@@ -225,10 +211,8 @@ FamilyCard::Memory Sizes::memory() const {
           .scratch = bytes(scratch) + lanes * bytes(prompt) + taps, .int8 = std::move(int8)};
 }
 
-std::string deep_attention(const Part& part, bool kv8) {
-  return (part.split() ? kernels::attention::tp_prompt_window(false) : kernels::attention::prompt_window(false)) +
-      (kv8 ? "_KV8" : "") +
-         "_PAIR_VERIFY_PAGED";
+std::string far_attention(const Part& part, uint32_t rows, bool kv8, bool tree) {
+  return kernels::attention::step_window_halves(rows <= kRows ? kRows : kStepRows, part.split(), kv8, tree);
 }
 
 Share::Share(l0::Context& c, const D& d, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const Shape& s, const Part& p)
@@ -303,10 +287,9 @@ mqb::blocks::Matrix Share::matrix(const std::string& name) const {
 }
 
 void Share::linear(const Into& into, const std::string& name, uint32_t rows, const void* input, void* output) {
-  using Rule = mqb::blocks::StepLinear::Rule;
   mqb::blocks::StepLinear linear{.w = matrix(name), .tiling = kernels::linear::bf16_tiling(tensor(name).N)};
   // The full visits' 64-column tap projections take the one-row kernel at every width, their K split.
-  if (linear.w.N == kernels::linear::kTapColumns) linear.rule = Rule::OneRow, linear.input_split = kernels::linear::kTapKSplit;
+  if (linear.w.N == kernels::linear::kTapColumns) linear.one_row = true, linear.input_split = kernels::linear::kTapKSplit;
   linear.record(kernels, into, rows, input, output);
 }
 

@@ -6,31 +6,29 @@
 #include <utility>
 
 #include "model/muse15/sizes.h"
+#include "model/settings.h"
+#include "mqb/berghain/lists.h"
 
 namespace model::muse {
 
 std::vector<ListRow> lists(uint32_t requests, const Built& built) {
-  std::vector<ListRow> t;
-  const auto step = [&](ListRole role, uint32_t rows, uint32_t variants, bool at_start, uint32_t least = 1) {
-    const ListRow row{.role = role, .rows = rows, .least = least, .most = std::min(requests, rows), .at_start = at_start,
-                      .variants = variants, .grouped = role == ListRole::Step || role == ListRole::Tree};
-    if (row.held_by(requests)) t.push_back(row);
-    return row.held_by(requests);
+  constexpr auto kAny = mqb::berghain::ListGroup::Of::Any;
+  std::vector<mqb::berghain::ListGroup> groups;
+  // A chain may take a list's every row, ids copied out of its own text among them; a tree has at most a Control's.
+  const auto add = [&](ListRole role, std::vector<uint32_t> rows, uint32_t variants, uint32_t least = 1) {
+    groups.push_back({.role = role, .of = kAny, .rows = std::move(rows), .run = role == ListRole::Tree ? kHalf : 0, .least = least,
+                      .variants = variants, .grouped_from = 1, .start_upto = 1});
   };
-  step(ListRole::Step, 1, 1, true);
-  for (const uint32_t rows : {2u, 4u, 8u, 16u}) step(ListRole::Step, rows, rows >= 4 ? 2 : 1, false);
-  if (built.rows32) step(ListRole::Step, kMostRows, 1, false, 2);   // one request's rows are at most a Control's
-  for (const uint32_t rows : {8u, kHalf, kMostRows}) {
-    // 32 rows run in halves, each with the kernels of 16
+  add(ListRole::Step, {1, 2}, 1);
+  add(ListRole::Step, {4, 8, kHalf}, 2);
+  if (built.rows32) add(ListRole::Step, {kMostRows}, 1, 2);   // for several requests
+  for (const uint32_t rows : {8u, kHalf, kMostRows}) {   // 32 rows run in halves, each with the kernels of 16
     if (!(rows == 8 ? built.tree8 : built.tree16) || (rows == kMostRows && !built.rows32)) continue;
-    if (!step(ListRole::Tree, rows, rows > kHalf ? 1 : 2, false, rows > kHalf ? 2 : 1)) continue;
-    t.back().run = std::min(rows, mqb::draft_tree::kMostRows);   // a request's tree
-    step(ListRole::Keep, rows, 1, false);
-    t.back().kept = ListRow::kAny;
+    add(ListRole::Tree, {rows}, rows > kHalf ? 1 : 2);
+    groups.push_back({.role = ListRole::Keep, .of = kAny, .rows = {rows}, .after = [rows](const ListRow& r, uint8_t) { return r.role == ListRole::Tree && r.rows == rows; }});
   }
-  // a row's best ids, for a sampler and a grammar
-  for (uint32_t rows = 1; rows <= most_rows(t); rows *= 2) step(ListRole::Best, rows, 1, false);
-  return t;
+  groups.push_back({.role = ListRole::Best, .of = kAny});   // for a sampler and a grammar
+  return mqb::berghain::list_table(groups, {.requests = requests, .a_card = kMuse15.requests_a_card, .step_rows = built.most}).rows;
 }
 
 bool has_trees(std::span<const ListRow> table) { return std::ranges::contains(table, ListRole::Tree, &ListRow::role); }

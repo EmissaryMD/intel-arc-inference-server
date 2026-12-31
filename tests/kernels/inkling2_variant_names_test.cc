@@ -65,6 +65,11 @@ int main() {
     want.insert(kernels::linear::gemv_i8w_variant(m, kernels::InklingDesc::hidden, kernels::linear::kTapColumns));
     if (m == 1) want.insert(kernels::linear::gemv_i8w_variant(m, kernels::InklingDesc::hidden,
         kernels::linear::kTapColumns) + "_KS");
+    if (m == 8)   // the full visits far into a chat, for up to 8 rows and up to 16
+      for (const unsigned rows : {8u, 16u})
+        for (const bool split : {false, true})
+          for (const bool kv8 : {false, true})
+            for (const bool tree : {false, true}) want.insert(kernels::attention::step_window_halves(rows, split, kv8, tree));
     if (m >= kernels::attention::kOneCardAttnRowSplitFrom)   // one card's decode rows over two work-groups, own lists and pages
       for (const std::string& v : {kernels::attention::step_window(m, true), kernels::attention::step_window(m, false),
           kernels::attention::step_window(m, false) + "_KV8"}) {
@@ -154,14 +159,6 @@ int main() {
       kernels::attention::kPrepRelative, kernels::drafter::kDraftGlobal, kernels::drafter::kDraftGlobalDpas,
           kernels::drafter::kDraftRecurrent}) want.emplace(n);
   want.insert(std::string(kernels::drafter::kDraftRecurrent) + "_SEQS");   // several requests' batched draft
-  for (const char* form : {"_PAIR_VERIFY", "_KV8_PAIR_VERIFY", "_PAIR_VERIFY_PAGED", "_KV8_PAIR_VERIFY_PAGED"})
-    want.insert(kernels::attention::prompt_window(false) + form);   // deep verify
-  for (const bool local : {true, false})   // a row step's attention, one card and tp
-    for (const char* form : {"_PAIR_ROWS", "_KV8_PAIR_ROWS"}) {
-      if (local && form[1] == 'K') continue;   // the rings stay bf16
-      want.insert(kernels::attention::prompt_window(local) + form);
-      want.insert(kernels::attention::tp_prompt_window(local) + form);
-    }
   CHECK(same("decode", want, kernels::sets::kInkling));
 
   // The prompt pass, one card and tp.

@@ -22,8 +22,9 @@ inline constexpr uint32_t kMostRows = 2 * kHalf;
 
 // What of the build decides the table: the same files for every card of a copy.
 struct Built {
-  bool rows32 = false;        // the linears' forms for 32 rows
+  bool rows32 = false;        // the linears take 32 rows at once; every other launch of a step is of 16 rows at most
   bool tree8 = false, tree16 = false;   // the kernels that read a row's keys by its path, and the mover of a kept path
+  uint32_t most = UINT32_MAX;   // the most rows of a step that what stands beside the model takes (CopyAsk::step_rows)
 };
 
 // The copy's lists. The first is the plain step (a prompt's head leaves its answers where that step's row lies).

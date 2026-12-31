@@ -72,10 +72,8 @@ size_t DecodeScratch::bytes() const { return gs::buffer_bytes<l0::Mem, DecodeScr
 PrefillScratch::PrefillScratch(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
                                uint32_t chunk_cap, uint32_t kv8_len)
     : max_len(max_len), kv8_len(kv8_len ? kv8_len : max_len), ctx_(&ctx), desc_(&desc), chunk_cap_(chunk_cap) {
-  // `ids` is the one Host allocation: the host writes C ids per chunk and the device gathers embeddings from them.
   // Nothing is zero-filled: no prefill kernel reads scratch it has not first written.
-  gs::allocate<l0::Mem>(ctx, *this, sizes(max_len, desc, chunk_cap),
-                        [](std::string_view name) { return name == "ids" ? l0::MemKind::Host : l0::MemKind::Device; });
+  gs::allocate<l0::Mem>(ctx, *this, sizes(max_len, desc, chunk_cap), [](std::string_view) { return l0::MemKind::Device; });
 }
 
 size_t PrefillScratch::bytes() const { return gs::buffer_bytes<l0::Mem, PrefillScratchSizes>(*this); }

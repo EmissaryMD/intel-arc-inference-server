@@ -96,7 +96,6 @@ struct PrefillScratch : PrefillScratchDims {
   PrefillScratch(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, uint32_t chunk_cap,
                  uint32_t kv8_len = 0);
 
-  l0::Mem ids;          // uint32 [kC], Host  - embedding_prompt's input
   l0::Mem resid;        // bf16 [kC][5120]
   l0::Mem x;            // bf16 [kC][max(intermediate, 2 x hidden)]  (the dense hybrid 17408)
   l0::Mem partials;     // fp32 [kC][max int4 N]    (R1: one S = 1 rectangle; the dense hybrid 34816)

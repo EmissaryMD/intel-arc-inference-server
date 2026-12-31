@@ -264,10 +264,11 @@ def find_snapshot(repo_id: str, need: tuple[str, ...] = ("config.json",)) -> str
 
 def _weight_map(snapshot: str) -> dict[str, str]:
     """tensor name -> shard file, from the index or the single model.safetensors."""
-    idx = os.path.join(snapshot, "model.safetensors.index.json")
-    if os.path.isfile(idx):
-        with open(idx) as f:
-            return {k: os.path.join(snapshot, v) for k, v in json.load(f)["weight_map"].items()}
+    for name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):   # the second: Mistral's own releases
+        idx = os.path.join(snapshot, name)
+        if os.path.isfile(idx):
+            with open(idx) as f:
+                return {k: os.path.join(snapshot, v) for k, v in json.load(f)["weight_map"].items()}
     from safetensors import safe_open
     one = os.path.join(snapshot, "model.safetensors")
     with safe_open(one, "pt") as f:

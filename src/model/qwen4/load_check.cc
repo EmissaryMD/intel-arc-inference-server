@@ -21,6 +21,7 @@
 #include "l0/module.h"
 #include "model/qwen4/sizes.h"
 #include "mqb/blocks/kernel_set.h"
+#include "mqb/fiber/ubers_meer_fiber.h"
 
 namespace model::qwen4 {
 namespace {
@@ -108,7 +109,8 @@ void check_load(l0::Context& ctx, const Q4LoadedModel& m, uint32_t rank) {
 
 void check_built(const Model& m, const Q4LoadedModel& loaded, uint32_t rank) {
   const Qwen4ExpDesc& one = loaded.desc;
-  const bool split = m.cards > 1, head = m.head && rank + 1 == m.cards, bf16_scales = loaded.ple.scale == Q4PleScale::Bf16;
+  const bool split = m.cards > 1, head = m.head && rank == mqb::fiber::UbersMeerFiber::drafter_card(m.cards),
+             bf16_scales = loaded.ple.scale == Q4PleScale::Bf16;
   const bool table = loaded.parts[rank].layers[0].expert_row != nullptr;
   const Qwen4ExpDesc card = split ? q4_tp_card(one, rank) : one;
   const kernels::ShapeSet& sh = kernels::shapes(one);

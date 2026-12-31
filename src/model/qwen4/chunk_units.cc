@@ -87,7 +87,7 @@ std::vector<mqb::prefill::Unit> unit_facts(const Qwen4ExpDesc& one, const ChunkS
       }
       if (u.part == Part::First) f.keeps = mixer ? kMixerRows : kExpertRows;
     }
-    if (c.ahead && !mixer && u.part != Part::Residual) f.ahead = l + 1;
+    if (!mixer && u.part != Part::Residual) f.ahead = l + 1;
     if (u.part == Part::Rest || whole) {
       if (qsa) {   // a row reads the keys it sees, as many as the selection leaves at most, at a twelfth of a product's rate
         const uint64_t keys = std::min<uint64_t>(c.pos + C, one.max_visible());

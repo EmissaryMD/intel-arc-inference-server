@@ -31,8 +31,8 @@
 //   E  the rounds have a list, with its time, for a row of each of 2 requests to all, wherever they stand (held with
 //      --free, else said), and each number of requests steps in it. Every verify list the copy has, with the fewest and
 //      the most requests it takes, at different depths: each row's logits are the one-row step's bit for bit, its ids too
-//      where no row is read, and the rows kept go on right. A row's best ids as a sampler reads them are the whole row's,
-//      best first, with its logits
+//      where no request reads its rows or only some do, and the rows kept go on right. A row's best ids as a sampler
+//      reads them are the whole row's, best first, with its logits
 //   K  behind each list of one request's own rows that kept any number of them, the next rows have the same logits whatever
 //      ids the others held
 //   F  the card memory the copy took is what its plan names
@@ -173,7 +173,9 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
       if (f.one_request && !t.cards().in_order(0)) continue;
       if (f.whole && f.run != 0 && f.run * m < f.rows) continue;   // too few requests to fill it
       first = f.one_request || first + m > R ? 0 : first;
-      for (const bool read : {true, false}) {
+      for (const uint32_t pass : {0u, 1u, 2u}) {   // every request reads its rows, none, or the first half of them
+        if (pass == 2 && m == 1) continue;
+        const uint32_t readers = pass == 0 ? m : pass == 1 ? 0 : m / 2;
         std::vector<Ids> ids(m);
         std::vector<std::vector<uint8_t>> parent(m);
         std::vector<mqb::berghain::Run> runs;
@@ -197,7 +199,7 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
           asked.push_back(q);
         }
         const std::span<const uint32_t> got =
-            t.cards().verify(l, runs, read ? std::span<const uint32_t>(asked) : std::span<const uint32_t>{});
+            t.cards().verify(l, runs, std::span<const uint32_t>(asked).first(readers));
         const Ids next(got.begin(), got.end());
         std::vector<mqb::berghain::Keep> keeps;
         std::vector<std::array<uint8_t, 1>> path(m);
@@ -208,7 +210,7 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
             if (wide && k == 1) continue;
             const uint32_t depth = at[q] + k - (wide && k > 1 ? 1 : 0);
             bool same = next[index] == text[depth + 1];
-            if (read && depth < rows.size()) {
+            if (i < readers && depth < rows.size()) {
               const mqb::berghain::Row best = t.cards().row(index);
               const Ids top(best.ids.begin(), best.ids.end());
               const std::vector<float> at_top(best.logits.begin(), best.logits.end());
@@ -224,7 +226,7 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
             if (same) continue;
             if (wrong++ == 0)
               std::printf("  request %u of %u, row %u of %u at position %u: id %u, the step's %u%s\n", i, m, k, n,
-                          chat.pos + depth, next[index], text[depth + 1], read ? "" : " (no row read)");
+                          chat.pos + depth, next[index], text[depth + 1], i < readers ? "" : readers ? " (read for others)" : " (no row read)");
           }
           const uint32_t kept = n > 1 ? 1 : 0;   // a right row behind the pending id's
           path[i] = {uint8_t(wide ? 2 : 1)};

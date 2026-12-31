@@ -21,7 +21,7 @@
   // attention reads its input.
   "drafters": [
     { "kind": "dflash2", "hidden": 2048, "heads": [16, 2, 128], "inter": 6144, "taps": [19, 23, 27, 31, 35], "block": 8,
-      "window": 2048, "causal": true, "vocab": 248320, "mask": 248077,
+      "linear_inputs": null, "window": 2048, "causal": true, "vocab": 248320, "mask": 248077, "automatic": true,
       // the checkpoints to download, the preferred first
       "repos": ["urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound",
                 "incoai/Qwen4-35B-A3B-DFlash2"],
@@ -36,14 +36,27 @@
   // copy_from_rows: from so many prompt rows on the missing experts are copied to the card ahead of their layers
   // (one card: a chunk's own; two: the chunks in flight together); below, the card reads them in host memory, as
   // the rows route to only part of a layer's experts (57 % at 43 rows) and the copy takes all of them.
+  // copy_from_chunks: ... and from so many chunks in flight together: one by itself would pay the copy alone. Not
+  // measured. pieces_from_rows: from so many rows of a chunk on, and where the cards split its rows, the copies run in
+  // pieces between the crossings, which share the copy engine; below, beside them. Not measured.
   // copy_piece_mb: the MiB copied between two crossings of the cards, a quarter of a layer's 93 MB.
   "experts": { "lend": ["prompt", "requests", "pool"], "ahead": 2, "host": "gpu",
-               "copy_from_rows": 1280, "copy_piece_mb": 24 },
+               "copy_from_rows": 1280, "copy_from_chunks": 2, "pieces_from_rows": 8192, "copy_piece_mb": 24 },
 
   // The n-gram table read from the drive (--n-gram-location ssd). reader_threads: reads in flight; a PCIe 3 x4
   // drive reads 4 KiB at random about 700k/s at 64, 830k/s at 128 (the link's 3.4 GB/s). cache_rows: the rows kept
-  // in host memory, 160 MB; more hold few further hits.
-  "ngram": { "reader_threads": 128, "cache_rows": 1048576 },
+  // in host memory, 160 MB; more hold few further hits. ahead_drafter_cards: the most cards on which the next step's first
+  // row is read ahead beside the drafting head. On two cards, reads from the drive beside the head's crossings had a card
+  // read a chunk's flag before the chunk.
+  "ngram": { "reader_threads": 128, "cache_rows": 1048576, "ahead_drafter_cards": 1 },
+  // A step's attention has one form at every position.
+  "far_steps": null,
+  // The head is read whole: at Qwen3.8-Flash-Next's size, which is this one's, 64 candidates miss some of the best ids.
+  "short_head": null,
+
+  // The activations the linears of a step read, where the model was trained on quantised ones: its checkpoint quantises the
+  // weights alone, as those of its drafters do.
+  "linear_inputs": null,
 
   "memory": {
     // The weights' card memory with the driver's compression (true) or without.
@@ -77,7 +90,17 @@
     // The rows of one call of the delta net; the same bits at any number.
     "recurrent_call_rows": { "1": { "rows": 512, "source": { "basis": "estimate" } },
                              "2": { "rows": 1024, "source": { "basis": "estimate" } } },
+    // Its sparse attention selects blocks (selection), not positions.
+    "choice_rows": null, "choice_tops": null,
+    // Its experts' form has one way to its rows.
+    "laid_rows": null,
+    // Its delta net takes rows in pieces of its own, counted from a part's first row.
+    "delta_blocks": null,
     "int8_bf16_rows": null,
+    // The routed experts' kernels hold the activation, and the dense layers' gate || up product ends in it.
+    "activation_in_product": { "1": { "l0": true, "l0_int8": true, "source": { "basis": "estimate" } },
+                               "2": { "l0": true, "l0_int8": true, "source": { "basis": "estimate" } } },
+    "sum_in_product": null,
 
     // The gated residuals of a chunk (the fold of the streams, its norm, the down and the up-mix), each card over its
     // run of the rows.
@@ -114,7 +137,7 @@
              "wide_l0_int8": { "rows": [{ "from": 0, "rows": 4096 }, { "from": 32768, "rows": 16384 }],
                                "wider": [{ "rows": 4096, "over": 2048, "from_pool": true, "step_pct": 1 },
                                          { "rows": 8192, "over": 4096, "next": true, "held": true, "step_pct": 1 }] },
-             "joined": false, "runs": 8, "block": 2048, "grid": 64,
+             "joined": false, "by_position": false, "runs": 8, "block": 2048, "grid": 64,
              "l0": { "multiple": 64, "tail": 1, "margin": 8 },
              "l0_int8": { "multiple": 64, "tail": 1, "margin": 8 },
              "source": { "basis": "estimate" } },
@@ -125,7 +148,7 @@
              "wider": [{ "rows": 4096, "over": 2048, "from_pool": true },
                        { "rows": 8192, "over": 2048, "most_len": 98304 },
                        { "rows": 16384, "over": 8192, "whole": true, "held": true, "step_pct": 1 }],
-             "joined": false, "even": 2048, "even_from": 32768, "runs": 16, "block": 2048, "grid": 64,
+             "joined": false, "by_position": false, "even": 2048, "even_from": 32768, "runs": 16, "block": 2048, "grid": 64,
              "l0": { "multiple": 64, "tail": 1, "margin": 8 },
              "l0_int8": { "multiple": 64, "tail": 1, "margin": 8 },
              "source": { "basis": "estimate" } }
@@ -260,5 +283,6 @@
 
   // The presence penalty of a sampled request that names none, against loops, with thinking off and on; `card`: the
   // values are the model card's.
-  "sampling": { "presence": { "thinking_off": 1.5, "thinking_on": 0, "card": true } }
+  // release: null, the checkpoint's generation_config.json says what ends an answer and what samples one.
+  "sampling": { "release": null, "presence": { "thinking_off": 1.5, "thinking_on": 0, "card": true } }
 }

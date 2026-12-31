@@ -20,7 +20,7 @@ namespace model::qwen4 {
 namespace {
 using namespace std::string_view_literals;
 
-constexpr std::array kPasses{PromptPass::L0, PromptPass::L0Int8};
+constexpr std::array kPasses{mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8};
 constexpr std::array kForms{KvForm::Bf16, KvForm::Int8};
 constexpr std::array kOptions{"host-experts"sv, "n-gram-location"sv};
 
@@ -110,10 +110,7 @@ class Family final : public ModelFamily {
   // A card's bytes for its share: the least it takes and what the start has beside that.
   static std::array<size_t, kQ4TpCards> room_of(const Model& m, std::span<const size_t> spare) {
     std::array<size_t, kQ4TpCards> bytes{};
-    for (uint32_t r = 0; r < spare.size(); ++r) {
-      const FamilyCard::Memory a = least(m, r);
-      bytes[r] = a.weights + a.kv + a.state + a.scratch + spare[r];
-    }
+    for (uint32_t r = 0; r < spare.size(); ++r) bytes[r] = least(m, r).on_card() + spare[r];
     return bytes;
   }
   const Qwen4ExpDesc& desc_;

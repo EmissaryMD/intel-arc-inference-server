@@ -12,6 +12,7 @@
 #include "model/qwen_vision/media.h"
 #include "model/qwen38/tensors.h"
 #include "mqb/loader/load.h"
+#include "mqb/loader/once.h"
 #include "mqb/speculation/planned_taps.h"
 #include "mqb/speculation/speculation_engine.h"
 
@@ -20,7 +21,7 @@ namespace model::q38 {
 const Family kFamily;
 
 const FamilyInfo& Family::info() const {
-  static constexpr std::array kPasses{PromptPass::L0, PromptPass::L0Int8};
+  static constexpr std::array kPasses{mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8};
   static constexpr std::array kInt8Products{Int8Products{.products = kInt8Linears}};
   static constexpr std::array kKvForms{KvForm::Bf16, KvForm::Int8};
   static const FamilyInfo info{.name = kQwen38.name,
@@ -51,7 +52,7 @@ static std::pair<Shape, Lists> shape_of(const CopyAsk& ask, uint32_t rank, uint3
   s.rank = rank, s.cards = cards;
   s.requests = ask.requests, s.max_len = ask.max_len, s.pool_pages = ask.pool_pages, s.pages = pages_of(ask.requests);
   s.kv = ask.kv == KvForm::Int8 ? mqb::mnemosyne::KvCache::Int8 : mqb::mnemosyne::KvCache::Bf16;
-  s.pass = ask.pass == PromptPass::L0Int8 ? mqb::prefill::PrefillBackend::L0Int8 : mqb::prefill::PrefillBackend::L0;
+  s.pass = ask.pass;
   s.chunk_rows = model::q38::PrefillScratchDims::rows(ask.chunk_rows);
   // on several cards every list rounds alike, asked or not: about 2 % of the decode speed, and a request's words do not
   // depend on the requests beside it
@@ -64,7 +65,7 @@ static std::pair<Shape, Lists> shape_of(const CopyAsk& ask, uint32_t rank, uint3
     s.taps.assign(ask.taps.layers.begin(), ask.taps.layers.end());
     s.window = ask.taps.window;
   }
-  Lists lists = lists_for(s, ask.draft_most, holds_coarse(s));
+  Lists lists = lists_for(s, ask, holds_coarse(s));
   s.scratch_rows = lists.scratch_rows, s.shared_rows = lists.shared_rows();
   return {std::move(s), std::move(lists)};
 }
@@ -88,8 +89,12 @@ static mqb::loader::Table table_of(Weights& w, const Shape& s, std::shared_ptr<c
 
 FamilyCard::Memory Family::plan(const CheckpointFacts& checkpoint, const CopyAsk& ask, uint32_t rank, uint32_t cards) const {
   const auto [shape, lists] = shape_of(ask, rank, cards);
-  Weights w;
-  return memory_of(shape, lists, table_of(w, shape, files_of(checkpoint)).bytes(mqb::loader::Place::Card));
+  const size_t weights = mqb::loader::once(files_of(checkpoint),
+      [](const auto& files, const ModelDesc* whole, uint32_t max_len, bool step_head, bool coarse, uint32_t rank, uint32_t cards) {
+        Weights w;
+        return table_of(w, *whole, max_len, step_head, coarse, {rank, cards}, files).bytes(mqb::loader::Place::Card);
+      }, shape.whole, shape.max_len, shape.step_head, holds_coarse(shape), rank, cards);
+  return memory_of(shape, lists, weights);
 }
 
 std::unique_ptr<mqb::media_tower::Units> Family::media(const mqb::media_tower::Ask& ask) const { return qwen_vision::media_units(ask, *kQwen38.media.image); }

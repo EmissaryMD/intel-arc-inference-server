@@ -262,16 +262,17 @@ def save_dump(path: str, name: str, ids, n_prompt: int, tap_from: int, res: dict
 
 def load_dump(path: str) -> dict:
     """A dump as {'name', 'n_prompt', 'n', 'tap_from', 'layers', 'ids', 'greedy', 'taps': {i: ...},
-    'top_ids', 'top_logits', 'lse', 'meta'}; greedy etc. cover positions tap_from..n-1."""
+    'top_ids', 'top_logits', 'lse', 'meta'}; greedy etc. cover positions tap_from..n-1, and a dump of the rows alone
+    has none of them."""
     from safetensors import safe_open
     with safe_open(path, framework="pt", device="cpu") as f:
         md = f.metadata()
         t = {k: f.get_tensor(k) for k in f.keys()}
     layers = [int(i) for i in md["layers"].split(",")]
+    target = {k: t[k] if t[k].is_floating_point() else t[k].long() for k in ("greedy", "top_ids", "top_logits", "lse") if k in t}
     return {"name": md["name"], "n_prompt": int(md["n_prompt"]), "n": int(md["n"]),
             "tap_from": int(md["tap_from"]), "layers": layers, "ids": t["ids"].long(),
-            "greedy": t["greedy"].long(), "taps": {i: t[f"tap.L{i}"] for i in layers},
-            "top_ids": t["top_ids"].long(), "top_logits": t["top_logits"], "lse": t["lse"], "meta": md}
+            "taps": {i: t[f"tap.L{i}"] for i in layers}, **target, "meta": md}
 
 
 def dump_header(path: str) -> dict:

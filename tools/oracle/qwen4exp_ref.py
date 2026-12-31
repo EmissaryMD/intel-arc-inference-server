@@ -435,10 +435,11 @@ def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16, device=Non
 def _dequant_bits(ck: "Ckpt", base: str, bits: int, dtype=torch.bfloat16, device=None) -> torch.Tensor:
     """Any-width GPTQ bit stream: qweight I32 [K*bits/32][N] -> W [N][K] = (q - 2^(bits-1)) x scale (qzeros the
     symmetric constant, checked like _dequant's). bits 3 packs ten-and-two-thirds codes a word across three-word
-    runs. fp32 on `device` keeps the product exact; any other dtype dequantises in fp32 and casts once."""
-    qw, sc = ck.get(base + ".qweight"), ck.get(base + ".scales")
+    runs. The words are moved to `device` and unpacked there, in whole numbers and one exact fp32 product, so every device
+    computes the same weight; any other dtype dequantises in fp32 and casts once."""
+    qw, sc = to_device(ck.get(base + ".qweight"), device), to_device(ck.get(base + ".scales"), device)
     K = qw.shape[0] * 32 // bits
-    bitpos = torch.arange(K) * bits
+    bitpos = torch.arange(K, device=qw.device) * bits
     word, off = bitpos // 32, bitpos % 32
     w = qw.to(torch.int64) & 0xFFFFFFFF
     v = w[word] >> off.unsqueeze(1)
@@ -448,8 +449,7 @@ def _dequant_bits(ck: "Ckpt", base: str, bits: int, dtype=torch.bfloat16, device
         v = torch.where(spill.unsqueeze(1), v | nxt, v)
     q = (v & ((1 << bits) - 1)).float() - (1 << (bits - 1))
     g = K // sc.shape[0]
-    out = (q.view(sc.shape[0], g, -1) * sc.float().unsqueeze(1)).flatten(0, 1).t().contiguous()
-    return out.to(device) if device is not None else out
+    return (q.view(sc.shape[0], g, -1) * sc.float().unsqueeze(1)).flatten(0, 1).t().contiguous()
 
 
 def hadamard(n: int) -> torch.Tensor:
@@ -768,7 +768,8 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
     scores, then the unfinished block's tokens. Optional per-instance attributes:
     `_q4_rec(layer_idx, pos, blocks, gap, scores)` records each row (scores: the fp32 block scores [n] of a row
     past the cut, else None); `_q4_force` (int32 [q][W] token lists)
-    replaces the selection (the MTP head's skip_topk); `_q4_last` receives this call's token lists."""
+    replaces the selection (the MTP head's skip_topk); `_q4_last` receives this call's token lists;
+    `_q4_rule` (the module qsa_int4) scores and chooses the blocks as the engine does, a key then being its packed form."""
     m = mq()
     B, q_len, _ = hidden_states.shape
     if B != 1:
@@ -779,8 +780,12 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
     qk = self.index_qk_proj(hidden_states)
     q, token_k = torch.split(qk, [self.index_n_heads * D, self.index_kv_heads * D], dim=-1)
     q, raw_keys = q.reshape(B, q_len, -1, D), token_k.reshape(B, q_len, -1, D).squeeze(2)
-    q = self.q_layernorm(q)
-    q = m.apply_rotary_pos_emb(q, cos=cur_cos, sin=cur_sin, unsqueeze_dim=2)
+    rule = getattr(self, "_q4_rule", None)
+    if rule is not None:
+        q = rule.queries(q[0], self.q_layernorm.weight, cur_cos[0], cur_sin[0])[None]
+    else:
+        q = self.q_layernorm(q)
+        q = m.apply_rotary_pos_emb(q, cos=cur_cos, sin=cur_sin, unsqueeze_dim=2)
     store = cache.layers[self.layer_idx] if cache is not None else types.SimpleNamespace()
     prev = getattr(store, "_q4_raw", None)
     if prev is not None:   # a block's RoPE is at its first position, which may be an earlier call's
@@ -799,8 +804,8 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
     n_max = kv // C
     if n_max > have:
         starts = torch.arange(have, n_max, device=full_cos.device) * C
-        new = block_keys(self, raw_keys[0, have * C:n_max * C], full_cos[0].index_select(0, starts),
-                         full_sin[0].index_select(0, starts))
+        raw, at = raw_keys[0, have * C:n_max * C], (full_cos[0].index_select(0, starts), full_sin[0].index_select(0, starts))
+        new = block_keys(self, raw, *at) if rule is None else rule.block_keys(raw, C, self.k_layernorm.weight, *at)
         blocks = new if blocks is None else torch.cat([blocks, new], 0)
         store._q4_blocks = blocks
     W = self.token_budget + C - 1
@@ -816,9 +821,13 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
             selected[0, r, :] = row
             continue
         if n > 0:
-            scores = torch.matmul(q[0, r].float(), blocks[:n].float().transpose(-1, -2)).transpose(-1, -2)
-            scores = torch.relu(scores).sum(dim=-1) / math.sqrt(D)
-            sel = scores.topk(min(top, n), dim=0).indices
+            if rule is not None:
+                scores = rule.scores(q[0, r], blocks[:n])
+                sel = rule.top(scores, min(top, n))
+            else:
+                scores = torch.matmul(q[0, r].float(), blocks[:n].float().transpose(-1, -2)).transpose(-1, -2)
+                scores = torch.relu(scores).sum(dim=-1) / math.sqrt(D)
+                sel = scores.topk(min(top, n), dim=0).indices
             toks = torch.arange(n * C, device=dev).view(n, C).index_select(0, sel).flatten()
         else:
             sel = None
@@ -1544,6 +1553,8 @@ def cmd_forced(a) -> None:
     require_cacheable(tc)
     if (a.lm_head == "int8" or a.hc == "int8") and dtype != torch.float32:
         die("--lm-head int8 / --hc int8 are quantisation-aware fp32 judges: use --dtype fp32")
+    if a.selection == "int4" and dtype != torch.float32:
+        die("--selection int4 is the engine's rule in an fp32 judge: use --dtype fp32")
     jobs = []
     for pf_ in sorted(f for f in os.listdir(a.dir) if f.endswith(".prompt.ids")):
         k = pf_[: -len(".prompt.ids")]
@@ -1573,6 +1584,12 @@ def cmd_forced(a) -> None:
         print(f"bf16 from the original: {' '.join(a.bf16)}")
     model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev,
                                      bf16_from=a.bf16_from, bf16_groups=groups, hc8=a.hc == "int8")
+    if a.selection == "int4":
+        rule, n = _load("qsa_int4"), 0
+        for mod in model.modules():
+            if isinstance(mod, Q("TextQSAIndexer")):
+                mod._q4_rule, n = rule, n + 1
+        print(f"the blocks of {n} sparse attentions chosen by the engine's int4 scores")
     if a.attn_rows:
         mq().eager_attention_forward = attention_in_row_groups(a.attn_rows)
     if a.lm_head == "int8":
@@ -1649,7 +1666,7 @@ def cmd_forced(a) -> None:
                 "n_prompt": str(T[k]), "gen": str(g), "layers": str(tc.num_hidden_layers), "chunk": str(c),
                 "ple": ple.kind, "force": os.path.abspath(os.path.join(a.dir, f"{k}.force.ids")),
                 "continuation": "teacher-forced in the prompt pass (qwen4exp_ref.py forced)",
-                "bf16": " ".join(a.bf16),
+                "bf16": " ".join(a.bf16), "selection": a.selection,
                 "dtype": a.dtype, "state_format": "", "lm_head": a.lm_head, "vocab_used": str(tc.vocab_size),
                 "route_replay": "", "route_rejects": "0", "route_row0": str(((T[k] - 1) // (c or n_rows)) * (c or n_rows)),
                 "act_row0": str(T[k]), "logits_row0": str(T[k] - 1), "qsa_row0": str(QSA_DENSE_ROWS),
@@ -2269,6 +2286,9 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--bf16-from", help="the bf16 original snapshot for --bf16")
     fo.add_argument("--attn-rows", type=int, default=0,
                     help="the QSA layers' eager attention this many query rows at a time (0: the whole chunk)")
+    fo.add_argument("--selection", choices=["fp32", "int4"], default="fp32",
+                    help="which blocks a sparse attention's row reads: by the reference's scores, or by the engine's, int4 x "
+                         "int4 after a Hadamard (qsa_int4.py), everything else in fp32")
     fo.add_argument("--no-scores", action="store_true",
                     help="no qsa.score / route.top rows: their host copy grows with the square of the context (~86 GB at 131k, 44 GB at 55k)")
     im = sub.add_parser("image")

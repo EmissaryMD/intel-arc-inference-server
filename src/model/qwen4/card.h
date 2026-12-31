@@ -25,6 +25,7 @@
 #include "mqb/blocks/path_mover.h"
 #include "mqb/blocks/top_logits.h"
 #include "mqb/experts/experts.h"
+#include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/speculation/chat_pieces.h"
 
 namespace model::qwen4 {
@@ -88,14 +89,10 @@ class Card final : public FamilyCard {
 
   void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot,
                     std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                 std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) override;
+  std::vector<mqb::speculation::CardRows> kv_tensors() const override;
   void saved(uint32_t request, uint32_t pos, std::span<uint8_t> image) override;
   void restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image) override;
-  uint32_t kv_behind() const override { return model().head ? 1 : 0; }
   size_t state_bytes() const override;
-  size_t kv_row_bytes() const override;
   uint64_t kv_key() const override;
   void placed(uint32_t request, uint32_t pos, uint32_t pending) override;
   void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override;
@@ -143,7 +140,7 @@ class Card final : public FamilyCard {
   const Qwen4ExpDesc& one() const { return copy_->loaded.desc; }
   const Qwen4ExpDesc& desc() const { return desc_; }                      // the card's halves
   Q4DevicePart& part() { return copy_->loaded.parts[rank()]; }
-  bool has_head() const { return model().head && rank() + 1 == cards(); }   // the MTP head lies here
+  bool has_head() const { return model().head && rank() == mqb::fiber::UbersMeerFiber::drafter_card(cards()); }   // the MTP head lies here
   bool has_taps() const { return model().taps && rank() == 0; }
   Request& request(uint32_t r) { return *requests_.at(r); }
   const Request& request(uint32_t r) const { return *requests_.at(r); }
@@ -166,7 +163,6 @@ class Card final : public FamilyCard {
   const l0::Mem* tree_states() const { return tree_states_ ? &*tree_states_ : nullptr; }
 
  private:
-  std::vector<mqb::speculation::CardRows> kv_tensors() const;
   // A row stage: the buffers and the Control of the launches that run once over every row of several requests.
   struct Stage {
     Stage(l0::Context& ctx, const Qwen4ExpDesc& card, const Qwen4ExpDesc& one, uint32_t max_len, uint32_t rows, bool head);

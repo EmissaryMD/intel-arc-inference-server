@@ -9,6 +9,7 @@
 
 #include "common/enum_reflect.h"
 #include "common/word_sum.h"
+#include "mqb/loader/encodings/gptq.h"
 #include "mqb/loader/forms/int8_rows.h"
 
 namespace mqb::loader {
@@ -76,8 +77,18 @@ std::string Fill::key() const {
 }
 
 Table::Table(std::shared_ptr<const Checkpoint> checkpoint, Share share) : checkpoint_(std::move(checkpoint)), share_(share) {
-  if (checkpoint_)
-    for (const auto& [name, t] : checkpoint_->files().tensors()) names_.emplace(name, std::pair(name, &t));
+  if (!checkpoint_) return;
+  bool int4 = false;
+  for (const auto& [name, t] : checkpoint_->files().tensors()) {
+    names_.emplace(name, std::pair(name, &t));
+    int4 |= name.ends_with(".qweight");
+  }
+  try {
+    hadamard_ = input_hadamard(checkpoint_->config());
+  } catch (const std::runtime_error& e) {
+    refuse(e.what());
+  }
+  if (hadamard_ != 0 && !int4) refuse("names a rotation of its int4 weights' inputs (quantization_config.input_rotation) and holds none");
 }
 
 void Table::refuse(const std::string& what) const { throw std::runtime_error(checkpoint_->dir() + ": " + what); }
@@ -323,6 +334,15 @@ void Table::put(Ask a) {
   if (f.K % k_step != 0 || f.k0 % k_step != 0 || f.N() % f.packer->n_step != 0)
     refuse(std::format("{}: a card's part of {} inputs and {} outputs is no whole unit of {}", f.name, f.K, f.N(),
                        common::enum_name(way->out)));
+  if (f.way.in == Encoding::Gptq && f.way.hadamard && hadamard_ == 0)
+    refuse(f.name + " is int4, and quantization_config.input_rotation does not say how the rows in front of it are turned; without "
+                    "that entry its answers would be wrong, so the checkpoint is not read");
+  if (f.way.in == Encoding::Gptq && hadamard_ != 0) {
+    if (!f.way.hadamard) refuse(f.name + " is stored for turned rows (quantization_config.input_rotation), and this model reads them as they are");
+    if (f.K % hadamard_ != 0 || f.k0 % hadamard_ != 0)
+      refuse(std::format("{}: a card's part of {} inputs is no whole blocks of the rotation's {}", f.name, f.K, hadamard_));
+    f.hadamard = hadamard_;
+  }
   f.bytes = f.packer->bytes(f.way, f.K, f.N(), f.parts[0].shape.elem);
   place(f, a);
   fills_.push_back(std::move(f));
@@ -341,6 +361,7 @@ void Table::place(Fill& f, const Ask& a) {
     s.way = f.way;
     s.K = f.K;
     s.N = f.N();
+    s.hadamard = f.hadamard;
     s.place = a.place;
     for (size_t p = 0; p < 3; ++p) s.plane[p].bytes = f.bytes[p] * f.on_card.size();
   } else {

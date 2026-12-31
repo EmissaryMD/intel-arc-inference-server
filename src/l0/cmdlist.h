@@ -59,9 +59,6 @@ class CmdList {
   // is signalled. `e` is a l0::SyncEvent's handle (an event in a pool both devices see).
   void barrier_signal(ze_event_handle_t e);
   void wait_event(ze_event_handle_t e);
-  // resets `e` in list order (zeCommandListAppendEventReset) - an event the host signals and this
-  // list waits on is reset by the list itself before the step that hands off to the host.
-  void reset_event(ze_event_handle_t e);
   // regular_grouped(): the commands `fn` appends depend on none of each other, only on the commands before. In an in-order
   // list it only calls `fn`.
   template <class F>
@@ -77,6 +74,10 @@ class CmdList {
   void close_group() { in_group_ = false; }
   // Ahead of a command its caller appends to handle() itself: it keeps the list's order as the functions here do.
   void before() { order(); }
+  // Its commands may wait for another list's that are not recorded yet (the prompt lists of cards that share a model):
+  // whoever records it never waits on the host for what it holds so far.
+  void crossed(bool on) { crossed_ = on; }
+  bool crossed() const { return crossed_; }
   void close();
   void host_synchronize();
   // An immediate list's wait with a bound: true once every appended command completed, false when `timeout_ns`
@@ -100,6 +101,7 @@ class CmdList {
   bool immediate_;
   bool grouped_ = false;
   bool in_group_ = false;
+  bool crossed_ = false;
   bool pending_ = false;   // a command (or the list's start) since the last barrier
   Launches* launches_ = nullptr;   // a profile's
 };

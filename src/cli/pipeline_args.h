@@ -24,7 +24,7 @@
 #include "cli/pcie_link.h"
 
 #include "mqb/mnemosyne/kv_form.h"
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 
 namespace cli {
 

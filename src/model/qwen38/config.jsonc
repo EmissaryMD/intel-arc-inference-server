@@ -20,16 +20,26 @@
   // The drafters with a checkpoint of their own: what theirs must say, field by field.
   "drafters": [
     { "kind": "dflash2", "hidden": 5120, "heads": [32, 8, 128], "inter": 17408, "taps": [5, 19, 33, 47, 61], "block": 8,
-      "window": 2048, "vocab": 248320, "mask": 248070,
+      "linear_inputs": null, "window": 2048, "vocab": 248320, "mask": 248070, "automatic": true,
       // the checkpoints to download, the preferred first
       "repos": ["urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound",
                 "z-lab/Qwen3.8-27B-DFlash2"] },
     { "kind": "dspine", "hidden": 5120, "heads": [32, 8, 128], "inter": 17408, "taps": [1, 16, 31, 46, 61], "block": 16,
-      "window": 8192, "causal": true, "vocab": 248320, "mask": 248070, "rank": 512, "code": 1024 }
+      "linear_inputs": null, "window": 8192, "causal": true, "vocab": 248320, "mask": 248070, "rank": 512, "code": 1024, "automatic": true }
   ],
 
   "experts": null,
   "ngram": null,
+  // A step's attention has one form at every position.
+  "far_steps": null,
+
+  // On one card an id whose row no request reads comes from the head's 2-bit copy and its 64 candidates, alone and beside
+  // other requests. Two cards hold no such copy: each has half of the head to read.
+  "short_head": { "1": { "several": true, "source": { "basis": "estimate" } } },
+
+  // The activations the linears of a step read, where the model was trained on quantised ones: its checkpoint quantises the
+  // weights alone, as those of its drafters do.
+  "linear_inputs": null,
 
   "memory": {
     // The weights' card memory with the driver's compression (true) or without.
@@ -50,19 +60,29 @@
               "copies": "of 6,504 ids copied from a file into tool calls it got 1 wrong, the first space of a copy",
               "cache": { "form": "int8", "reason": "its attention multiplies the int8 keys and values" } },
 
-    "direct_rows": null,
+    // Up to so many rows the bf16 pass multiplies with the int4 weights directly, above with unpacked slabs: the same bits.
+    // A product that ends in its activation does so up to 320.
+    "direct_rows": { "1": { "rows": 384, "source": { "basis": "estimate" } },
+                     "2": { "rows": 384, "source": { "basis": "estimate" } } },
     "selection": null,
     "short_calls": null,
     // The rows of one call of the delta net; the same bits at any number. One card: 256 rows against one call, 0.933 /
     // 0.958; two cards: 1024, 0.990 / 0.975.
     "recurrent_call_rows": { "1": { "rows": 256, "source": { "basis": "estimate" } },
                              "2": { "rows": 1024, "source": { "basis": "estimate" } } },
+    "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    // Its delta net takes rows in pieces of its own, counted from a part's first row.
+    "delta_blocks": null,
     // Up to so many rows of a chunk the int8 pass multiplies in bf16, launch for launch as the bf16 pass: its int8 walk
     // rebuilds every weight once a chunk, which costs a full chunk's time whatever the rows. It decides those rows'
     // bits. One card: 320 ids 208 ms in bf16 and 248 in int8, 384 ids 269 and 253, 640 ids 438 and 351. Two, whose calls
     // are two chunks: 384 ids 186 ms and 197, 640 ids 237 and 217, 1,024 ids 447 and 242.
     "int8_bf16_rows": { "1": { "rows": 320, "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" } },
                         "2": { "rows": 256, "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" } } },
+    // The gate || up product ends in the activation, in both passes.
+    "activation_in_product": { "1": { "l0": true, "l0_int8": true, "source": { "basis": "estimate" } },
+                               "2": { "l0": true, "l0_int8": true, "source": { "basis": "estimate" } } },
+    "sum_in_product": null,
 
     // The fold of the cards' halves and the norm behind it, each card over its run of a chunk's rows.
     "row_split": {
@@ -94,7 +114,7 @@
     // wide_l0_int8: the int8 pass requantises its weights once a chunk, so it reads in chunks of up to 16,384 rows
     // where a card holds that scratch (8,192 where not) and keeps 4 GB free for the pass's int8 weights.
     "cut": {
-      "1": { "width": [{ "rows": 4096 }], "joined": false, "runs": 8, "block": 2048, "grid": 64,
+      "1": { "width": [{ "rows": 4096 }], "joined": false, "by_position": false, "runs": 8, "block": 2048, "grid": 64,
              "wide_l0_int8": { "rows": [{ "from": 0, "rows": 16384 }],
                                "wider": [{ "rows": 8192, "room_mb": 4000 }, { "rows": 16384, "room_mb": 4000 }] },
              "l0": { "multiple": 64, "margin": 8, "image_back": 72 },
@@ -106,7 +126,7 @@
       // width: 2,048 rows for several requests: the chunks in flight hold up every request that decodes, and wider ones
       // twice as long (and take about 1 GB more of each card).
       "2": { "width": [{ "rows": 4096 }, { "rows": 2048, "requests": { "least": 2, "most": 16 } }],
-             "joined": false, "even": 64, "even_from": 65, "runs": 16, "block": 2048, "grid": 64,
+             "joined": false, "by_position": false, "even": 64, "even_from": 65, "runs": 16, "block": 2048, "grid": 64,
              "wide_l0_int8": { "rows": [{ "from": 0, "rows": 16384 }],
                                "wider": [{ "rows": 8192, "room_mb": 4000 }, { "rows": 16384, "room_mb": 4000 }] },
              "l0": { "multiple": 64, "tail": 1, "margin": 8, "image_back": 72 },
@@ -211,5 +231,6 @@
 
   // The presence penalty of a sampled request that names none, against loops, with thinking off and on; `card`: the
   // values are the model card's.
-  "sampling": { "presence": { "thinking_off": 1.5, "thinking_on": 0, "card": true } }
+  // release: null, the checkpoint's generation_config.json says what ends an answer and what samples one.
+  "sampling": { "release": null, "presence": { "thinking_off": 1.5, "thinking_on": 0, "card": true } }
 }

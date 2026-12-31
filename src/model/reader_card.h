@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "model/model_family.h"
+#include "mqb/speculation/chat_pieces.h"
 #include "mqb/speculation/speculation_engine.h"
 
 namespace model {
@@ -23,10 +24,8 @@ class ReaderCard : public FamilyCard, private mqb::speculation::Taps {
   void keep(std::span<const Kept>, std::vector<ListKey>&) final { none(); }
   // a request holds nothing on the cards behind its call
   void state_pieces(uint32_t, uint32_t, bool, bool, std::vector<mqb::mnemosyne::CopyPiece>&) final {}
-  void kv_pieces(uint32_t, uint32_t, std::span<const uint32_t>, bool, std::vector<mqb::mnemosyne::CopyPiece>&) final {}
-  void page_pieces(uint32_t, uint32_t, std::vector<mqb::mnemosyne::CopyPiece>&) final {}
+  std::vector<mqb::speculation::CardRows> kv_tensors() const final { return {}; }
   size_t state_bytes() const final { return 0; }
-  size_t kv_row_bytes() const final { return 0; }
   uint64_t kv_key() const final { return 0; }
   void placed(uint32_t, uint32_t, uint32_t) override {}
   mqb::speculation::Taps& taps() final { return *this; }

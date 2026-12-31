@@ -15,7 +15,6 @@ struct Recorder {
   // Events: signalled behind what is recorded, waited for in front of what follows.
   virtual void signal(ze_event_handle_t) = 0;
   virtual void wait(ze_event_handle_t) = 0;
-  virtual void reset(ze_event_handle_t) = 0;
   // The launches so far since the last call were this, for a profile.
   enum class Stage { Sorted, Gathered, Products };
   virtual void stage(Stage) {}

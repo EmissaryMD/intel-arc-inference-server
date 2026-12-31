@@ -12,6 +12,8 @@
 #include <set>
 #include <vector>
 
+#include "mqb/chat/text.h"
+
 namespace model::d1 {
 
 static_assert(sizeof(wchar_t) == 4, "a wchar_t holds one Unicode scalar");
@@ -59,10 +61,7 @@ std::string narrow(std::wstring_view s) {
   return out;
 }
 
-bool is_space(wchar_t c) {
-  return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
-         (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
-}
+bool is_space(wchar_t c) { return mqb::chat::py_space(uint32_t(c)); }
 
 std::wstring strip(std::wstring_view s) {
   size_t a = 0, b = s.size();

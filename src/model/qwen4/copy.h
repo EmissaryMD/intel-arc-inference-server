@@ -19,6 +19,7 @@
 #include "model/flash_next/prompt_rows.h"
 #include "model/qwen4/plan.h"
 #include "mqb/experts/host.h"
+#include "mqb/prefill/state_images.h"
 #include "model/flash_next/ple_stage.h"
 
 namespace model::qwen4 {
@@ -57,7 +58,7 @@ struct Copy {
   std::unique_ptr<flash_next::PromptRows> prompt_rows;   // a prompt's n-gram rows from the drive; null as `rows` is empty
   // The states at a prompt call's snapshot points, two sets in turn, made at the first point of each: every card writes
   // its part into the one image, and a save reads it in equal parts, a card each.
-  std::array<std::unique_ptr<l0::Mem>, 2> images;
+  mqb::prefill::StateImages::Memory images;
   // Each card's boxes for the words of a rotated layer, where a prompt's kernel writes the other card's half itself.
   std::vector<uint32_t*> rotation;
 

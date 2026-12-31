@@ -17,7 +17,7 @@ namespace model::q38 {
 // in-order list with NO host wait -- between the two, between slabs, or before the consumer.
 // M is padded to 256 by gemm_l0; rows [M, pad256(M)) of x are read and of partials written,
 // and both buffers have chunk_cap() rows (a multiple of 256), so every padded row exists.
-// A chunk of at most kPfQ4MaxRows rows skips the slab - linear_prompt_int4 reads the int4
+// A chunk of at most the settings' prompt.direct_rows rows skips the slab - linear_prompt_int4 reads the int4
 // words over the whole N in one launch (gemm_l0.h's pf_q4_tile), bit-identical to the walk.
 // `out`: the fp32 [pad256(M)][N] it writes in place of `partials` - tensor parallel's row-parallel
 // linears write each sub-chunk's half into its own buffer, which must outlive the next linear. Null is partials.

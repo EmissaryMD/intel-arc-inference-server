@@ -104,6 +104,17 @@ struct Head {
   uint32_t first = 0, rows = 0, vocab = 0, vocab_used = 0;
 };
 
+// Rows a drafter keeps by position for the whole context, on the pages of the model's K/V pool: the model holds, grows,
+// copies and stores them with its own rows (model::CopyAsk::taps). A request's row at position p lies at `rows` +
+// (page[p / page_rows] * page_rows + p % page_rows) * row_bytes, `page` its u32 table on the card, which starts
+// `table_bytes` behind the one of the request before it.
+struct PositionRows {
+  void* rows = nullptr;
+  const void* pages = nullptr;
+  size_t table_bytes = 0, row_bytes = 0;   // row_bytes 0: the model holds none
+  uint32_t page_rows = 0;
+};
+
 // A list of a model's own drafting layer: step `step` of a draft over `rows` rows. Where the layer's lists are bound
 // to their requests' buffers (StepHead::bound), `requests` names them in rising order; else it is empty and the list
 // takes any requests through its table.
@@ -127,14 +138,30 @@ class StepHead {
   // least used dropped, never one that is on the cards.
   virtual bool bound() const { return false; }
   virtual uint32_t kept_sets() const { return 0; }
-  // Whether record() names the launches that run side by side (l0::CmdList::group): its lists then keep their order by
+  // Whether layer() and head() name the launches that run side by side (l0::CmdList::group): its lists then keep their order by
   // barriers.
   virtual bool grouped() const { return false; }
-  // The launches of the list into `into`; the words they read and write are `words(list)`, which the kind copies
-  // in at the list's head and out as its last command, range by range (a bound list has its requests' own words).
-  // The kind holds what it returns as long as the list: what the launches need and only they (their kernels); null:
-  // nothing.
-  virtual std::shared_ptr<void> record(const StepList& list, l0::CmdList& into) = 0;
+  // The launches of the list into `into`, in two halves: layer(), asked of a card that computes the drafting layer, and
+  // head(), asked of every card behind it, its share of the output head over the layer's rows with the best ids and the odds.
+  // The words they read and write are `words(list)`, which the kind copies in at the list's head and out as its last
+  // command, range by range (a bound list has its requests' own words). The kind holds what they return as long as the
+  // list: what the launches need and only they (their kernels); null: nothing.
+  virtual std::shared_ptr<void> layer(const StepList& list, l0::CmdList& into) = 0;
+  virtual std::shared_ptr<void> head(const StepList& list, l0::CmdList& into) = 0;
+  // Where the layer lies whole on one card of several: the rows head() reads on this card; on the layer's card where they
+  // land in the others' memory, on the others where they land here; and the event of the copy's behind them. The kind
+  // records the copies, the signal and the waits between the two halves. No event: every card computes the layer.
+  struct Handed {
+    void* rows = nullptr;
+    size_t bytes = 0;
+    std::span<void* const> out{};
+    const void* in = nullptr;
+    void* event = nullptr;
+  };
+  virtual Handed handed(const StepList& list) const {
+    (void)list;
+    return {};
+  }
   virtual std::vector<model::ListWords> words(const StepList& list) = 0;
   // A row of a step, written before the list runs: the request, its position and the id the step reads.
   struct Row {
@@ -148,10 +175,13 @@ class StepHead {
   // A drafted row's logits on the card, for a host that draws the draft itself: [vocab share] fp32, valid until the
   // next step of these rows.
   virtual const void* logits(const StepList& list, uint32_t row) const = 0;
-  // Whether this card computes the layer (it may lie whole on one card while every card ranks its share of the
-  // head; the other cards' lists then wait on the device for an event of the copy's, Taps::event).
+  // Whether this card computes the layer (it may lie whole on one card while every card ranks its share of the head:
+  // handed()).
   virtual bool layer_here() const = 0;
 };
+// The launches of a step's list on this card: the layer where the card has it, its rows to the cards that have not, and this
+// card's share of the head. The words' copies are the caller's. What it returns the launches need, as long as the list stands.
+std::vector<std::shared_ptr<void>> record_step(StepHead& head, const StepList& list, l0::CmdList& into);
 
 // A model's own block drafter (trained with the model, its weights and kernels the model's), on one card: the family
 // records its launches and holds every request's memory in its share, the DSpark kind owns the flow, the lists and the
@@ -223,6 +253,8 @@ class Taps {
     (void)n;
     return nullptr;
   }
+  // The rows by position the drafter asked for (Wants::row_bytes), this card's share of each.
+  virtual PositionRows position_rows() const { return {}; }
   // The model's own drafting layer; null: none.
   virtual StepHead* step_head() { return nullptr; }
   // The model's own block drafter; null: none, or the copy was not asked for it (CopyAsk::drafter).
@@ -467,7 +499,8 @@ struct Load {
 // no layers: the model knows them.
 struct Wants {
   std::vector<uint32_t> layers{};
-  uint32_t window = 0;
+  uint32_t window = 0;     // UINT32_MAX: all of it
+  size_t row_bytes = 0;    // what it keeps by position beside the model's K/V rows, a position over all cards (PositionRows)
   uint32_t most = 0;   // the drafts a step verifies at most with it: the model builds its lists for them
 };
 
@@ -489,6 +522,12 @@ class Kind {
   // Whether the kind can draft for this model with this load: its checkpoint is of the kind and its shapes fit the
   // taps. `why`: one line where it cannot.
   virtual bool fits(std::span<Taps* const> cards, const Load& load, std::string* why) const = 0;
+  // The most rows of a step's list it takes in this build beside a model on `cards` cards with `requests` requests; UINT32_MAX:
+  // any number.
+  virtual uint32_t step_rows(const Load& load, uint32_t cards, uint32_t requests) const {
+    (void)load, (void)cards, (void)requests;
+    return UINT32_MAX;
+  }
   // The card memory each card needs for it, before anything is loaded: what its parts then hold (Part::bytes). It reads
   // only what the taps say, no memory they name (planned_taps.h).
   virtual std::vector<size_t> plan(std::span<Taps* const> cards, const Load& load) const = 0;

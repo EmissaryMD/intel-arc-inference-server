@@ -3,9 +3,9 @@
 // (tensor_bytes: persistent_sizes' and pool_sizes'), every byte a function of (the absolute layer, the
 // offset inside that layer's slice) only:
 //
-//   1. the bytes: the runs' total is state_snapshot_bytes / kv_snapshot_bytes at pos 0, 1, 3, 4, 2049..2052, 5000
+//   1. the bytes: the runs' total is state_snapshot_bytes at pos 0, 1, 3, 4, 2049..2052, 5000
 //      (and every run inside its allocation), with and without the MTP head; the real model's 115,651,592 B of
-//      state and 24,792 B a position (derived), + 21,248 / + 2,066 with the head;
+//      state (derived), + 21,248 with the head;
 //   2. the host image under Q4Placement::one at --layers 4 and 8, and the sizes at 48 layers - the state;
 //   3. round trips: load (into zeroed devices) then save gives the same host bytes;
 //   4. positions before 0 (pos 0, 1, 3): the PLE ids are EOS 248044 on the host (a cold run's history - what
@@ -224,8 +224,8 @@ void layouts(const Qwen4ExpDesc& d, uint32_t max_len, bool mtp) {
     back.load(runs, host);
     CHECK(back.save(runs) == host);   // a round trip
   }
-  std::printf("layouts: %u layers, mtp %d: state %zu B, kv %zu B a position - round trips bitwise\n", d.layers, mtp,
-              q4::state_snapshot_bytes(d, mtp), q4::kv_snapshot_bytes(d, 0, 4, mtp) / 4);
+  std::printf("layouts: %u layers, mtp %d: state %zu B - round trips bitwise\n", d.layers, mtp,
+              q4::state_snapshot_bytes(d, mtp));
 }
 
 // 4-6 at --layers 4 on one card: the history before 0, the tails, the conv rows.
@@ -308,10 +308,6 @@ void history(const Qwen4ExpDesc& d, uint32_t max_len) {
     CHECK(pr[0].offset == q4::kPleConvOff + 9 * ple && pr[0].bytes == 7 * ple && pr[1].offset == q4::kPleConvOff &&
           pr[1].bytes == 2 * ple);
   }
-  // The rows' bytes: [2048, 2052) holds block 512 only; [4096, 5000) blocks 1024..1249.
-  CHECK_EQ(q4::kv_snapshot_bytes(d, 2048, 2052, false), size_t(qsa) * (4 * 2048 + 72));
-  CHECK_EQ(q4::kv_snapshot_bytes(d, 2048, 2051, false), size_t(qsa) * 3 * 2048);
-  CHECK_EQ(q4::kv_snapshot_bytes(d, 4096, 5000, true), size_t(qsa + 1) * (904 * 2048 + 226 * 72));
 }
 
 }  // namespace
@@ -321,13 +317,9 @@ int main() {
   // The real model (derived): 36 x 3,145,728 + 36 x 61,440 + 8 + 184,320 + 12 x 768 = 115,651,592 B.
   CHECK_EQ(q4::state_snapshot_bytes(full, false), size_t(115651592));
   CHECK_EQ(q4::state_snapshot_bytes(full, true), size_t(115651592 + 768 + 20480));
-  CHECK_EQ(q4::kv_snapshot_bytes(full, 0, 4096, false), size_t(4096) * 24792);
-  CHECK_EQ(q4::kv_snapshot_bytes(full, 0, 4096, true), size_t(4096) * (24792 + 2066));
-  std::printf("the real model: state %zu B (%.1f MB; + %zu with the head), blocks %zu B a position (+ %zu)\n",
+  std::printf("the real model: state %zu B (%.1f MB; + %zu with the head)\n",
               q4::state_snapshot_bytes(full, false), q4::state_snapshot_bytes(full, false) / 1e6,
-              q4::state_snapshot_bytes(full, true) - q4::state_snapshot_bytes(full, false),
-              q4::kv_snapshot_bytes(full, 0, 4, false) / 4,
-              (q4::kv_snapshot_bytes(full, 0, 4, true) - q4::kv_snapshot_bytes(full, 0, 4, false)) / 4);
+              q4::state_snapshot_bytes(full, true) - q4::state_snapshot_bytes(full, false));
 
   const uint32_t len = 5120;
   Qwen4ExpDesc d4 = full, d8 = full;

@@ -1,6 +1,7 @@
 // Not built: the model_limits_refusal tests run the compiler over this file, a CASE each, and hold its message. A
 // model's settings against its plug-in's limits with one of them lowered, a struct with a field that names no holder, a
-// drafter's entry with another width, and experts asked of a CPU without arithmetic for them.
+// drafter's entry with another width, experts asked of a CPU without arithmetic for them, a setting the plug-in does not read, and
+// a product that ends another way than the plug-in's.
 #include "model/settings.h"
 #if CASE == 1
 #include "model/inkling2/limits.h"
@@ -10,7 +11,7 @@
 #include "model/qwen4/limits.h"
 #elif CASE == 4
 #include "model/muse15/limits.h"
-#elif CASE == 6 || CASE == 7
+#elif CASE == 6 || CASE == 7 || CASE == 8 || CASE == 9
 #include "model/qwen4/limits.h"
 #endif
 
@@ -60,6 +61,20 @@ constexpr Check kCheck = fits(kOther, "src/model/qwen4/config.jsonc", qwen4::kLi
 constexpr Settings kOther = [] {
   Settings s = kQwen4;
   s.experts->host = mqb::experts::HostMode::Cpu;
+  return s;
+}();
+constexpr Check kCheck = fits(kOther, "src/model/qwen4/config.jsonc", qwen4::kLimits);
+#elif CASE == 8   // a setting the plug-in does not read
+constexpr Settings kOther = [] {
+  Settings s = kQwen4;
+  s.far_steps = kInkling2.far_steps;
+  return s;
+}();
+constexpr Check kCheck = fits(kOther, "src/model/qwen4/config.jsonc", qwen4::kLimits);
+#elif CASE == 9   // a product that ends another way than the plug-in's
+constexpr Settings kOther = [] {
+  Settings s = kQwen4;
+  s.prompt.activation_in_product.v[1]->l0_int8 = false;
   return s;
 }();
 constexpr Check kCheck = fits(kOther, "src/model/qwen4/config.jsonc", qwen4::kLimits);

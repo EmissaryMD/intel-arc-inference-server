@@ -6,6 +6,7 @@
 //   residual_step_fp32_embed(ids, codes, scale, offset, h)              grid (1, M), WG 512   row m's int4 embedding row, the
 //                                                                               weightless norm
 //   residual_step_fp32_norm_quant(h, gain, xq)                              grid (1, M), WG 512   a centred norm, the int8 activation
+//                                                                               (a step's builds, PART_BF16=0: CODES below)
 //   residual_step_fp32_prep(ctrl, part, ns, rope, q, k, v, g)      grid (68, M), WG 128  q|k|v|g: the head norms, the query
 //                                                                               scale, RoPE or the 4-bit K/V
 //   residual_step_fp32_gate_quant(o, g, xq)                                 grid (1, M), WG 512   o x sigmoid(g), the int8 activation
@@ -16,15 +17,20 @@
 //                                                                               slice sum to bf16 a and WG sum of squares
 //   residual_step_fp32_post_h(a, ss_a, G, post, h, next, ss_h, mh, mn)  grid (HIDDEN / 256, M), WG 256  phase 2: post norm, residual
 //                                                                               add, WG sum of squares and max |h * next|
-//   residual_step_fp32_post_norm_quant(h, next, ss_h, mh, mn, G, xq)        grid (HIDDEN / 256, M), WG 256  phase 3: next norm and int8
+//   residual_step_fp32_post_norm_quant(h, next, ss_h, mh, mn, G, CODES)     grid (HIDDEN / 256, M), WG 256  phase 3: next norm and int8
 //                                                                               activation from phase 2's reductions
 //   residual_step_fp32_swiglu_quant(part, ns, xq)                           grid (1, M), WG 512   gate|up's SwiGLU, its int8 activation
 //   residual_step_fp32_swiglu_quant_tab(part, silu_tab, xq)                 grid (1, M), WG 512   residual_step_fp32_swiglu_quant via fp32 SiLU LUT
 //   residual_step_fp32_swiglu_h(part, ns, h, amax)                      grid (INTER / 256, M), WG 256   decode's SwiGLU over
 //                                                                               many work-groups: h bf16 [M][INTER]
 //                                                                               and each work-group's amax [M][G]
-//   residual_step_fp32_quant_row(h, amax, G, n, xq)                     grid (n / 256, M), WG 256  the int8 activation of h [M][n]
-//                                                                               from the G amaxes (QUANT_ROW's values)
+//   residual_step_fp32_quant_row(h, amax, G, n, CODES)                  grid (n / 256, M), WG 256  the int8 activation of h [M][n]
+//                                                                               from the G amaxes (QUANT_ROW's codes)
+//   residual_step_fp32_swiglu_quant_sg(part, CODES)                     grid (1, M), WG 1024  residual_step_fp32_swiglu_quant at one slice
+//
+// CODES, how a step's rows go to its linears (linear/rows_int8_int4_offset.cl; mqb/blocks/linear.h, Rows): xq int8 [M][n],
+// a value's code q = clamp(rint(x / s), -127, 127); xs fp32 [ld], a row's scale s; xsum fp32 [n / 256][ld], the sum of a
+// row's codes over each 256; ld, the rows side by side in both. bf16(q s) is the value xq holds elsewhere.
 //   residual_step_fp32_head(part, ns, logits)                           grid (VOCAB / 256, M), WG 256   the soft-capped logits
 //   residual_step_fp32_dequant(codes, scale, offset, w, K, N)           grid (N / 256, K / 8), WG 256   a linear's bf16 weights
 //                                                                               [K][N] for the prompt pass's GEMM
@@ -230,6 +236,7 @@ inline uchar q_i8(float v, float sq, int* s) {
     if (l < G) (xsum)[(size_t)l * (Mp) + m] = (float)(gsum[2u * l] + gsum[2u * l + 1u]);\
   } while (0)
 #else
+#define CODE(x, s) ((int)clamp(rint((x) / (s)), -127.0f, 127.0f))
 #define QUANT_ROW(VPT, y, n, out)                                                     \
   do {                                                                                \
     float am = 0.0f;                                                                  \
@@ -313,8 +320,15 @@ __kernel void residual_step_fp32_norm_quant(__global const ushort* restrict h, _
   QUANT_ROW_I8_V4(VPT4_H, x[i], HIDDEN, xq, xs, xsum, Mp);
 }
 #else
+#if PART_BF16
 __kernel void residual_step_fp32_norm_quant(__global const ushort* restrict h, __global const float* restrict gain,
                           __global ushort* restrict xq) {
+#else
+__kernel void residual_step_fp32_norm_quant(__global const ushort* restrict h, __global const float* restrict gain,
+                          __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
+                          uint ld) {
+  __local int part[VPT_H * 16];
+#endif
   __local float tmp[WG];
   const uint m = get_group_id(1), l = get_local_id(0);
   float x[VPT_H], ss = 0.0f;
@@ -328,7 +342,31 @@ __kernel void residual_step_fp32_norm_quant(__global const ushort* restrict h, _
     const uint k = l + i * WG;
     x[i] = k < HIDDEN ? rf(x[i] * rstd * gain[k]) : 0.0f;
   }
+#if PART_BF16
   QUANT_ROW(VPT_H, x, HIDDEN, xq + (size_t)m * HIDDEN);
+#else
+  float am = 0.0f;
+  for (uint i = 0; i < VPT_H; ++i) am = fmax(am, fabs(x[i]));
+  am = wg_max(am, tmp);
+  const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));
+  if (l == 0) xs[m] = sq;
+  for (uint i = 0; i < VPT_H; ++i) {   // a sub-group has 32 of the inputs in a row, 8 of them a group of 256
+    const uint k = l + i * WG;
+    int c = 0;
+    if (k < HIDDEN) {
+      c = CODE(x[i], sq);
+      xq[(size_t)m * HIDDEN + k] = (char)c;
+    }
+    c = sub_group_reduce_add(c);
+    if (get_sub_group_local_id() == 0) part[i * 16 + get_sub_group_id()] = c;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (l < HIDDEN / 256) {
+    int s = 0;
+    for (uint j = 0; j < 8; ++j) s += part[l * 8 + j];
+    xsum[(size_t)l * ld + m] = (float)s;
+  }
+#endif
 }
 #endif
 
@@ -929,10 +967,24 @@ __kernel void residual_step_fp32_post_h(__global const ushort* restrict a_in, __
   }
 }
 
+// The sum of a work-group's 256 codes, at its work-item 0.
+inline int wg256_codes(int c, __local int* s) {
+  c = sub_group_reduce_add(c);
+  if (get_sub_group_local_id() == 0) s[get_sub_group_id()] = c;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  int r = 0;
+  if (get_local_id(0) == 0)
+    for (uint i = 0; i < 16; ++i) r += s[i];
+  return r;
+}
+
 __attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
 __kernel void residual_step_fp32_post_norm_quant(__global const ushort* restrict h, __global const float* restrict next,
                                __global const float* restrict ss_h, __global const float* restrict max_hn,
-                               __global const float* restrict max_next, uint G, __global ushort* restrict xq) {
+                               __global const float* restrict max_next, uint G, __global char* restrict xq,
+                               __global float* restrict xs, __global float* restrict xsum, uint ld) {
+  __local int part[16];
   const uint k = get_global_id(0), m = get_group_id(1);
   float tot = 0.0f;
   for (uint g = 0; g < G; ++g) tot += ss_h[(size_t)m * G + g];
@@ -943,19 +995,22 @@ __kernel void residual_step_fp32_post_norm_quant(__global const ushort* restrict
     am = fmax(am, fabs(rf(max_hn[idx] * rh * max_next[idx])));
   }
   const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));
-  if (k < HIDDEN) {
-    const size_t at = (size_t)m * HIDDEN + k;
-    const float y = rf(bf16f(h[at]) * rh * next[k]);
-    xq[at] = rne_bf16(clamp(rint(y / sq), -127.0f, 127.0f) * sq);
-  }
+  if (k == 0) xs[m] = sq;
+  const size_t at = (size_t)m * HIDDEN + k;   // HIDDEN is a multiple of 256
+  const int c = CODE(rf(bf16f(h[at]) * rh * next[k]), sq);
+  xq[at] = (char)c;
+  const int s = wg256_codes(c, part);
+  if (get_local_id(0) == 0) xsum[(size_t)get_group_id(0) * ld + m] = (float)s;
 }
 
 // Single-WG vectorized SwiGLU + int8 activation for single-slice decode/verify (WG 1024, SIMD32 = 32 SGs, 2 barriers):
 // 0.27 ms across M=1..16 (52 launches) vs 0.38 ms at M=1 and 1.41 ms at M=16 for residual_step_fp32_swiglu_h + residual_step_fp32_quant_row.
 __attribute__((reqd_work_group_size(1024, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
-__kernel void residual_step_fp32_swiglu_quant_sg(__global const PART_T* restrict part, __global ushort* restrict xq) {
+__kernel void residual_step_fp32_swiglu_quant_sg(__global const PART_T* restrict part, __global char* restrict xq,
+                                __global float* restrict xs, __global float* restrict xsum, uint ld) {
   __local float slm[32];
+  __local int sums[(INTER + 4095u) / 4096u * 32u];
   const uint l = get_local_id(0), m = get_group_id(1);
   const size_t row = (size_t)m * (2u * INTER);
   __global const PART_T* restrict gt_r = part + row;
@@ -996,19 +1051,23 @@ __kernel void residual_step_fp32_swiglu_quant_sg(__global const PART_T* restrict
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const float sq = f16r(fmax(slm[0] * (1.0f / 127.0f), 0x1p-24f));
-  __global ushort* restrict xr = xq + (size_t)m * INTER;
+  if (l == 0u) xs[m] = sq;
+  __global char* restrict xr = xq + (size_t)m * INTER;
 #pragma unroll
-  for (uint i = 0; i < vpt4; ++i) {
+  for (uint i = 0; i < vpt4; ++i) {   // a sub-group has 128 of the inputs in a row, two of them a group of 256
     const uint k = i * 4096u + l * 4u;
+    int s = 0;
     if (k < INTER) {
-      const ushort4 qb = (ushort4)(
-          rne_bf16(clamp(rint(bf16f(y[i].s0) / sq), -127.0f, 127.0f) * sq),
-          rne_bf16(clamp(rint(bf16f(y[i].s1) / sq), -127.0f, 127.0f) * sq),
-          rne_bf16(clamp(rint(bf16f(y[i].s2) / sq), -127.0f, 127.0f) * sq),
-          rne_bf16(clamp(rint(bf16f(y[i].s3) / sq), -127.0f, 127.0f) * sq));
-      vstore4(qb, 0, xr + k);
+      const int4 c = (int4)(CODE(bf16f(y[i].s0), sq), CODE(bf16f(y[i].s1), sq), CODE(bf16f(y[i].s2), sq),
+                            CODE(bf16f(y[i].s3), sq));
+      vstore4(convert_char4(c), 0, xr + k);
+      s = c.s0 + c.s1 + c.s2 + c.s3;
     }
+    s = sub_group_reduce_add(s);
+    if (get_sub_group_local_id() == 0u) sums[i * 32u + get_sub_group_id()] = s;
   }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (l < INTER / 256u) xsum[(size_t)l * ld + m] = (float)(sums[2u * l] + sums[2u * l + 1u]);
 }
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))
@@ -1128,13 +1187,20 @@ __kernel void residual_step_fp32_swiglu_h(__global const PART_T* restrict part, 
 }
 
 __attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
 __kernel void residual_step_fp32_quant_row(__global const ushort* restrict h, __global const float* restrict amax, uint G, uint n,
-                             __global ushort* restrict xq) {
+                             __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
+                             uint ld) {
+  __local int part[16];
   const uint k = get_global_id(0), m = get_group_id(1);
   float am = 0.0f;
   for (uint g = 0; g < G; ++g) am = fmax(am, amax[(size_t)m * G + g]);
   const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));
-  if (k < n) xq[(size_t)m * n + k] = rne_bf16(clamp(rint(bf16f(h[(size_t)m * n + k]) / sq), -127.0f, 127.0f) * sq);
+  if (k == 0) xs[m] = sq;
+  const int c = CODE(bf16f(h[(size_t)m * n + k]), sq);   // n is a multiple of 256
+  xq[(size_t)m * n + k] = (char)c;
+  const int s = wg256_codes(c, part);
+  if (get_local_id(0) == 0) xsum[(size_t)get_group_id(0) * ld + m] = (float)s;
 }
 
 __attribute__((reqd_work_group_size(256, 1, 1)))

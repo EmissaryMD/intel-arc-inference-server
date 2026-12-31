@@ -22,7 +22,7 @@
 #include "l0/context.h"
 #include "model/settings.h"
 #include "mqb/mnemosyne/kv_form.h"
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 #include "mqb/serve/memory_plan.h"
 #include "mqb/serve/vram_bars.h"
 

@@ -9,7 +9,7 @@ if(NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   endif()
   set(CMAKE_CXX_COMPILER ${B70_GXX})
 endif()
-project(b70_inference_server VERSION 2.0.0 LANGUAGES CXX)
+project(b70_inference_server VERSION 2.1.0 LANGUAGES CXX)
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
   message(FATAL_ERROR "${CMAKE_CXX_COMPILER} is ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}: this build "
                       "needs GCC 16 (C++26 with -freflection), e.g. ${B70_GXX}")
@@ -68,7 +68,8 @@ b70_embed_hashes(model_settings src/model/muse15/config.jsonc src/model/qwen38/c
   src/model/flash_next/config.jsonc src/model/inkling2/config.jsonc src/model/mistral5/config.jsonc src/model/d1/config.jsonc)
 b70_embed_hashes(test_data tools/testdata/q4d.config.json tools/testdata/q4m.config.json
   tests/model/qwen38/config.json tests/model/dflash/qwen38_dflash2_config.json
-  tests/model/qwen38_dspine/config.json tests/model/settings_bad.jsonc tests/server/metrics_text.golden)
+  tests/model/qwen38_dspine/config.json tests/model/mistral5_dflash/config.json
+  tests/model/settings_bad.jsonc tests/server/metrics_text.golden)
 
 # kernels::compiled_kernel_dir() (src/kernels/kernels.h) names the compiled device binaries' directory as compiled
 # in; src/kernels/kernel_dir.cc resolves what the binaries actually read (the compiled-in path, else the one beside

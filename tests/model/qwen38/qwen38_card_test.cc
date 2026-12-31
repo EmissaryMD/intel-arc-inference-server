@@ -22,6 +22,7 @@
 #include "l0/ze_null.h"
 #include "mqb/loader/snapshot.h"
 #include "model/limits.h"
+#include "model/one_head.h"
 #include "model/registry.h"
 #include "mqb/engine/copy.h"
 #include "mqb/serve/family_copy.h"
@@ -128,7 +129,7 @@ void run(const std::string& dir, const Config& c) {
   CHECK(family != nullptr);
   model::CopyAsk ask{.max_len = kLen, .requests = c.requests, .pool_pages = c.requests * mqb::mnemosyne::kv_pages(kLen),
                      .kv = c.int8 ? model::KvForm::Int8 : model::KvForm::Bf16,
-                     .pass = c.int8 ? model::PromptPass::L0Int8 : model::PromptPass::L0,
+                     .pass = c.int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0,
                      .drafter = mqb::speculation::kMtp, .draft_most = 3, .deterministic = false};
   ask = model::settled(family->info(), ask, c.cards);
   mqb::engine::Copy copy(ctx, *family, checkpoint.facts(), ask, mqb::engine::Copy::prompt_of(*family->info().settings, c.cards, ask), {});
@@ -141,6 +142,7 @@ void run(const std::string& dir, const Config& c) {
     CHECK_EQ(plan.scratch, made.scratch);
   }
 
+  CHECK(model::one_head(copy.share(0).lists(), false));
   if (c.cards > 1)   // not asked for (CopyAsk::deterministic is false), and still every list rounds a row alike
     for (const model::ListRow& l : copy.share(0).lists())
       if (l.role == model::ListRole::Step || l.role == model::ListRole::Tree) CHECK(l.exact);
@@ -254,7 +256,7 @@ void wide_plans(const std::string& dir) {
           for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 65536},
                                            cli::MaxLenArg{false, family.info().trained_context}}) {
             const model::CopyAsk ask{.requests = requests, .kv = kv,
-                                     .pass = int8_pass ? model::PromptPass::L0Int8 : model::PromptPass::L0};
+                                     .pass = int8_pass ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0};
             model::CopyAsk pool;
             try {
               pool = mqb::serve::fit_pool(family, checkpoint.facts(), model::settled(family.info(), ask, cards), memory, reserve, len, none);
@@ -277,7 +279,7 @@ void wide_plans(const std::string& dir) {
               int64_t least = INT64_MAX;
               for (uint32_t r = 0; r < cards; ++r)
                 least = std::min(least, int64_t(memory[r]) -
-                                            int64_t(mqb::serve::taken(family.plan(checkpoint.facts(), b, r, cards)) + reserve));
+                                            int64_t(mqb::serve::taken(mqb::serve::share_of(family, checkpoint.facts(), b, r, cards)) + reserve));
               return least;
             };
             const uint32_t first = of.start_rows(requests);

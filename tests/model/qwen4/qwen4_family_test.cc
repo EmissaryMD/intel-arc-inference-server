@@ -63,7 +63,7 @@ struct Case {
   const char* name;
   uint32_t cards, requests, drafter, draft_most;
   model::KvForm kv;
-  model::PromptPass pass;
+  mqb::prefill::Pass pass;
   bool on_cards;   // memory for every expert; else they lie in host memory
   bool trees = false;   // the drafts may branch
 };
@@ -80,6 +80,7 @@ class Tapping final : public mqb::prefill::Copy {
   Tapping(mqb::engine::PromptCopy& c, uint32_t window) : c_(c), window_(window) {}
   uint32_t cards() const override { return c_.cards(); }
   mqb::prefill::PromptUnits& units(uint32_t card) override { return c_.units(card); }
+  std::span<l0::Context* const> contexts() const override { return c_.contexts(); }
   mqb::fiber::UbersMeerFiber::Exchange& exchange() override { return c_.exchange(); }
   mqb::fiber::UbersMeerFiber::Lists& lists() override { return c_.lists(); }
   uint32_t pos(uint32_t r) const override { return c_.pos(r); }
@@ -200,7 +201,7 @@ void run(const model::CheckpointFacts& facts, std::span<l0::Context* const> all,
   }
   if (t.on_cards) {   // the prompt scratch as wide as a start with this memory plans it
     const model::Cut& of = *family->info().settings->prompt.cut.find(t.cards);
-    const bool int8 = t.pass == model::PromptPass::L0Int8;
+    const bool int8 = t.pass == mqb::prefill::Pass::L0Int8;
     ask.chunk_rows = model::planned_width(
         ask.chunk_rows, int8 && of.wide_l0_int8 ? of.wide_l0_int8->wider : of.wider, ask.max_len,
         [&](uint32_t rows) {
@@ -227,7 +228,7 @@ void run(const model::CheckpointFacts& facts, std::span<l0::Context* const> all,
 
   // the prompt, cut as the model's settings say
   const model::Settings& settings = *family->info().settings;
-  const bool int8 = t.pass == model::PromptPass::L0Int8;
+  const bool int8 = t.pass == mqb::prefill::Pass::L0Int8;
   const mqb::prefill::Pass pass = int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0;
   const mqb::prefill::Cut cut = mqb::prefill::cut_of(settings, t.cards, pass, false);
   mqb::engine::PromptCopy::Shape shape;
@@ -506,6 +507,7 @@ void run(const model::CheckpointFacts& facts, std::span<l0::Context* const> all,
     const auto draft = [&](std::span<const uint32_t> of, uint32_t s, uint32_t most) {
       const uint32_t n = uint32_t(of.size());
       const mqb::speculation::StepList list{most, s, of};
+      std::vector<std::vector<std::shared_ptr<void>>> holds;   // what the lists' launches need
       std::vector<l0::CmdList> lists;
       for (uint32_t r = 0; r < t.cards; ++r) {
         std::vector<mqb::speculation::StepHead::Row> rows;
@@ -514,7 +516,7 @@ void run(const model::CheckpointFacts& facts, std::span<l0::Context* const> all,
         CHECK(heads[r]->grouped());
         l0::CmdList& l = lists.emplace_back(l0::CmdList::regular_grouped(*ctx[r]));
         for (const model::ListWords& w : heads[r]->words(list)) l.copy(w.card, w.host, w.bytes);
-        heads[r]->record(list, l);
+        holds.push_back(mqb::speculation::record_step(*heads[r], list, l));
         for (const model::ListWords& w : heads[r]->words(list)) l.copy(w.host, w.card, w.bytes);
         l.close();
       }
@@ -585,7 +587,7 @@ void run(const model::CheckpointFacts& facts, std::span<l0::Context* const> all,
 // The launches of a prompt's residual products by card and entry, on a copy with `room` bytes a card beyond its plan, and
 // the card memory its shares hold as weights.
 using Products = std::map<std::pair<uint32_t, std::string>, uint32_t>;
-std::pair<Products, size_t> residuals(const model::CheckpointFacts& facts, std::span<l0::Context* const> ctx, model::PromptPass pass,
+std::pair<Products, size_t> residuals(const model::CheckpointFacts& facts, std::span<l0::Context* const> ctx, mqb::prefill::Pass pass,
                                       uint32_t drafter, size_t room) {
   const model::ModelFamily& family = *model::family_of(facts);
   model::CopyAsk ask;
@@ -625,14 +627,14 @@ void one_form(const model::CheckpointFacts& facts, std::span<l0::Context* const>
   for (const uint32_t cards : {1u, 2u}) {
     if (!model::family_of(facts)->info().settings->splits.find(cards)) continue;
     const auto ctx = all.first(cards);
-    const auto [little, least] = residuals(facts, ctx, model::PromptPass::L0Int8, 0, 0);
-    const auto [much, most] = residuals(facts, ctx, model::PromptPass::L0Int8, 0, size_t(12) << 30);
+    const auto [little, least] = residuals(facts, ctx, mqb::prefill::Pass::L0Int8, 0, 0);
+    const auto [much, most] = residuals(facts, ctx, mqb::prefill::Pass::L0Int8, 0, size_t(12) << 30);
     CHECK(most > least);   // the slabs stay on the cards where there is room
     CHECK(little == much);
     for (uint32_t r = 0; r < cards; ++r)
       CHECK(little.contains({r, "residual_hyper_up_act_i8"}) && !little.contains({r, "residual_hyper_up_act"}) && !little.contains({r, "residual_hyper_up_fin"}));
     for (const size_t room : {size_t(0), size_t(12) << 30})
-      CHECK(residuals(facts, ctx, model::PromptPass::L0Int8, mqb::speculation::kMtp, room).first == little);
+      CHECK(residuals(facts, ctx, mqb::prefill::Pass::L0Int8, mqb::speculation::kMtp, room).first == little);
   }
   std::printf("qwen4_family_test: form: OK\n");
 }
@@ -730,7 +732,7 @@ int main(int argc, char** argv) {
   });
   l0::Context first(0), second(first, 1);
   const std::array<l0::Context*, 2> all{&first, &second};
-  using enum model::PromptPass;
+  using enum mqb::prefill::Pass;
   using enum model::KvForm;
   const std::array cases{
       Case{"one", 1, 1, 0, 0, Bf16, L0, false},

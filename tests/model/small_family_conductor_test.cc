@@ -124,7 +124,10 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
       ids[k].assign(ahead.end() - 3, ahead.end() - 1);
       runs[k] = {two[k]->request, ids[k], {}};
     }
-    const std::span<const uint32_t> best = cards.verify(list_of(cards, 16, 2, 0), runs, {});
+    // none, one or both of them read their rows: the list's form without logits (it has none), with both, or its own
+    const std::array<mqb::berghain::Request, 2> readers{runs[1].request, runs[0].request};
+    const std::span<const uint32_t> best = cards.verify(list_of(cards, 16, 2, 0), runs, std::span(readers).first(i % 3));
+    CHECK_EQ(conductor.card(0).table()[conductor.card(0).list(readers[0]).list].both, i % 3 == 1);
     std::array<mqb::berghain::Keep, 2> keeps;
     for (uint32_t k = 0; k < 2; ++k) {
       CHECK_EQ(best[2 * k], ids[k][1]);
@@ -370,6 +373,59 @@ void loans(std::span<l0::Context* const> ctx, const model::ModelFamily& family, 
   CHECK_EQ(c.loans(), 1u);
   on(chats[0]), on(chats[1]);
 }
+
+// The CPU's side of the experts while the pool grows into their memory and gives it back. With every expert on the cards no
+// step hands off. The first step behind a loan does, also the one that needed its pages; the ids are the model's all along.
+void hands_off(std::span<l0::Context* const> ctx) {
+  const small::SmallFamily family({.pool_experts = true, .host_experts = true});
+  model::CheckpointFacts facts;
+  facts.model_type = "small";
+  const small::SmallText model;
+  const model::CopyAsk ask{.max_len = 80, .requests = 4, .pool_pages = 2};
+  mqb::engine::Copy::Prompt prompt;
+  prompt.cut.rows = {{0, small::kPromptRows}};
+  prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
+  prompt.split = [n = uint32_t(ctx.size())](uint32_t rows, uint32_t) { return mqb::fiber::UbersMeerFiber::whole(n, rows); };
+  prompt.waits = model::Wait::Word;
+  mqb::engine::Copy copy(ctx, family, facts, ask, prompt, {});
+  Conductor& c = copy.conductor();
+  c.set_bounds_ms(2000);
+  BatchCards& cards = copy.batch();
+  const auto place = [&](uint32_t r) {
+    c.reset(r);
+    c.set_pending(r, 11 + r);
+    return Chat{r, {11 + r}};
+  };
+  std::vector<Chat> chats{place(0), place(1), place(2)};
+  // whether a step of the chat handed experts off: a plain one, or one of four rows
+  const auto step = [&](Chat& chat, uint32_t rows) {
+    const uint32_t before = small::steps_handed_off();
+    verify(cards, model, chat, rows, rows, rows - 1);
+    CHECK(chat.text == model.write({chat.text[0]}, uint32_t(chat.text.size()) - 1));
+    return small::steps_handed_off() != before;
+  };
+  // the experts come back beside the steps: from the step that finds them there on, none hands off
+  const auto come_back = [&](Chat& chat) {
+    uint32_t steps = 0;
+    while (step(chat, 1)) CHECK(++steps < 10);
+    for (uint32_t i = 0; i < 2; ++i) CHECK(!step(chat, 1) && !step(chat, 4));
+  };
+  for (const uint32_t rows : {1u, 4u, 1u}) CHECK(!step(chats[0], rows));
+  CHECK(!step(chats[1], 1));
+  CHECK(c.borrow_pages());
+  for (const uint32_t rows : {1u, 4u, 1u}) CHECK(step(chats[0], rows));
+  CHECK(step(chats[2], 4));
+  c.reset(2);
+  CHECK(c.give_back_pages());
+  come_back(chats[1]);
+  c.borrows_itself();   // from here on a step takes the pages it needs
+  chats[2] = place(2);
+  CHECK(step(chats[2], 1));
+  CHECK(step(chats[0], 1));
+  c.reset(2);
+  CHECK(c.give_back_pages());
+  come_back(chats[1]);
+}
 }  // namespace
 
 int main() {
@@ -387,6 +443,7 @@ int main() {
     facts.model_type = "small";
     loans(std::span<l0::Context* const>(all.data(), n), *model::family_of(facts), facts);
     in_place(std::span<l0::Context* const>(all.data(), n));
+    hands_off(std::span<l0::Context* const>(all.data(), n));
     std::printf("small_family_conductor_test: %u card%s OK\n", n, n == 1 ? "" : "s");
   }
   return 0;

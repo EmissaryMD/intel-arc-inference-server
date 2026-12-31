@@ -170,7 +170,7 @@ int run_family_decode(const model::ModelFamily& family, const Checkpoint& checkp
                "max_len {:d}\n", info.name, r, a.cards, m.weights / 1e9, m.kv / 1e9, m.state / 1e9, m.scratch / 1e9,
                ask.max_len);
   }
-  if (ask.pass == model::PromptPass::L0Int8) std::print(stderr, "{}\n", int8_prefill_text(*info.settings));
+  if (ask.pass == mqb::prefill::Pass::L0Int8) std::print(stderr, "{}\n", int8_prefill_text(*info.settings));
   if (a.drafter.kind)
     std::print(stderr, "drafts: {}, up to {:d} a round{}{}; copies of the text's own ids beside them\n", a.drafter.kind->name(),
                a.drafter.most, a.drafter.path.empty() ? "" : ", ", a.drafter.path);
@@ -321,7 +321,7 @@ int run_family_decode(const model::ModelFamily& family, const Checkpoint& checkp
                            (ask.kv == model::KvForm::Int8 ? " int8-kv" : "") +
                            (a.cards > 1 ? " tp" + std::to_string(a.cards) : "") +
                            (a.drafter.kind ? " " + std::string(a.drafter.kind->name()) : "");
-  const char* const pass = ask.pass == model::PromptPass::L0Int8 ? "l0-int8" : "l0";
+  const char* const pass = common::enum_name(ask.pass);
   const auto timed = [&](uint32_t length, bool print) {
     const auto t0 = Clock::now();
     writer.read(std::span(a.bench_ids).first(length), a.tg + 1);

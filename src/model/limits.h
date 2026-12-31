@@ -44,12 +44,15 @@ struct SplitLimits {
   std::optional<uint32_t> back{}, last{};         // RowSplit's `back` and `last` as its layers reach; none: not known
   bool joined = false;                            // it records walks of more chunks than lanes (Cut::joined)
   bool trees = false;                             // it records lists that verify draft trees
+  Forms<mqb::blocks::LinearInputs> linear_inputs{};   // the quantised activations its steps can hand the linears
+  Forms<Ending> activation{}, sum{};              // the ends its lists have for InProduct's two products
 };
 struct Limits {
   BySplit<SplitLimits> by;                // a number of cards without an entry: the plug-in does not run on it
   std::span<const uint32_t> drafters{};   // the SpeculationEngine's kinds
   mqb::media_tower::Built towers{};       // what the kernels of its towers are compiled for
   mqb::experts::Built experts{};          // what serves its experts in host memory
+  Forms<Read> reads{};                    // the optional settings it computes from
   // The widest chunk a pass takes on any number of cards.
   constexpr uint32_t rows(bool int8_pass) const {
     uint32_t most = 0;
@@ -68,6 +71,9 @@ struct Plug {
   bool joined = false;   // a chunk's ids and words are its own, its lane free once the chunk before in it has ended
   bool tails = false;    // on several cards a chunk has commands behind every chunk's units (PromptUnits::tails)
   bool trees = false;    // it records lists that verify draft trees
+  Forms<mqb::blocks::LinearInputs> linear_inputs{};   // the quantised activations its steps can hand the linears
+  Forms<Ending> activation{}, sum{};        // the ends its lists have for InProduct's two products
+  Forms<Read> reads{};                      // the optional settings it computes from
   Forms<SumForm> sums_l0{SumForm::Bf16}, sums_l0_int8{SumForm::Bf16};   // the forms its partial sums can cross in, by pass
   bool splits = false;                      // it has lists that split a chunk's rows between the cards
   uint32_t tile = 0;                        // the rows its split products are padded to; 0: any
@@ -87,6 +93,8 @@ constexpr SplitLimits limits_on(const Plug& p, uint32_t cards) {
   l.sums_l0 = p.sums_l0, l.sums_l0_int8 = p.sums_l0_int8;
   l.joined = p.joined && !(several && p.tails);   // a walk with tails has no more chunks than lanes
   l.trees = p.trees;
+  l.linear_inputs = p.linear_inputs;
+  l.activation = p.activation, l.sum = p.sum;
   if (!several) return l;
   l.lanes = p.lanes;
   l.split_l0 = l.split_l0_int8 = p.splits;
@@ -94,7 +102,7 @@ constexpr SplitLimits limits_on(const Plug& p, uint32_t cards) {
   return l;
 }
 constexpr Limits limits_of(const Plug& p) {
-  Limits l{.by = {}, .drafters = p.drafters, .towers = p.towers, .experts = p.experts};
+  Limits l{.by = {}, .drafters = p.drafters, .towers = p.towers, .experts = p.experts, .reads = p.reads};
   for (size_t i = 0; i < kSplits.size(); ++i)
     if (kSplits[i] >= p.least_cards && kSplits[i] <= p.most_cards) l.by.v[i] = limits_on(p, kSplits[i]);
   return l;
@@ -175,6 +183,9 @@ struct Fitting {
       case Limit::Last: return number(!s.last || x == *s.last, s.last.value_or(0));
       case Limit::Joined: return flag(s.joined);
       case Limit::Trees: return flag(s.trees);
+      case Limit::LinearInputs: return form(s.linear_inputs);
+      case Limit::Activation: return form(s.activation);
+      case Limit::Sum: return form(s.sum);
       case Limit::Drafters:
         return one_of(DrafterKind(x), [&](DrafterKind k) { return std::ranges::contains(plug.drafters, uint32_t(k)); });
     }
@@ -219,8 +230,16 @@ struct Fitting {
     } else if constexpr (Group<T>) {
       if constexpr (std::is_same_v<T, RowRange>)   // a range named at all asks for the lists
         if (takes) take(takes->limit, 1);
+      if constexpr (std::is_same_v<T, InProduct>)   // both passes' ends are the field's
+        for (const bool int8_pass : {false, true}) {
+          const size_t before = enter(int8_pass ? "l0_int8" : "l0");
+          take(takes->limit, uint64_t(x.on(int8_pass) ? Ending::Within : Ending::Behind));
+          path.n = before;
+        }
       template for (constexpr std::meta::info m : common::jsonc::members<T>()) {
         const size_t before = enter(std::meta::identifier_of(m));
+        if constexpr (constexpr std::optional<ReadBy> read = common::jsonc::annotation<ReadBy>(m); read)
+          if (out.ok && x.[:m:] && !plug.reads.has(read->what)) fail(" is set, the plug-in does not read it");
         constexpr std::optional<Takes> own = common::jsonc::annotation<Takes>(m);
         constexpr bool entry = m == ^^CutRows::rows || m == ^^CutStart::rows || m == ^^CutWidth::rows;   // a list of chunk rows hands its limit to each entry's rows
         walk(x.[:m:], entry ? takes : own);

@@ -18,13 +18,24 @@
 
   "experts": null,
   "ngram": null,
+  // It writes no steps and no ids: a request is read, and its rows are the answer.
+  "far_steps": null,
+  "short_head": null,
+
+  // A call's linears read the activations in the form of its prompt pass: the model writes no steps.
+  "linear_inputs": null,
 
   "memory": {
     "compression": { "1": { "on": true, "source": { "basis": "estimate" } } }
   },
 
   "prompt": {
-    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "int8_bf16_rows": null,
+    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    "delta_blocks": null,
+    "int8_bf16_rows": null,
+    // The gate || up product ends in the activation, in both passes.
+    "activation_in_product": { "1": { "l0": true, "l0_int8": true, "source": { "basis": "estimate" } } },
+    "sum_in_product": null,
     "row_split": {},
     "exchange": {
       "1": { "lanes": 1, "waits": "event", "sums_l0": "bf16", "sums_l0_int8": "bf16",
@@ -33,7 +44,7 @@
     // A call is one chunk of up to eight runs, each whole: width, rows as long as the longest request.
     "cut": {
       "1": { "width": [{ "rows": 65536 }],
-             "rows": [{ "from": 0, "rows": 65536 }], "joined": false, "runs": 8, "block": 2048, "grid": 64,
+             "rows": [{ "from": 0, "rows": 65536 }], "joined": false, "by_position": false, "runs": 8, "block": 2048, "grid": 64,
              "l0": { "multiple": 64 }, "l0_int8": { "multiple": 64 }, "source": { "basis": "estimate" } }
     }
   },
@@ -53,5 +64,8 @@
       "calls_l0_int8": [{ "rows": 256, "ms": 15 }, { "rows": 4096, "ms": 80 }, { "rows": 65536, "ms": 1300 }],
       "source": { "basis": "estimate" }
     }
-  }
+  },
+
+  // It writes no answers.
+  "sampling": { "release": null, "presence": null }
 }

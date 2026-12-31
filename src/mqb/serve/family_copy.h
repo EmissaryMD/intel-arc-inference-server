@@ -23,6 +23,7 @@
 #include "model/limits.h"
 #include "model/model_family.h"
 #include "mqb/engine/card/card.h"
+#include "mqb/engine/copy_seats.h"
 #include "mqb/mnemosyne/kv_form.h"
 
 namespace mqb::serve {
@@ -44,9 +45,9 @@ inline std::vector<std::unique_ptr<l0::Context>> open_cards(uint32_t cards) {
 
 // The K/V form a copy runs: `flag` (--kv-cache; empty: the model's choice). A model's settings name the one its int8 prompt
 // pass is bound to, where it is.
-inline model::KvForm kv_form(const model::FamilyInfo& info, model::PromptPass pass, const std::string& flag) {
+inline model::KvForm kv_form(const model::FamilyInfo& info, mqb::prefill::Pass pass, const std::string& flag) {
   const auto& int8 = info.settings->prompt.int8;
-  const model::Int8Cache* const bound = pass == model::PromptPass::L0Int8 && int8 && int8->cache ? &*int8->cache : nullptr;
+  const model::Int8Cache* const bound = pass == mqb::prefill::Pass::L0Int8 && int8 && int8->cache ? &*int8->cache : nullptr;
   const model::KvForm own = bound ? bound->form : model::KvForm::Bf16;
   if (flag.empty()) return own;
   const model::KvForm asked = cli::parse_kv_cache_arg(flag) == mnemosyne::KvCache::Int8 ? model::KvForm::Int8 : model::KvForm::Bf16;
@@ -75,13 +76,20 @@ inline std::vector<model::CopyAsk::Option> model_options(const model::FamilyInfo
 }
 
 // A prompt chunk's most rows as `flag` (--prefill-chunk) asks; 0: none asked, the start settles them.
-inline uint32_t chunk_rows(const model::FamilyInfo& info, model::PromptPass pass, const cli::flags::Arg<std::string>& flag) {
-  const uint32_t rows = cli::prefill_chunk_asked(flag), widest = info.limits->rows(pass == model::PromptPass::L0Int8);
+inline uint32_t chunk_rows(const model::FamilyInfo& info, mqb::prefill::Pass pass, const cli::flags::Arg<std::string>& flag) {
+  const uint32_t rows = cli::prefill_chunk_asked(flag), widest = info.limits->rows(pass == mqb::prefill::Pass::L0Int8);
   if (rows > widest) throw std::runtime_error(cli::chunk_too_wide(rows, widest));
   return rows;
 }
 
-inline size_t total(const model::FamilyCard::Memory& m) { return m.weights + m.kv + m.state + m.scratch; }
+// What the share of card `rank` needs: the model's plan of it, and the landings its decode lists cross the cards through.
+inline model::FamilyCard::Memory share_of(const model::ModelFamily& family, const model::CheckpointFacts& checkpoint,
+                                          const model::CopyAsk& ask, uint32_t rank, uint32_t cards) {
+  model::FamilyCard::Memory m = family.plan(checkpoint, ask, rank, cards);
+  m.state += mqb::engine::CopySeats::bytes(family.crossings(ask, cards), cards);
+  return m;
+}
+inline size_t total(const model::FamilyCard::Memory& m) { return m.on_card(); }
 // The memory a start takes of a card for a share whose plan is `m`: the share, and the card engine's own beside it.
 inline size_t taken(const model::FamilyCard::Memory& m) { return total(m) + mqb::engine::card::Card::own_bytes(m); }
 
@@ -97,7 +105,7 @@ inline std::vector<size_t> spare(const model::ModelFamily& family, const model::
   const std::vector<size_t> beside = drafter(ask, uint32_t(memory.size()));
   std::vector<size_t> left;
   for (uint32_t r = 0; r < memory.size(); ++r) {
-    const size_t used = taken(family.plan(checkpoint, ask, r, uint32_t(memory.size()))) + of_card(beside, r) + reserve;
+    const size_t used = taken(share_of(family, checkpoint, ask, r, uint32_t(memory.size()))) + of_card(beside, r) + reserve;
     left.push_back(used < memory[r] ? memory[r] - used : 0);
   }
   return left;
@@ -127,7 +135,7 @@ inline uint32_t reach_pages(const model::ModelFamily& family, const model::Check
   const std::vector<size_t> beside = drafter(ask, cards);
   size_t loans = SIZE_MAX;
   for (uint32_t r = 0; r < cards; ++r) {
-    const model::FamilyCard::Memory m = family.plan(checkpoint, ask, r, cards);
+    const model::FamilyCard::Memory m = share_of(family, checkpoint, ask, r, cards);
     const size_t used = taken(m) + of_card(beside, r) + reserve;
     const size_t loan = step * (family.plan(checkpoint, more, r, cards).kv - family.plan(checkpoint, one, r, cards).kv);
     loans = std::min(loans, used < memory[r] ? (memory[r] - used) / loan : 0);
@@ -145,7 +153,7 @@ inline model::CopyAsk fit_pool(const model::ModelFamily& family, const model::Ch
     ask.pool_pages = 0;
     ask.max_len = most;
     for (uint32_t r = 0; r < memory.size(); ++r)
-      if (const size_t need = taken(family.plan(checkpoint, ask, r, uint32_t(memory.size()))) + reserve; need > memory[r])
+      if (const size_t need = taken(share_of(family, checkpoint, ask, r, uint32_t(memory.size()))) + reserve; need > memory[r])
         throw std::runtime_error(std::format("{} does not fit: a card has {:.2f} GB for it and it needs {:.2f} GB with "
                                              "{:.2f} GB kept free", family.info().name, memory[r] / 1e9, need / 1e9,
                                              reserve / 1e9));
@@ -162,7 +170,7 @@ inline model::CopyAsk fit_pool(const model::ModelFamily& family, const model::Ch
     const model::CopyAsk a = with(pages);
     const std::vector<size_t> beside = drafter(a, uint32_t(memory.size()));
     for (uint32_t r = 0; r < memory.size(); ++r) {
-      const model::FamilyCard::Memory m = family.plan(checkpoint, a, r, uint32_t(memory.size()));
+      const model::FamilyCard::Memory m = share_of(family, checkpoint, a, r, uint32_t(memory.size()));
       if (taken(m) + of_card(beside, r) + (whole ? m.host : 0) + reserve > memory[r]) return false;
     }
     return true;
@@ -190,7 +198,7 @@ inline model::CopyAsk fit_pool(const model::ModelFamily& family, const model::Ch
     pages = floor;
   if (pages == 0) {
     const model::CopyAsk least = with(open ? 1 : each);
-    const model::FamilyCard::Memory m = family.plan(checkpoint, least, 0, uint32_t(memory.size()));
+    const model::FamilyCard::Memory m = share_of(family, checkpoint, least, 0, uint32_t(memory.size()));
     throw std::runtime_error(std::format(
         "{} does not fit at {} positions: a card holds {:.2f} GB and needs {:.2f} GB of weights, {:.2f} GB of K/V, "
         "{:.2f} GB of state and scratch, {:.2f} GB of its drafter, with {:.2f} GB kept free - a smaller --max-len, --kv-cache int8 or "
@@ -217,13 +225,13 @@ inline model::CopyAsk fit_pool(const model::ModelFamily& family, const model::Ch
 }
 
 // The wider prompt chunks that the settings let a start of the pass take on so many cards; none: Cut::width alone.
-inline const common::jsonc::List<model::CutWidth, 4>& wider_of(const model::ModelFamily& family, model::PromptPass pass,
+inline const common::jsonc::List<model::CutWidth, 4>& wider_of(const model::ModelFamily& family, mqb::prefill::Pass pass,
                                                                uint32_t cards) {
   static constexpr common::jsonc::List<model::CutWidth, 4> kNone{};
   const model::Settings* const settings = family.info().settings;
   const model::Cut* const cut = settings ? settings->prompt.cut.find(cards) : nullptr;
   if (!cut) return kNone;
-  return pass == model::PromptPass::L0Int8 && cut->wide_l0_int8 ? cut->wide_l0_int8->wider : cut->wider;
+  return pass == mqb::prefill::Pass::L0Int8 && cut->wide_l0_int8 ? cut->wide_l0_int8->wider : cut->wider;
 }
 
 // The prompt scratch behind the pool, `ask` with the first width: a wider one of the settings for the pass on so many cards
@@ -246,7 +254,7 @@ inline model::CopyAsk widen(const model::ModelFamily& family, const model::Check
         a.chunk_rows = rows;
         const std::vector<size_t> beside = drafter(a, cards);
         for (uint32_t r = 0; r < cards; ++r)
-          if (taken(family.plan(checkpoint, a, r, cards)) + of_card(beside, r) + reserve + size_t(mb) * 1'000'000 > memory[r])
+          if (taken(share_of(family, checkpoint, a, r, cards)) + of_card(beside, r) + reserve + size_t(mb) * 1'000'000 > memory[r])
             return false;
         return true;
       });

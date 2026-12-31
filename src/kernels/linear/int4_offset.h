@@ -1,6 +1,7 @@
 #pragma once
 // The kernels of a few activation rows times a packed 4-bit weight (groups of 256 inputs with a scale and an offset
-// each, linear/rows_int4_offset.cl), and times a dense bf16 one: which binary a row count and a shape take.
+// each), of bf16 rows (linear/rows_int4_offset.cl) and of int8 codes (linear/rows_int8_int4_offset.cl), and times a dense
+// bf16 one: which binary a row count and a shape take.
 #include <filesystem>
 #include <string>
 
@@ -32,5 +33,22 @@ inline bool packed4_pairs(unsigned rows, unsigned N, bool three) {
   static const bool held = std::filesystem::exists(path(packed4_variant(32, false, true)));
   return held && rows > 16 && !three && N % 32 == 0;
 }
+
+// Of int8 codes: a binary takes up to 8, 16 or 32 rows, and a row's bits are the same in each. A work-group is 16 outputs;
+// the binary says over how many lanes.
+inline constexpr const char* kPacked4CodesEntry = "linear_rows_int8_int4_offset";
+inline std::string packed4_codes_variant(unsigned most) { return std::string(kPacked4CodesEntry) + "_M" + std::to_string(most); }
+// The one that computes K inputs and N outputs: "K<K>_N<N>_<variant>" where the build holds a binary for that shape.
+inline std::string packed4_codes_variant(unsigned most, unsigned K, unsigned N) {
+  return variant_for("K" + std::to_string(K) + "_N" + std::to_string(N), packed4_codes_variant(most));
+}
+// The rows of the smallest binary of the build that takes `rows` rows.
+inline unsigned packed4_codes_binary(unsigned rows) {
+  const auto held = [](unsigned most) { return std::filesystem::exists(path(packed4_codes_variant(most))); };
+  static const bool eight = held(8), wide = held(32);
+  return rows <= 8 && eight ? 8 : rows <= 16 || !wide ? 16 : 32;
+}
+// The most rows a launch takes.
+inline unsigned packed4_codes_rows() { return packed4_codes_binary(32); }
 
 }  // namespace kernels::linear

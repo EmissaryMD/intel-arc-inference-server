@@ -34,8 +34,10 @@ struct Cut {
   // order).
   uint32_t even = 0, even_from = 0;
   // A run that goes on in the next chunk is cut on a multiple of it, counted from its first row in this chunk: a chunk
-  // counts its sub-chunks from its own first id.
+  // counts its sub-chunks from its own first id. `by_position`: counted from the prompt's position 0, for a model that
+  // takes rows together by their positions.
   uint32_t multiple = 1;
+  bool by_position = false;
   // A run whose cut (Part::cut_from .. cut_end) has at most so many rows is never cut inside a walk, it goes whole to
   // the next chunk: its rows round by their number. 0: any run may be cut.
   uint32_t whole = 0;
@@ -48,6 +50,15 @@ struct Cut {
   // Facts'. `stride` 0: the rows a call has in flight, in whole blocks, so that no call ends short of them at a point.
   uint32_t block = 0, grid = 1, stride = 0, tail = 0, margin = 0;
 };
+// The chunks in flight at once, each with a lane of buffers: `prompt.exchange.<cards>`'s, one on one card.
+constexpr uint32_t lanes_of(const model::Settings& settings, uint32_t cards) {
+  return cards > 1 ? settings.prompt.exchange.at(cards).lanes : 1;
+}
+// The most rows of a chunk that the bf16 pass multiplies with the int4 weights as they lie: `prompt.direct_rows.<cards>`'s,
+// 0 where a model has none.
+constexpr uint32_t direct_rows(const model::Settings& settings, uint32_t cards) {
+  return settings.prompt.direct_rows ? settings.prompt.direct_rows->at(cards).rows : 0;
+}
 // A model's cut on `cards` cards at a pass, from its settings: `prompt.cut` and `prompt.exchange` (one card: one chunk
 // in flight). `deterministic`: a row's bits are the same in any chunk (--deterministic).
 Cut cut_of(const model::Settings& settings, uint32_t cards, Pass pass, bool deterministic);
@@ -69,6 +80,8 @@ struct Room {
   uint32_t images = UINT32_MAX;
   // The units take rows in sets (Run::sets), and give rows back to the host (Run::reads, PromptUnits::read).
   bool sets = false, reads = false;
+  // The bytes of a value of its embedded rows, which the rows of files are copied over (inputs.h): bf16's or fp32's.
+  uint32_t file_value_bytes = 2;
   bool operator==(const Room&) const = default;
 };
 
@@ -80,6 +93,19 @@ struct Waiting {
   uint32_t points = 0, rows = 0;
 };
 Waiting waiting(const Cut& cut, const Room& room);
+
+// What the host brings of a part while the cards read it (mqb/prefill/host_rows.h): where its rows will lie, and the event of
+// their arrival; null where the model reads none.
+struct Brought {
+  const void* rows = nullptr;
+  void* there = nullptr;
+};
+
+// Rows of files inside a chunk, which stand in place of the embedding's: rows [row, row + rows) of it, in host memory.
+struct FileRows {
+  uint32_t row = 0, rows = 0;
+  const void* values = nullptr;
+};
 
 // Rows of one run inside a chunk: [pos, pos + rows) of request `request` at the chunk's row `row0`.
 struct Part {
@@ -96,11 +122,13 @@ struct Part {
   // point at or behind the part's end (its own snapshot point, the run's next one, else its reach). The first of
   // them is row `stage` of a staging that holds the whole call's (a model that stages a lane's rows needs it not).
   uint32_t tap0 = 0, stage = 0;
+  Brought brought{};
 };
 
 // One chunk: a lane's rows through every layer.
 struct Chunk {
-  uint32_t walk = 0, index = 0;      // which walk of the call, which chunk of that walk; its lane is index % lanes
+  uint32_t walk = 0, index = 0;      // which walk of the call, which chunk of that walk
+  uint32_t lane = 0;                 // which of the lanes of buffers it has, of lanes_of()
   uint32_t of = 1;                   // the walk's chunks
   uint32_t rows = 0;
   std::span<const Part> parts{};     // one run's rows, or several runs' side by side, in the order of rows
@@ -110,11 +138,15 @@ struct Chunk {
   // rows back stay inside a request, and each request's last rows reach every card.
   fiber::UbersMeerFiber split{};
   bool heads = false;                // a part of it ends a prompt
-  bool lands = false;                // PromptUnits::landed is called for it: a part of it ends at a snapshot point
+  bool lands = false;                // the host steps in once it has ended: a part of it ends at a snapshot point
   // Where its units end beside the places rows have to cross at (order.h): every chunk of a walk alike, as the order found
   // it faster. Set before PromptUnits::begin.
   Cuts cuts = Cuts::None;
   uint32_t widest = 0;               // the most rows of a chunk of the call, by which the scratch is laid out
+  // What it reads from the host (inputs.h), set before PromptUnits::begin and before its first unit: host memory every card
+  // reads.
+  const uint32_t* ids = nullptr;     // [rows]
+  std::span<const FileRows> files{};
 };
 
 // One walk: chunks [chunk0, chunk0 + chunks) of the plan, in flight together by the cut's lanes. The
@@ -130,6 +162,7 @@ struct Plan {
   Plan& operator=(Plan&&) = default;
   Pass pass = Pass::L0;
   uint32_t cards = 1, runs = 0;
+  uint32_t lanes = 1;                // the chunks of a walk in flight at once, at most
   std::vector<Part> parts{};
   std::vector<Chunk> chunks{};
   std::vector<Walk> walks{};
@@ -188,6 +221,20 @@ Plan plan(const PlanAsk& ask, const Cut& cut,
           const std::function<fiber::UbersMeerFiber(uint32_t rows, uint32_t chunks)>& split);
 
 Facts facts(const Cut& cut, const Room& room);
+
+// A walk's chunks as those of one of a few walks, by which an order is found that holds for all near it: the widest has `rows`
+// rows, any other a quarter, a half, three quarters or all of that, whichever is nearest to its share. A chunk is one part,
+// whose rows stand about as deep as its own on average: 4,096 positions, or four times that, and so on. An order hangs on how the
+// chunks' units compare, so a walk of narrow chunks has the order of a wide one.
+struct Typical {
+  std::vector<Part> parts{};
+  std::vector<Chunk> chunks{};   // their parts lie in `parts`: moved, never copied
+  Typical() = default;
+  Typical(Typical&&) = default;
+  Typical& operator=(Typical&&) = default;
+};
+Typical typical(std::span<const Chunk> walk, uint32_t rows,
+                const std::function<fiber::UbersMeerFiber(uint32_t rows, uint32_t chunks)>& split);
 
 // The rows of request `k` where `requests` share a start's call of `rows`: the first the most, so that a chunk it ends in
 // holds the next one's too, also where the rows go to the chunks in even halves.

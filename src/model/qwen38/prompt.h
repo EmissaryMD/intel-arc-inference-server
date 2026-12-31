@@ -32,6 +32,7 @@
 #include "mqb/prefill/int8.h"
 #include "mqb/prefill/kernels.h"
 #include "mqb/prefill/prefill_chunks.h"
+#include "mqb/prefill/state_images.h"
 #include "mqb/prefill/units.h"
 
 namespace model::q38 {
@@ -53,16 +54,17 @@ class Prompt final : public mqb::prefill::PromptUnits {
   bool tails(const mqb::prefill::Plan& plan, uint32_t walk) const override;
   void tail(const mqb::prefill::Chunk& chunk, At& at) override;
   Staged staged(const mqb::prefill::Chunk& chunk, const mqb::prefill::Part& part) const override;
-  Image image(const mqb::prefill::Chunk& chunk) const override;
+  Image image(const mqb::prefill::Chunk& chunk) const override { return images_.image(chunk); }
   void walked(const mqb::prefill::Plan& plan, uint32_t walk, uint32_t ran) override;
   void end(const mqb::prefill::Plan& plan, std::span<const uint32_t> rows) override;
+  void dropped() override { images_.dropped(); }
   void head(uint32_t request) override;
 
   // The state of `request` at the snapshot point `pos` of the last call, laid out as on the card: the delta-net state,
   // the ring, the hidden row. Null: that call kept none there.
-  uint8_t* snapshot(uint32_t request, uint32_t pos) const;
+  uint8_t* snapshot(uint32_t request, uint32_t pos) const { return images_.of(request, pos); }
   size_t bytes() const;   // card memory
-  size_t image_bytes() const;   // host memory: the images of every point a walk holds, each made when a call first needs it
+  size_t image_bytes() const { return images_.most(); }   // host memory: the images of every point a walk holds
   bool int8_linears() const { return int8_ != nullptr; }   // the int8 pass's state of the linears is here
   // The same before it is made, without the weights' second form in the memory left over.
   static size_t bytes_of(const Shape& shape);
@@ -78,7 +80,6 @@ class Prompt final : public mqb::prefill::PromptUnits {
     std::unique_ptr<l0::Mem> own;     // fp32 [rows][hidden]: this card's half of a unit's product
     std::unique_ptr<l0::Mem> own_b;   // ... rounded to bf16, what crosses and folds
     std::unique_ptr<l0::Mem> land;    // bf16 [2][rows][hidden]: the other card's halves, by the unit's parity
-    std::unique_ptr<l0::Mem> ids;     // host memory, u32 [rows]; null: the pass scratch's
     std::unique_ptr<l0::Mem> words;   // host memory: mqb::blocks::Control, a part's and behind them the head's passes
     std::unique_ptr<l0::Mem> positions;   // the rotary positions, with a vision tower
     std::unique_ptr<qwen_vision::RowStage> media;
@@ -87,26 +88,21 @@ class Prompt final : public mqb::prefill::PromptUnits {
   struct Pass {
     std::vector<ChunkUnit> steps;   // several cards
     std::vector<PassRun> runs;
-    std::vector<qwen_vision::ChunkRows> media;
     std::vector<PrefillTaps> taps;
     std::vector<std::function<void(uint32_t)>> state_at;
     std::vector<uint8_t*> image;    // where the part ends at a snapshot point
     // What crosses of the last unit's halves.
     enum class Last { None, HeadRow, Every } last = Last::None;
   };
-  struct Snapshot {
-    uint32_t request = 0, pos = 0, image = 0;
-  };
 
   void rewrite_weights();
   void stage_walk(const mqb::prefill::Plan& plan, uint32_t walk);
-  void stage_chunk(const mqb::prefill::Chunk& chunk, uint32_t& image);
+  void stage_chunk(const mqb::prefill::Chunk& chunk);
   // Each card folds and norms its own rows of the chunk.
   bool splits(const mqb::prefill::Chunk& chunk) const { return d_.cards > 1 && !sums_int8_ && chunk.split.split(); }
   const Pass& pass_of(const mqb::prefill::Chunk& chunk) const { return passes_.at(chunk.index); }
-  const Lane& lane_of(const mqb::prefill::Chunk& chunk) const { return lanes_.at(chunk.index % lanes_.size()); }
+  const Lane& lane_of(const mqb::prefill::Chunk& chunk) const { return lanes_.at(chunk.lane); }
   uint8_t* resid(const Lane& l) const { return (l.resid ? *l.resid : s_.resid).as<uint8_t>(); }
-  uint32_t* ids(const Lane& l) const { return (l.ids ? *l.ids : s_.ids).as<uint32_t>(); }
   TpHalves halves(const Lane& l, uint32_t unit) const;
   void round_half(const Lane& l, uint32_t row, uint32_t n, bool fp32);
   // How unit `u`'s halves of a chunk cross, and whether the head's row alone does.
@@ -137,15 +133,15 @@ class Prompt final : public mqb::prefill::PromptUnits {
   std::unique_ptr<l0::Mem> head_slab_;         // several cards: the head's bf16 slab
   l0::Mem last_rows_;                          // bf16 [1 + requests][hidden]: the normed row a request's head reads
   std::vector<PrefillSlot> slots_;   // a request's state and pages
+  mqb::prefill::StateImages::Memory image_memory_;
+  mqb::prefill::StateImages images_;
 
   // the call's
   std::span<const mqb::prefill::Run> runs_{};
   std::vector<uint32_t> base_;                 // each run's first position
-  std::vector<Snapshot> snapshots_;
   mqb::prefill::Ends<> ends_;                           // where a request's prompt ended whose head nobody has asked for
   // the walk's
   std::vector<Pass> passes_;
-  std::vector<std::unique_ptr<l0::Mem>> images_;   // host memory, made at first use
 };
 
 }  // namespace model::q38

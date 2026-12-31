@@ -42,7 +42,7 @@ using namespace model;
 using Fiber = mqb::fiber::UbersMeerFiber;
 
 constexpr uint32_t kLen = 32768, kPages = 64;
-std::string out_dir;
+std::string out_dir, drafter_dir;
 
 struct Config {
   uint32_t cards = 1, requests = 1;
@@ -92,6 +92,7 @@ class Tapped final : public mqb::prefill::Copy {
   explicit Tapped(mqb::engine::PromptCopy& of) : of_(of) {}
   uint32_t cards() const override { return of_.cards(); }
   mqb::prefill::PromptUnits& units(uint32_t card) override { return of_.units(card); }
+  std::span<l0::Context* const> contexts() const override { return of_.contexts(); }
   Fiber::Exchange& exchange() override { return of_.exchange(); }
   Fiber::Lists& lists() override { return of_.lists(); }
   uint32_t pos(uint32_t request) const override { return of_.pos(request); }
@@ -150,9 +151,14 @@ class Unloaded final : public ModelFamily {
 class Copy {
  public:
   explicit Copy(const Config& c) : c_(c) {
-    const CopyAsk ask = settled(muse::kFamily.info(), {.max_len = kLen, .requests = c.requests, .pool_pages = kPages,
-                                .pass = c.int8_pass ? PromptPass::L0Int8 : PromptPass::L0, .drafter = mqb::speculation::kDFlash2,
-                                .draft_trees = true, .taps = {.layers = model::muse::kTaps, .window = 2048}, .deterministic = false}, c.cards);
+    CopyAsk first{.max_len = kLen, .requests = c.requests, .pool_pages = kPages,
+                  .pass = c.int8_pass ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0, .drafter = mqb::speculation::kDFlash2,
+                  .draft_trees = true, .taps = {.layers = model::muse::kTaps, .window = 2048}, .deterministic = false};
+    if (!drafter_dir.empty())
+      first.rows_beside = [](uint32_t cards, uint32_t requests) {
+        return mqb::speculation::kind_of(mqb::speculation::kDFlash2)->step_rows({.path = drafter_dir}, cards, requests);
+      };
+    const CopyAsk ask = settled(muse::kFamily.info(), first, c.cards);
     ctx_.push_back(std::make_unique<l0::Context>(0u));
     for (uint32_t r = 1; r < c.cards; ++r) ctx_.push_back(std::make_unique<l0::Context>(*ctx_[0], r));
     for (auto& x : ctx_) at.push_back(x.get());
@@ -250,7 +256,7 @@ std::map<std::string, std::vector<std::string>> steps(Copy& copy, const Config& 
     std::vector<std::string> step = copy.asked(name)[0];
     if (l.at_start) step.insert(step.begin(), start.begin(), start.end());
     const uint32_t halves = l.rows > 16 ? 2 : 1;
-    CHECK_EQ(count(step, "linear_rows_int4_offset"), size_t(4 * 52 + 1));   // a linear takes all the rows of a list
+    CHECK_EQ(count(step, "linear_rows_int8_int4_offset"), size_t(4 * 52 + 1));   // a linear takes all the rows of a list
     CHECK_EQ(count(step, "residual_step_fp32_prep"), size_t(52 * halves));
     CHECK_EQ(count(step, "attention_step_fp32_reduce_gate_quant"), size_t(39 * halves));
     CHECK_EQ(count(step, "attention_step_fp32_reduce_gate_h2"), size_t(13 * halves));
@@ -294,7 +300,7 @@ void lending(uint32_t cards) {
   const CopyAsk ask = settled(muse::kFamily.info(), {.max_len = kLen, .requests = requests, .pool_pages = start, .deterministic = false}, cards);
   const ModelFamily::PoolGrowth growth = muse::kFamily.pool_growth(ask, cards);
   CHECK(growth.start == 256 && growth.step == 32);
-  CHECK_EQ(muse::kFamily.pool_growth({.pass = PromptPass::L0Int8}, cards).step, 0u);
+  CHECK_EQ(muse::kFamily.pool_growth({.pass = mqb::prefill::Pass::L0Int8}, cards).step, 0u);
   std::vector<std::unique_ptr<l0::Context>> own;
   std::vector<l0::Context*> at;
   own.push_back(std::make_unique<l0::Context>(0u));
@@ -595,6 +601,7 @@ int main(int argc, char** argv) {
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens: a machine's card lock is not asked for
   ze_null::kernel("drafter_select", select_kernel);
   if (argc > 1) out_dir = argv[1];
+  if (argc > 2) drafter_dir = argv[2];
   if (!muse::Device::built("linear_rows_int4_offset_M8") || !muse::Device::built("residual_step_fp32_M1_W2048_R8192_TP")) {
     std::printf("muse15_card_test: SKIP, the build holds no kernel of the model\n");
     return 77;

@@ -28,7 +28,7 @@ class Card final : public FamilyCard {
   Share& share() { return share_; }
   void loaded() { share_.loaded(); }
 
-  std::span<const ListRow> lists() const override { return lists_.rows; }
+  std::span<const ListRow> lists() const override { return lists_.table.rows; }
   std::vector<ListWords> words(const ListKey& key) override;
   uint32_t record(const ListKey& key, uint32_t reach, l0::CmdList& into) override;
   PageTable page_table() override;
@@ -40,11 +40,8 @@ class Card final : public FamilyCard {
   void no_path(const ListKey& step, std::span<const StepRun> runs) override;
   void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot,
                     std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                 std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) override;
+  std::vector<mqb::speculation::CardRows> kv_tensors() const override;
   size_t state_bytes() const override;
-  size_t kv_row_bytes() const override;
   uint64_t kv_key() const override;
   void placed(uint32_t request, uint32_t pos, uint32_t pending) override;
   void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override;
@@ -53,16 +50,13 @@ class Card final : public FamilyCard {
   Memory memory() const override { return share_.size.memory(); }
 
  private:
-  const ListRow& row(const ListKey& key) const { return lists_.rows.at(key.list); }
-  bool own_rows(const ListRow& r) const;   // a request's own list that reads its rows as a table's
-  void write_rows(mqb::blocks::BatchRow* to, const StepRun& run) const;
+  const ListRow& row(const ListKey& key) const { return lists_.table.rows.at(key.list); }
+  void write_rows(mqb::blocks::BatchRow* to, const StepRun& run, uint32_t far) const;
 
-  const bool deterministic_;
   Share share_;
   const Lists lists_;
   Decode decode_;
   TapsOf taps_;
-  std::vector<std::shared_ptr<const mqb::media_tower::Placed>> media_;   // a request's image rows
   std::unique_ptr<Units> units_;
   Buffer best_host_;
   std::unique_ptr<mqb::blocks::PathMover> mover_;   // the kept paths of a step of draft trees; null: no such lists

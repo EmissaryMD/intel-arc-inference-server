@@ -170,7 +170,6 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
                                               uint32_t chunk_cap) {
   const uint32_t kC = chunk_cap;   // the rows of every per-chunk buffer below
   PrefillScratchSizes s{};
-  s.ids = size_t{kC} * sizeof(uint32_t);
   s.resid = size_t{kC} * desc.hidden * kBf16;
   s.x = size_t{kC} * x_width(desc) * kBf16;
   // S = 1, so the rectangle is [C][max int4 N] and not

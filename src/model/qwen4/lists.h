@@ -48,6 +48,7 @@ struct ListsAsk {
   bool trees = false;         // a block drafter's drafts may branch
   bool host_experts = false;  // a part of the experts can be computed on the host: a second variant of a list
   bool deterministic = false;
+  uint32_t step_rows = UINT32_MAX;   // CopyAsk's
   // Whether the best ids of the first `rows` rows of a list can be read on every card (null: no).
   std::function<bool(uint32_t rows)> best{};
   // Which binaries are built, by name (kernels::path's files).

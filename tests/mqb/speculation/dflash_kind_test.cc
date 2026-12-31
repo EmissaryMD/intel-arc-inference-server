@@ -11,6 +11,7 @@
 //   - kept rows put off to the next submission, and behind the gate in front of a draft that waits; that draft let
 //     go, dropped, asked for another request
 //   - a prompt read with two snapshot points: a chat loaded from each drafts as one that wrote the same text
+//   - a last layer that reads the whole context, by position on the pages of the model's pool
 //   - a chat's image has the same bytes on any number of cards; a request that was reset starts from nothing
 //   - a draft row scored after any sender; a tree whose nodes stand behind their parents
 //   - what the kinds of the build read of a checkpoint
@@ -138,9 +139,22 @@ uint32_t pick(const std::vector<Cand>& row, uint32_t pos, uint32_t j, uint32_t s
 
 struct Shape {
   uint32_t rows = 8, blocks = 1, lone = 0, rank = 0, cards = 1, first = 0, heads = 4, stage = 0, walks = 0;
+  uint32_t whole = 0;   // the last layer reads the whole context
 };
 size_t ring_at(const Shape& s, uint32_t layer, uint32_t p, uint32_t h) {
   return ((size_t(layer) * kWindow + p % kWindow) * s.heads + h) * sizeof(Tap);
+}
+// A layer's place for a head of position p: in the ring, or by position through a request's table of pages.
+struct Place {
+  uint8_t *k, *v;
+};
+Place place_of(const Shape& s, uint8_t* k, uint8_t* v, uint8_t* rows, const uint8_t* pages, uint32_t layer, uint32_t p, uint32_t h) {
+  if (!s.whole || layer + 1 != kLayers) return {k + ring_at(s, layer, p, h), v + ring_at(s, layer, p, h)};
+  uint8_t* const at = rows + ((size_t(get<uint32_t>(pages, p / small::kPage)) * small::kPage + p % small::kPage) * 2 * s.heads + h) * sizeof(Tap);
+  return {at, at + s.heads * sizeof(Tap)};
+}
+uint32_t first_of(bool whole, uint32_t layer, uint32_t pos) {   // position a layer reads
+  return pos > kWindow && !(whole && layer + 1 == kLayers) ? pos - kWindow : 0;
 }
 struct Block {
   uint32_t row0 = 0, rows = 0, pos = 0, k = 0, anchor = 0;
@@ -168,7 +182,8 @@ Block block_of(const Shape& s, uint32_t z, const uint8_t* table, const uint8_t* 
   return {f[0], f[1], f[2], f[3], f[4], T, uint64_t(f[7]) << 32 | f[6]};
 }
 
-// draft(shape, table, ids, ctrl, dctl, cand, unary, hid, rings k x blocks, rings v x blocks, out x blocks)
+// draft(shape, table, ids, ctrl, dctl, cand, unary, hid, rings k x blocks, rings v x blocks, out x blocks, rows by position x
+// blocks, tables of pages x blocks): the last two where a layer reads the whole context
 bool draft_kernel(const ze_null::Launch& l) {
   const auto s = l.value<Shape>(0);
   for (uint32_t z = 0; z < s.blocks; ++z) {
@@ -181,9 +196,12 @@ bool draft_kernel(const ze_null::Launch& l) {
     if (s.stage == 0)
       for (uint32_t h = 0; h < s.heads; ++h)
         for (uint32_t i = 0; i < kLayers; ++i)
-          for (uint32_t p = b.pos > kWindow ? b.pos - kWindow : 0; p < b.pos; ++p)
-            for (uint32_t kv = 0; kv < 2; ++kv)
-              for (uint32_t w : get<Tap>(l.ptr(8 + kv * s.blocks + z) + ring_at(s, i, p, h))) digest = mix(digest, w);
+          for (uint32_t p = first_of(s.whole, i, b.pos); p < b.pos; ++p) {
+            const Place at = place_of(s, l.ptr(8 + z), l.ptr(8 + s.blocks + z), s.whole ? l.ptr(8 + 3 * s.blocks + z) : nullptr,
+                                      s.whole ? l.ptr(8 + 4 * s.blocks + z) : nullptr, i, p, h);
+            for (const uint8_t* const kv : {at.k, at.v})
+              for (uint32_t w : get<Tap>(kv)) digest = mix(digest, w);
+          }
     std::vector<std::vector<Cand>> rows;
     for (uint32_t j = 0; j < b.k; ++j) {
       const size_t at = size_t(b.row0 + j) * kWidth;
@@ -221,15 +239,16 @@ bool draft_kernel(const ze_null::Launch& l) {
   return true;
 }
 
-void store(const Shape& s, uint8_t* k, uint8_t* v, const Tap& tap, uint32_t p) {
+void store(const Shape& s, uint8_t* k, uint8_t* v, uint8_t* rows, const uint8_t* pages, const Tap& tap, uint32_t p) {
   for (uint32_t i = 0; i < kLayers; ++i)
     for (uint32_t h = 0; h < s.heads; ++h) {
       const auto kv = slot(tap, p, i, s.first + h);
-      put(k + ring_at(s, i, p, h), kv[0]);
-      put(v + ring_at(s, i, p, h), kv[1]);
+      const Place at = place_of(s, k, v, rows, pages, i, p, h);
+      put(at.k, kv[0]);
+      put(at.v, kv[1]);
     }
 }
-// follow(shape, table, dctl, taps, rings k x blocks, rings v x blocks)
+// follow(shape, table, dctl, taps, rings k x blocks, rings v x blocks, rows by position x blocks, tables of pages x blocks)
 bool follow_kernel(const ze_null::Launch& l) {
   const auto s = l.value<Shape>(0);
   for (uint32_t z = 0; z < s.blocks; ++z) {
@@ -243,7 +262,8 @@ bool follow_kernel(const ze_null::Launch& l) {
     CHECK(f[0] + f[1] <= s.rows);
     for (uint32_t r = 0; r < f[1]; ++r) {
       if (!s.lone) CHECK_EQ(get<uint32_t>(l.ptr(1), f[0] + r), z);
-      store(s, l.ptr(4 + z), l.ptr(4 + s.blocks + z), get<Tap>(l.ptr(3), f[0] + r), f[2] + r);
+      store(s, l.ptr(4 + z), l.ptr(4 + s.blocks + z), s.whole ? l.ptr(4 + 2 * s.blocks + z) : nullptr,
+            s.whole ? l.ptr(4 + 3 * s.blocks + z) : nullptr, get<Tap>(l.ptr(3), f[0] + r), f[2] + r);
     }
   }
   return true;
@@ -254,21 +274,22 @@ bool project_kernel(const ze_null::Launch& l) {
   for (uint32_t r = 0; r < l.value<Shape>(0).rows; ++r) put(l.ptr(2), get<Tap>(l.ptr(1), r), r);
   return true;
 }
-// prompt(shape, pos, n, taps, ring k, ring v)
+// prompt(shape, pos, n, taps, ring k, ring v, rows by position, table of pages)
 bool prompt_kernel(const ze_null::Launch& l) {
   const auto s = l.value<Shape>(0);
   for (uint32_t r = 0; r < l.value<uint32_t>(2); ++r)
-    store(s, l.ptr(4), l.ptr(5), get<Tap>(l.ptr(3), r), l.value<uint32_t>(1) + r);
+    store(s, l.ptr(4), l.ptr(5), s.whole ? l.ptr(6) : nullptr, s.whole ? l.ptr(7) : nullptr, get<Tap>(l.ptr(3), r), l.value<uint32_t>(1) + r);
   return true;
 }
 
 // ---- the recorder ---------------------------------------------------------------------------------------------------
 
-dflash::DFlashDesc small_desc() {
+dflash::DFlashDesc small_desc(bool whole) {
   dflash::DFlashDesc d;
   d.layers = kLayers, d.hidden = small::kTapHidden, d.q_heads = 4, d.kv_heads = 4, d.head_dim = kHeadDim;
   d.vocab = small::kVocab, d.block = 8, d.mask_id = kMask, d.taps = {0, 1};
   d.window.assign(kLayers, kWindow), d.causal.assign(kLayers, false);
+  if (whole) d.window.back() = 0;
   d.sel_rank = kRank, d.sel_top_k = kWidth;
   return d;
 }
@@ -280,13 +301,13 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
     if (!alone) v.insert(v.end(), {{8, 2, 2}, {16, 4, 4}});
     return v;
   }
-  SmallRecorder(l0::Context& ctx, Way way, uint32_t rank, uint32_t cards, bool alone, bool ahead, bool pairs)
-      : way_(way), rank_(rank), cards_(cards), module_(ctx.module(file())), cand_(ctx, l0::MemKind::Device, 16 * kWidth * 4),
+  SmallRecorder(l0::Context& ctx, Way way, uint32_t rank, uint32_t cards, bool alone, bool ahead, bool pairs, bool whole)
+      : way_(way), whole_(whole), rank_(rank), cards_(cards), module_(ctx.module(file())), cand_(ctx, l0::MemKind::Device, 16 * kWidth * 4),
         unary_(ctx, l0::MemKind::Device, 16 * kWidth * 4), hid_(ctx, l0::MemKind::Device, kSlices * 16 * kRank * 4),
         pred_(ctx, l0::MemKind::Device, small::kVocab * kRank * 2), succ_(ctx, l0::MemKind::Device, pred_.size()),
         ahead_(ctx, l0::MemKind::Device, 2 * kStep * sizeof(Tap)) {
     v_.name = "small";
-    v_.desc = small_desc();
+    v_.desc = small_desc(whole);
     v_.key = 77;
     v_.rows = 16;
     v_.drafts = lists(alone);
@@ -345,6 +366,7 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
     rings(args, b.rings);
     CHECK_EQ(b.out.size(), size_t(b.list.blocks));
     args.insert(args.end(), b.out.begin(), b.out.end());
+    by_position(args, b.rings);
     launch(into, "small_block_draft", s, args);
     Left left{.any = true, .walked = s.walks != 0};
     if (v_.shares && stage == 0) left.cand = cand_.ptr(), left.unary = unary_.ptr();
@@ -360,6 +382,7 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
     ++(b.projected != 0 ? stored_ahead : stored_taps);
     std::vector<const void*> args = {b.table, b.dctl, rows};
     rings(args, b.rings);
+    by_position(args, b.rings);
     launch(into, "small_block_follow", shape(b.list.table(), b.list.blocks, b.list.lone), args);
   }
   void project(const ProjectBind& b, l0::CmdList& into) override {
@@ -375,6 +398,7 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
     k.arg_ptr(3, b.taps);
     k.arg_ptr(4, b.ring.k);
     k.arg_ptr(5, b.ring.v);
+    if (whole_) k.arg_ptr(6, b.ring.rows), k.arg_ptr(7, b.ring.pages);
     into.launch(k, 1);
   }
   // Way::Split: what the first card sends, a place a pass, and the events it signals.
@@ -394,11 +418,16 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
   }
   Shape shape(uint32_t rows, uint32_t blocks, bool lone) const {
     const Heads h = heads();
-    return {rows, blocks, lone, v_.shares ? rank_ : 0, v_.shares ? cards_ : 1, h.first, h.heads, 0, 0};
+    return {rows, blocks, lone, v_.shares ? rank_ : 0, v_.shares ? cards_ : 1, h.first, h.heads, 0, 0, whole_};
   }
   static void rings(std::vector<const void*>& args, std::span<const Ring> r) {
     for (const Ring& x : r) args.push_back(x.k);
     for (const Ring& x : r) args.push_back(x.v);
+  }
+  void by_position(std::vector<const void*>& args, std::span<const Ring> r) const {
+    if (!whole_) return;
+    for (const Ring& x : r) args.push_back(x.rows);
+    for (const Ring& x : r) args.push_back(x.pages);
   }
   void launch(l0::CmdList& into, const char* entry, const Shape& s, const std::vector<const void*>& args) {
     l0::Kernel k = module_->kernel(entry);
@@ -408,6 +437,7 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
   }
 
   const Way way_;
+  const bool whole_;
   const uint32_t rank_, cards_;
   std::shared_ptr<l0::Module> module_;
   l0::Mem cand_, unary_, hid_, pred_, succ_, ahead_;
@@ -418,16 +448,17 @@ struct SmallKind final : Kind {
   Way way;
   bool alone;   // no lists over several requests
   bool ahead;   // a step's rows are projected right behind it
+  bool whole;   // the last layer reads the whole context
   mutable Drafter* made = nullptr;
   mutable std::vector<size_t> planned{};
-  SmallKind(Way w, bool a, bool p) : way(w), alone(a), ahead(p) {}
+  SmallKind(Way w, bool a, bool p, bool all) : way(w), alone(a), ahead(p), whole(all) {}
   std::string_view name() const override { return "small"; }
   uint32_t number() const override { return kDFlash2; }
   bool fits(std::span<Taps* const>, const Load&, std::string*) const override { return true; }
   std::vector<size_t> plan(std::span<Taps* const> cards, const Load& load) const override {
     std::vector<size_t> v;
     for (Taps* t : cards)
-      v.push_back(SmallRecorder::kBytes + mqb::speculation::dflash::flow_bytes(small_desc(), {0, 4},
+      v.push_back(SmallRecorder::kBytes + mqb::speculation::dflash::flow_bytes(small_desc(whole), {0, 4},
                       mqb::speculation::dflash::places(SmallRecorder::lists(alone), t->requests()), *t, load));
     return v;
   }
@@ -442,7 +473,7 @@ struct SmallKind final : Kind {
     const std::shared_ptr<l0::Mem> sent =
         std::make_shared<l0::Mem>(*ctx.back(), l0::MemKind::Device, kPasses * SmallRecorder::kSent);
     for (uint32_t c = 0; c < ctx.size(); ++c) {
-      auto one = std::make_unique<SmallRecorder>(*ctx[c], way, c, uint32_t(ctx.size()), alone, ahead, load.pairs);
+      auto one = std::make_unique<SmallRecorder>(*ctx[c], way, c, uint32_t(ctx.size()), alone, ahead, load.pairs, whole);
       CHECK(mqb::speculation::dflash::places(one->values().drafts, taps[c]->requests()) <= kPasses);
       one->sent = sent;
       if (!own.empty()) one->events = own[c].events;
@@ -475,14 +506,14 @@ struct World {
   std::unique_ptr<mqb::engine::Copy> copy;
   uint32_t source = 0;
 
-  World(std::span<l0::Context* const> ctx, Way w, bool alone, bool ahead) : n(uint32_t(ctx.size())), way(w),
-        shares(n > 1 && w != Way::Each && w != Way::Split), kind(w, alone, ahead) {
+  World(std::span<l0::Context* const> ctx, Way w, bool alone, bool ahead, bool whole) : n(uint32_t(ctx.size())), way(w),
+        shares(n > 1 && w != Way::Each && w != Way::Split), kind(w, alone, ahead, whole) {
     model::CheckpointFacts facts;
     facts.model_type = "small";
     const model::ModelFamily* family = model::family_of(facts);
     CHECK(family != nullptr);
     const model::CopyAsk ask{.max_len = 80, .requests = 4, .pool_pages = 40, .kv = model::KvForm::Bf16,
-                             .draft_trees = true};
+                             .draft_trees = true, .taps = {.row_bytes = whole ? 2 * 4 * sizeof(Tap) : 0}};
     mqb::engine::Copy::Prompt prompt;
     prompt.cut.rows = {{0, small::kPromptRows}};
     prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3, prompt.cut.even = 8;
@@ -568,7 +599,7 @@ struct World {
     for (uint32_t r = 0; r < cards; ++r)
       for (uint32_t h = 0; h < heads; ++h)
         for (uint32_t i = 0; i < kLayers; ++i)
-          for (uint32_t p = pos > kWindow ? pos - kWindow : 0; p < pos; ++p)
+          for (uint32_t p = first_of(kind.whole, i, pos); p < pos; ++p)
             for (const Tap& t : slot(model.taps(std::span(c.text).first(p + 1)), p, i, r * heads + h))
               for (uint32_t w : t) digest[r] = mix(digest[r], w);
     Want w;
@@ -731,14 +762,17 @@ void prompt(World& w) {
   w.draft(p, 7);
   w.step(p, 4, 1);
   w.draft(p, 5);
-  std::vector<uint8_t> rows(w.conductor().kv_bytes(points[1]));
-  w.conductor().save_kv(3, 0, points[1], rows.data());
+  std::map<uint32_t, std::vector<uint8_t>> rows;   // a range of positions has an image of its own, tensor after tensor
+  for (const uint32_t at : points) {
+    rows[at].resize(w.conductor().kv_bytes(at));
+    w.conductor().save_kv(3, 0, at, rows[at].data());
+  }
   w.conductor().copier().save_wait();
   for (const uint32_t at : points) {
     Chat c{1, {ids.begin(), ids.begin() + at + 1}};
     w.conductor().reset(1);
     CHECK(w.conductor().take_pages(1, at));
-    w.conductor().load_kv(1, 0, at, rows.data());
+    w.conductor().load_kv(1, 0, at, rows.at(at).data());
     w.conductor().load_state(1, states.at(at).data(), at);
     w.conductor().set_pending(1, c.text.back());
     w.draft(c, 7);
@@ -753,6 +787,12 @@ void kinds() {
   const Wants f = kind_of(kDFlash2)->wants({.path = data + "/flash_next_dflash"});
   CHECK(std::ranges::equal(f.layers, model::kFlashNext.taps(model::DrafterKind::DFlash2)));
   CHECK_EQ(f.window, 2048u);
+  const Wants m = kind_of(kDFlash2)->wants({.path = data + "/mistral5_dflash"});   // a layer that reads the whole context
+  CHECK(std::ranges::equal(m.layers, model::kMistral5.taps(model::DrafterKind::DFlash2)));
+  CHECK_EQ(m.window, UINT32_MAX);
+  CHECK_EQ(m.row_bytes, size_t(8 * 128 * 2 * 2));
+  CHECK_EQ(m.most, 15u);
+  kind_of(kDFlash2)->check({.path = data + "/mistral5_dflash"}, model::kMistral5);
   kind_of(kDSpine)->check({.path = data + "/qwen38_dspine"}, model::kQwen38);
   kind_of(kDFlash2)->check({.path = data + "/flash_next_dflash"}, model::kFlashNext);
   bool threw = false;
@@ -791,14 +831,16 @@ int main() {
   std::vector<std::unique_ptr<l0::Context>> views;
   std::vector<l0::Context*> all{&first};
   for (uint32_t r = 1; r < 4; ++r) all.push_back(views.emplace_back(std::make_unique<l0::Context>(first, r)).get());
-  std::vector<uint8_t> image;
+  std::array<std::vector<uint8_t>, 2> images;   // with rings alone, and with a layer whose rows lie by position
   for (uint32_t n : {1u, 2u, 4u}) {
     for (Way way : {Way::Host, Way::Stages, Way::Each, Way::Split})
       for (bool alone : {false, true})
-        for (bool ahead : {false, true}) {
-          World w(std::span<l0::Context* const>(all.data(), n), way, alone, ahead);
+        for (uint32_t form = 0; form < 4; ++form) {
+          const bool ahead = form & 1, whole = form & 2;
+          if (whole && n > 1 && (way == Way::Each || way == Way::Split)) continue;   // a card keeps its own heads' rows by position
+          World w(std::span<l0::Context* const>(all.data(), n), way, alone, ahead, whole);
           SmallRecorder::stored_ahead = SmallRecorder::stored_taps = 0;
-          rounds(w, image);
+          rounds(w, images[whole]);
           prompt(w);
           CHECK_EQ(SmallRecorder::stored_ahead > 0, ahead);
           CHECK(SmallRecorder::stored_taps > 0);   // a moved path's rows are projected after the move

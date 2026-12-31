@@ -55,8 +55,16 @@ void table() {
   CHECK_EQ(count(one, ListRole::Tree), 2u);
   CHECK_EQ(count(one, ListRole::Keep), 2u);
   CHECK_EQ(count(muse::lists(8, {.tree8 = true, .tree16 = true}), ListRole::Tree), 2u);   // no linears of 32 rows
+  Built narrow = kAll;   // a drafter that takes 16 rows of a step
+  narrow.most = 16;
+  const auto beside = muse::lists(8, narrow);
+  CHECK_EQ(model::most_rows(beside), 16u);
+  CHECK_EQ(count(beside, ListRole::Tree), 2u);
+  CHECK_EQ(count(beside, ListRole::Keep), 2u);
+  CHECK_EQ(count(beside, ListRole::Best), 5u);
   for (const ListRow& l : several)
     if (l.role == ListRole::Tree) CHECK_EQ(l.run, std::min(l.rows, 16u));
+    else if (l.role == ListRole::Step) CHECK_EQ(l.run, 0u);   // a chain may be as long as the list
   CHECK_EQ(count(several, ListRole::Best), 6u);   // one for each row count of a step
   CHECK_EQ(count(plain, ListRole::Best), 5u);   // whatever the build holds
   CHECK_EQ(plain.size(), size_t(10));
@@ -222,7 +230,7 @@ void copy(std::span<const mqb::mnemosyne::CopyPiece> pieces, std::vector<uint8_t
   mqb::mnemosyne::MQBCopier::check_apart(pieces);
   for (const mqb::mnemosyne::CopyPiece& p : pieces) {
     if (p.zero) {
-      std::memset(p.dev, 0, p.count * p.row_bytes);
+      std::memset(load ? p.dev : image.data() + p.at, 0, p.count * p.row_bytes);
       continue;
     }
     for (size_t i = 0; i < p.count; ++i) {
@@ -275,7 +283,7 @@ void pages() {
     const auto pieces = [&, begin, end](Tensors& t, bool load) {
       std::vector<mqb::mnemosyne::CopyPiece> out;
       for (uint32_t c = 0; c < t.cards; ++c)
-        mqb::speculation::kv_pieces({c, t.cards}, t.of(c), begin, end, std::span(table).subspan(begin / kPage), load, out);
+        mqb::speculation::kv_pieces({c, t.cards}, t.of(c), begin, end, table, load, out);
       return out;
     };
     std::vector<uint8_t> image[2];
@@ -342,7 +350,7 @@ void held() {
       std::vector<mqb::speculation::CardRows> t{{.base = m.parts.data(), .row_bytes = 8 / cards, .holds = Holds::PageShare},
                                        {.base = m.keys.data(), .row_bytes = 4, .holds = Holds::Whole, .positions = 4}};
       if (rank + 1 == cards)
-        t.push_back({.base = m.alone.data(), .row_bytes = 4, .holds = Holds::Alone, .rewritten = true});
+        t.push_back({.base = m.alone.data(), .row_bytes = 4, .holds = Holds::Alone});
       return t;
     };
     const auto pieces = [&](std::vector<Mem>& mem, bool load) {
@@ -366,10 +374,10 @@ void held() {
     size_t bytes = 0;
     for (const mqb::mnemosyne::CopyPiece& p : save) {
       CHECK(p.plain());
-      CHECK_EQ(p.rewritten, p.at >= size_t(n) * 8 + size_t(keys) * 4);
       bytes += p.count * p.row_bytes;
     }
     CHECK_EQ(bytes, image.size());   // every byte once: a whole row is saved from one card
+    CHECK_EQ(mqb::speculation::kv_bytes({cards - 1, cards}, tensors(from[cards - 1], cards - 1), 4), 4u * 8 + 4 + 4 * 4);
     copy(save, image, false);
     copy(pieces(to, true), image, true);
     for (uint32_t c = 0; c < cards; ++c)
@@ -390,6 +398,71 @@ void held() {
     CHECK_EQ(page[1].row_bytes, size_t(2 * 4));
     CHECK(page[1].dev == from[0].keys.data() + 2 * (kPage / 4) * 4);
   }
+}
+
+// A tensor whose row needs the id behind it: the call that begins at a position writes the row before. A block's part of the
+// image is then the same bytes whether the chat ended at the block's end or went on, and blocks stored by chats that ended at
+// different places are together the rows of one that did not stop.
+void behind() {
+  using mqb::speculation::CardRows;
+  constexpr uint32_t kPage = mqb::mnemosyne::kKvPage, kPages = 4, kNone = 0xEE;
+  const std::vector<uint32_t> table{2, 0, 1};
+  const std::vector<uint32_t> ends{16, kPage, kPage + 32, 2 * kPage, 2 * kPage + 80};
+  for (const uint32_t cards : {1u, 2u, 3u, 4u})
+    for (const CardRows& form : {CardRows{.row_bytes = 8, .holds = CardRows::Holds::Alone, .behind = true}, CardRows{.row_bytes = 32, .holds = CardRows::Holds::Alone, .behind = true, .turned = 16},
+                                 CardRows{.row_bytes = 8, .holds = CardRows::Holds::Alone, .positions = 4, .behind = true},
+                                 CardRows{.row_bytes = 8, .holds = CardRows::Holds::Whole, .behind = true}, CardRows{.row_bytes = 4, .holds = CardRows::Holds::Share, .behind = true}}) {
+      using Mem = std::vector<std::vector<uint8_t>>;   // a card each
+      const size_t each = kPage / form.positions;
+      const Mem none(cards, std::vector<uint8_t>(kPages * each * form.row_bytes, uint8_t(kNone)));
+      // where byte `b` of row `r` lies
+      const auto at = [&](uint32_t r, size_t b) {
+        const size_t row = table[r / each] * each + r % each;
+        return form.turned == 1 ? row * form.row_bytes + b : (row / 16 * 16 * (form.row_bytes / 4) + b / 4 * 16 + row % 16) * 4 + b % 4;
+      };
+      const auto value = [&](uint32_t c, uint32_t r, size_t b) {
+        return uint8_t(r * 7 + r / 251 + b * 3 + (form.holds == CardRows::Holds::Share ? c * 101 : 0));
+      };
+      const auto rows_at = [&](uint32_t end) { return (end - 1) / form.positions; };   // what the calls up to `end` have written
+      const auto chat = [&](uint32_t end) {
+        Mem m = none;
+        for (uint32_t c = 0; c < cards; ++c)
+          for (uint32_t r = 0; r < rows_at(end); ++r)
+            for (size_t b = 0; b < form.row_bytes; ++b) m[c][at(r, b)] = value(c, r, b);
+        return m;
+      };
+      const auto move = [&](Mem& m, uint32_t begin, uint32_t end, bool load, std::vector<uint8_t>& image, bool front = true) {
+        std::vector<mqb::mnemosyne::CopyPiece> pieces;
+        for (uint32_t c = 0; c < cards; ++c) {
+          CardRows t = form;
+          if (form.holds != CardRows::Holds::Alone || c + 1 == cards) t.base = m[c].data();
+          mqb::speculation::kv_pieces({c, cards}, {&t, 1}, begin, end, table, load, pieces, front);
+        }
+        copy(pieces, image, load);
+      };
+      Mem whole = chat(3 * kPage), back = none;
+      for (size_t i = 0; i < ends.size(); ++i) {
+        const uint32_t from = ends[i] >= kPage ? (ends[i] - 1) / kPage * kPage : 0;
+        Mem ended = chat(ends[i]);
+        // every byte is written, also where there is no row: whatever lay there before
+        const size_t bytes = mqb::speculation::kv_bytes({0, cards}, {&form, 1}, ends[i] - from);
+        std::vector<uint8_t> on(bytes, 0x55), there(bytes, 0xAA);
+        move(whole, from, ends[i], false, on);
+        move(ended, from, ends[i], false, there);
+        CHECK(on == there);
+        if (ends[i] % kPage == 0 || i + 1 == ends.size()) move(back, from, ends[i], true, there);
+        if (ends[i] == 2 * kPage) {   // behind a page that has its last row: it is left alone
+          Mem page = none;
+          move(page, from, ends[i], true, there, /*front=*/false);
+          for (uint32_t c = 0; c < cards; ++c) CHECK_EQ(int(page[c][at(uint32_t(each) - 1, 0)]), int(kNone));
+        }
+      }
+      const Mem want = chat(ends.back());
+      for (uint32_t c = 0; c < cards; ++c) {
+        if (form.holds == CardRows::Holds::Alone && c + 1 != cards) CHECK(back[c] == none[c]);
+        else CHECK(back[c] == want[c]);
+      }
+    }
 }
 
 // A tensor whose rows lie turned in tiles of 16 positions, as a sparse attention's keys do, held by the first of two cards:
@@ -413,7 +486,7 @@ void turned() {
       for (uint32_t c = 0; c < 2; ++c) {
         const CardRows t{.base = c == 0 ? reinterpret_cast<uint8_t*>(mem.data()) : nullptr, .row_bytes = kRow,
                          .holds = CardRows::Holds::Alone, .turned = 16};
-        mqb::speculation::kv_pieces({c, 2}, std::span(&t, 1), begin, end, std::span(table).subspan(begin / kPage), load, out);
+        mqb::speculation::kv_pieces({c, 2}, std::span(&t, 1), begin, end, table, load, out);
       }
       return out;
     };
@@ -432,6 +505,7 @@ int main() {
   rings();
   pages();
   held();
+  behind();
   turned();
   std::printf("muse15_lists_test: the lists, the steps' words and the images of a chat\n");
 }

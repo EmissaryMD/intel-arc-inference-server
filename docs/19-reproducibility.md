@@ -30,17 +30,21 @@ A request's ids do not depend on:
 | Qwen4-35B-A3B | every case | every case |
 | Qwen3.8-Flash-Next | (two cards only) | every case |
 | Qwen3.8-27B | every case; with `--prefill-backend l0-int8`, prefix cache hits and prompts read beside other requests need `--deterministic` | the same |
-| Inkling 2 Mini | every case; a verify deep in the cache (past 16,384 positions) needs `--deterministic` | the same |
+| Inkling 2 Mini | every case | every case |
 | Muse Glimmer 1.5 | every case; with `--prefill-backend l0-int8`, prefix cache hits need `--deterministic` | the same |
+| Mistral 5 Nano | (two cards only) | every case |
 
 `replica` runs one card's path on each card, so it holds as one card does. "Every case" means alone, again, beside
 2, 4 and 8 other requests, after a prefix cache hit, greedy and seeded, with the proposer and with `--spec off`.
 Follow-up turns over an earlier answer hold on every model with `--deterministic`.
 
-Two models choose a greedy request's ids in a shorter way while it is alone: a coarse copy of the output layer names 64
-candidates and the full layer ranks those, where beside other requests it ranks every id. The two part only where the
-best id is not among the 64. Qwen3.8-27B does so on one card in a step with drafts, `--deterministic` included; Inkling 2
-Mini on one card and two, and with `--deterministic` it always ranks every id.
+Inkling 2 Mini's attention over the whole chat has two forms that round differently, one for the first 16,384 positions and
+one that costs less behind them. The position of a token alone decides which one computes it.
+
+Two models have a second, shorter way to a greedy id: a coarse copy of the output layer names 64 candidates and the full
+layer ranks those, so an id outside the 64 is missed. Every step takes it for the ids of a request that no sampler or
+grammar reads the logits of, alone and beside other requests, so its company changes none of them. Qwen3.8-27B does so on
+one card beside a drafter, Inkling 2 Mini on one card and two. With `--deterministic` every id is the best of all.
 
 The prompt pass and the number of cards decide which products of a model multiply in int8 and which in bf16, and on
 Qwen3.8-27B the rows of a pass too (below). The free memory, the number of requests, the drafter and which card it is do
@@ -52,14 +56,13 @@ not: every card of a copy multiplies in the same forms, and a start where one do
 
 - **answers computed again.** A follow-up turn that resends an earlier answer runs that answer through the prompt
   pass: about 0.17 ms an answer id on Qwen4-35B-A3B one card, so a 377-id answer adds 48 ms to the next turn's first
-  id.
+  id. Mistral 5 Nano's prompt pass takes the rows of its delta net 16 at a time and its steps take them one by one, so
+  the two round differently there too.
 - **Qwen3.8-27B on `--prefill-backend l0-int8`.** By default a prompt chunk of 320 rows or fewer on one card,
   256 on two, runs its linears in bf16 for speed, a longer one in int8, so a row's bits depend on the chunk it falls in: a prefix cache
   hit reads its tail in a shorter pass than a cold run, and prompts that arrive together share one pass. The widest pass
   may follow `--max-len`, and with it which rows fall into a short last one. The flag keeps
   the int8 linears at every pass width. On the default `--prefill-backend l0` the guarantee holds without the flag.
-- **Inkling 2 Mini deep verify.** Past 16,384 positions, verify rows by default take a faster split attention. The
-  flag keeps the row attention there.
 - **Muse Glimmer 1.5 prefix cache hits on `--prefill-backend l0-int8` and answer recomputation.** By default a
   chunk of up to 192 rows (384 on two cards) past 4,096 positions reads the global layers' keys in spans cut from
   the chunk's own length and depth, and a hit restores wherever a snapshot sits, so a hit's tail rounds differently

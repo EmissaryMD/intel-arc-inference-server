@@ -509,6 +509,7 @@ than the model's plug-in takes. [21-adding-a-model.md](21-adding-a-model.md#the-
 | `qwen4` | Qwen4-35B-A3B |
 | `flash_next` | Qwen3.8-Flash-Next, on the plug-in in `qwen4` |
 | `inkling2` | Inkling 2 Mini |
+| `mistral5` | Mistral 5 Nano |
 | `d1` | d1-Omni-2B and d1-2B |
 
 - **By split.** A value that depends on the number of cards stands under the split: the number of cards that share one

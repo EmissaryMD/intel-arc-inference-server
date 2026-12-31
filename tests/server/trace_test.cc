@@ -20,6 +20,7 @@
 
 #include "check.h"
 #include "mqb/chat/dialects/qwen_xml.h"
+#include "server/comes.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -75,7 +76,7 @@ struct Collector {
   // The spans once there are `n` (the exporter sends after the request's response).
   std::vector<json> wait_spans(size_t n) {
     std::unique_lock<std::mutex> lock(mu);
-    if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return spans.size() >= n; })) {
+    if (!cv.wait_for(lock, kHang, [&] { return spans.size() >= n; })) {
       std::fprintf(stderr, "collector: %zu spans, waited for %zu\n", spans.size(), n);
       std::exit(1);
     }
@@ -83,7 +84,7 @@ struct Collector {
   }
   void wait_posts(int n) {
     std::unique_lock<std::mutex> lock(mu);
-    CHECK(cv.wait_for(lock, std::chrono::seconds(10), [&] { return posts >= n; }));
+    CHECK(cv.wait_for(lock, kHang, [&] { return posts >= n; }));
   }
   size_t count() {
     std::lock_guard<std::mutex> lock(mu);

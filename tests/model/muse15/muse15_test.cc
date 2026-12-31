@@ -104,7 +104,6 @@ int main(int argc, char** argv) {
   CHECK_EQ(d.fq4_bytes(256, 1), 132u);
   CHECK_EQ(d.text_weight_bytes(), size_t(14361904128ull));
   CHECK_EQ(d.sliding_kv_bytes(), 1024u);
-  CHECK_EQ(d.global_kv_bytes(), 320u);
 
   // --- config.json -------------------------------------------------------------
   const std::string cfg = slurp(dir + "/config.json");

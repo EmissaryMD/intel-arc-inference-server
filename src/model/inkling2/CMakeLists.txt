@@ -9,7 +9,7 @@ b70_target_kernel_dir(b70_inkling2_media)
 add_library(b70_inkling2_family STATIC family.cc card.cc lists.cc share.cc decode.cc expert_forms.cc prompt.cc state.cc
                                        taps.cc dspark.cc tensors.cc)
 target_include_directories(b70_inkling2_family PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70_inkling2_family PUBLIC b70_l0 b70_row_moves b70_model b70_inkling2_model b70_mqb_loader
+target_link_libraries(b70_inkling2_family PUBLIC b70_l0 b70_row_moves b70_model b70_mqb_lists b70_inkling2_model b70_mqb_loader
                       b70_inkling2_media b70_mqb_expert_layer b70_mqb_speculation PRIVATE b70_plan b70_dflash_plan)
 b70_target_kernel_dir(b70_inkling2_family)
 # Its chat format (chat.h): what the template is asked and the parser of an answer. Host only.

@@ -133,8 +133,33 @@ class Packed4Ranking final : public Ranking {
   const Packed4Head h_;
 };
 
+class RowsRanking final : public Ranking {
+ public:
+  RowsRanking(blocks::StepLinear head, std::string candidates) : head_(head), candidates_(std::move(candidates)) {}
+
+  const void* rank(Launcher& launch, l0::CmdList& into, const Scratch& t, uint32_t rows, uint32_t) override {
+    const uint32_t R = rows - 1;
+    launch(into, head_, R, at(t.x->ptr(), size_t(head_.w.K) * 2), t.logits->ptr());
+    launch(into, candidates_, "drafter_candidate_select1", kernels::drafter::kWg, {packed4_top_chunks(head_.w.N), R},
+           t.logits->ptr(), t.top->ptr());
+    launch(into, candidates_, "drafter_candidate_values", kernels::drafter::kWg, {R}, t.top->ptr(), t.cand->ptr(), t.unary->ptr());
+    return t.x->ptr();
+  }
+  void base(Launcher&, l0::CmdList&, const Scratch&, uint32_t) override {
+    throw std::logic_error("dflash: base logits over a head for any rows");
+  }
+  void join(Launcher&, l0::CmdList&, const Scratch&, uint32_t) override {}
+
+ private:
+  const blocks::StepLinear head_;
+  const std::string candidates_;
+};
+
 }  // namespace
 
+std::unique_ptr<Ranking> rows_ranking(blocks::StepLinear head, std::string candidates) {
+  return std::make_unique<RowsRanking>(head, std::move(candidates));
+}
 std::unique_ptr<Ranking> int8_ranking(Int8Head head) { return std::make_unique<Int8Ranking>(std::move(head)); }
 std::unique_ptr<Ranking> packed4_ranking(Packed4Head head) { return std::make_unique<Packed4Ranking>(std::move(head)); }
 model::LandingAsk ids_landing(uint32_t draft_rows) {

@@ -1,19 +1,18 @@
 #pragma once
-// DFlash 2's selector scores on the host for any sender. The draft list's walk (drafter/select.cl) scores a row's 16
+// DFlash 2's selector scores on the host for any sender. The draft list's walk (drafter/select.cl) scores a row's
 // candidates after one sender only, the id it chose in the row before; a draft tree (mqb/draft_tree/draft_tree.h) also needs
 // them after the candidates it did not choose:
 //   S[c] = unary[j][c] + sum over r of pred[sender][r] * hid[j + 1][r] * succ[cand[j][c]][r]
 // or, for a drafter with a cap (drafter/select.cl's SEL_CAP), cap * tanh(S[c] / cap).
 // The sum runs in another order than the kernel's, so for the walk's own sender a score equals the kernel's up to
 // fp32 rounding. The scores only choose which drafts are verified, never an id.
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #include "common/noise.h"
-#include "mqb/speculation/dflash/dflash_control.h"
 
 namespace mqb::speculation::dflash {
 
@@ -25,11 +24,10 @@ struct PairView {
   float cap = 0.0f;   // 0: none
 };
 
-// draft row j's candidates scored after the id `sender` (row 0: the anchor)
-inline void pair_row(const PairView& v, const DFlashDraftOut& o, uint32_t j, uint32_t sender, float* out /*[16]*/) {
+// draft row j's `width` candidates `cand` and their logits `unary` scored after the id `sender` (row 0: the anchor)
+inline void pair_row(const PairView& v, const uint32_t* cand, const float* unary, uint32_t width, uint32_t j,
+                     uint32_t sender, float* out /*[width]*/) {
   constexpr uint32_t kLanes = 16;   // the rank is a multiple of it (drafter/select.cl)
-  const uint32_t* cand = o.cand_row(j);
-  const float* unary = o.unary_row(j);
   const auto bf16 = [](uint16_t h) { return std::bit_cast<float>(uint32_t(h) << 16); };
   std::array<float, PairView::kMaxRank> sent;   // the sender's part of every candidate's sum
   if (sender < v.vrows) {
@@ -37,7 +35,7 @@ inline void pair_row(const PairView& v, const DFlashDraftOut& o, uint32_t j, uin
     const float* h = v.hid + size_t(j + 1) * v.rank;
     for (uint32_t r = 0; r < v.rank; ++r) sent[r] = bf16(p[r]) * h[r];
   }
-  for (uint32_t c = 0; c < DFlashDraftOut::kTopK; ++c) {
+  for (uint32_t c = 0; c < width; ++c) {
     float lane[kLanes] = {};
     if (sender < v.vrows && cand[c] < v.vrows) {
       const uint16_t* s = v.succ + size_t(cand[c]) * v.rank;
@@ -51,32 +49,36 @@ inline void pair_row(const PairView& v, const DFlashDraftOut& o, uint32_t j, uin
   }
 }
 
+// A block's drafts as the host walked them.
+struct Walk {
+  std::vector<uint32_t> ids, chosen;   // [k]: draft j's id, and its place among row j's candidates
+  std::vector<float> scores;           // [k][width]
+};
 // drafter/select.cl's walk on the host, for a pass whose candidates come together here (a drafter over two cards): each of the
 // block's k draft rows takes the candidate with the largest score after the id the row before took (row 0: the anchor),
-// with a sampled request's noise at its temperature, and `o` is the readback the kernel writes. `cand` / `unary`: the
-// block's first draft row, 16 a row.
-inline void walk_rows(const PairView& v, const uint32_t* cand, const float* unary, uint32_t k, uint32_t pos,
-                      uint32_t anchor, float T, uint64_t seed, DFlashDraftOut& o) {
-  constexpr uint32_t C = DFlashDraftOut::kTopK, kSalt = 1u << 30;
-  o.k = k = std::min(k, DFlashDraftOut::kRows - 1);
-  o.anchor = anchor;
-  o.pos = pos;
-  std::copy_n(cand, size_t(k) * C, o.cand[0]);
-  std::copy_n(unary, size_t(k) * C, o.unary[0]);
+// with a sampled request's noise at its temperature. `cand` / `unary`: the block's first draft row, `width` a row.
+inline Walk walk_rows(const PairView& v, const uint32_t* cand, const float* unary, uint32_t width, uint32_t k,
+                      uint32_t pos, uint32_t anchor, float T, uint64_t seed) {
+  constexpr uint32_t kSalt = 1u << 30;
+  Walk o;
+  o.scores.resize(size_t(k) * width);
   for (uint32_t j = 0, from = anchor; j < k; ++j) {
-    pair_row(v, o, j, from, o.scores[j]);
+    const uint32_t* const ids = cand + size_t(j) * width;
+    float* const s = &o.scores[size_t(j) * width];
+    pair_row(v, ids, unary + size_t(j) * width, width, j, from, s);
     uint32_t best = 0;
     float most = NAN;   // the first score that is a number, then any larger
-    for (uint32_t c = 0; c < C; ++c) {
-      float x = o.scores[j][c];
-      if (T != 0.0f) x = x / T - std::log(-std::log1p(-common::murmur3_uniform(seed, pos + j + kSalt, cand[j * C + c])));
+    for (uint32_t c = 0; c < width; ++c) {
+      float x = s[c];
+      if (T != 0.0f) x = x / T - std::log(-std::log1p(-common::murmur3_uniform(seed, pos + j + kSalt, ids[c])));
       if (!(x > most) && !(std::isnan(most) && !std::isnan(x))) continue;
       most = x;
       best = c;
     }
-    o.chosen[j] = best;
-    o.ids[j] = from = cand[j * C + best];
+    o.chosen.push_back(best);
+    o.ids.push_back(from = ids[best]);
   }
+  return o;
 }
 
 }  // namespace mqb::speculation::dflash

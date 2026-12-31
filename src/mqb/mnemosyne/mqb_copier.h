@@ -60,7 +60,7 @@ struct CopyPiece {
   // a restore writes zeros there and reads nothing of the image; a save writes zeros at its place in the image
   bool zero = false;
   size_t dev_end = 0;   // where the piece ends inside its device allocation, in bytes (strided pieces say it)
-  // rows the slot's next call may rewrite (a drafting head's last K/V row, the part of a point's image that still lies
+  // rows the slot's next call may rewrite (a drafter's own, the part of a point's image that still lies
   // in the slot's state): a save of them is waited for as the state's is
   bool rewritten = false;
   size_t dev_step() const { return dev_pitch ? dev_pitch : row_bytes; }

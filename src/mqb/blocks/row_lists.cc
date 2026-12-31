@@ -5,6 +5,7 @@
 #include <string>
 #include <utility>
 
+#include "mqb/berghain/lists.h"
 
 namespace mqb::blocks {
 
@@ -12,22 +13,16 @@ using model::ListRole;
 using model::ListRow;
 using model::StepRun;
 
-std::vector<ListRow> row_lists(uint32_t requests, bool trees) {
-  std::vector<ListRow> t;
-  const uint32_t most = std::min(kListRows, requests * kRunRows);
-  const auto add = [&](ListRole role, uint32_t rows) {
-    t.push_back({.role = role, .rows = rows, .least = 1, .most = runs_of(rows, requests), .at_start = role == ListRole::Step && rows == 1,
-                 .run = std::min(rows, kRunRows), .whole = role == ListRole::Step || role == ListRole::Tree});
-  };
-  for (uint32_t rows = 1; rows <= most; ++rows) add(ListRole::Step, rows);
-  if (trees)
-    for (uint32_t rows = 3; rows <= most; ++rows) add(ListRole::Tree, rows);   // two rows are a chain
-  for (uint32_t rows = 2; rows <= most; ++rows) {
-    add(ListRole::Keep, rows);
-    t.back().kept = ListRow::kAny;
-  }
-  for (uint32_t rows = 1; rows <= most; ++rows) add(ListRole::Best, rows);
-  return t;
+std::vector<ListRow> row_lists(uint32_t requests, bool trees, uint32_t step_rows) {
+  using mqb::berghain::rows_from;
+  constexpr auto kAny = mqb::berghain::ListGroup::Of::Any;
+  std::vector<mqb::berghain::ListGroup> groups{
+      {.of = kAny, .rows = rows_from(1, kListRows), .run = kRunRows, .whole = true, .start_upto = 1}};
+  if (trees)   // two rows are a chain
+    groups.push_back({.role = ListRole::Tree, .of = kAny, .rows = rows_from(3, kListRows), .run = kRunRows, .whole = true});
+  groups.push_back({.role = ListRole::Keep, .of = kAny, .rows = rows_from(2, std::min(kListRows, requests * kRunRows))});
+  groups.push_back({.role = ListRole::Best, .of = kAny});
+  return mqb::berghain::list_table(groups, {.requests = requests, .step_rows = step_rows}).rows;
 }
 
 void chain_words(std::span<RowWords> row, uint32_t first, uint32_t n, uint32_t request, uint32_t pos, uint32_t pages) {
@@ -44,6 +39,16 @@ void chain_words(std::span<RowWords> row, uint32_t first, uint32_t n, uint32_t r
     r.back[1] = before.back[0];
     r.back[2] = before.back[1];
   }
+}
+
+BlockSpan run_blocks(std::vector<BlockWords>& to, const RunWords& run, uint32_t at, uint32_t pos, uint32_t every) {
+  const uint32_t first = uint32_t(to.size());
+  for (uint32_t done = 0; done < run.rows;) {
+    const uint32_t rows = std::min(run.rows - done, every - (pos + done) % every);
+    to.push_back({run.row0 + done, rows, run.request, at});
+    done += rows;
+  }
+  return {first, uint32_t(to.size()) - first};
 }
 
 StepWords step_words(const ListRow& list, std::span<const StepRun> runs, uint32_t stride, uint32_t requests, uint32_t max_len) {

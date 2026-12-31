@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "common/json_reflect.h"
+#include "mqb/loader/config_check.h"
 #include "kernels/shape_suffix.h"
 
 namespace model {
@@ -122,10 +123,6 @@ void make_ab_rows(ModelDesc& d) {
                {"linear_attn.in_proj_a", "linear_attn.in_proj_b"}, d.gdn_ab_n()};
 }
 
-[[noreturn]] void bad(const ModelDesc& d, const std::string& what) {
-  throw std::runtime_error("config.json: " + what + " - " + d.name + " (model/qwen38/desc.h) is not written for it");
-}
-
 // config.json's keys held to the descriptor by common::json::expect, in the order the checks run: a member without an
 // initializer is required, the rest may be absent (their initializer is the class default the engine is written for).
 struct WrapperKeys {   // the ConditionalGeneration wrapper around the text model
@@ -143,20 +140,9 @@ struct TextKeys {
   std::string hidden_act = "silu";
 };
 
-// layer_types, when listed: `layers` entries, full attention exactly where ModelDesc::is_fa.
-void check_layer_types(const ModelDesc& d, const common::json::Value& t) {
-  const common::json::Value* lt = t.find("layer_types");
-  if (!lt) return;
-  if (!lt->is_array() || lt->arr().size() != d.layers)
-    bad(d, "'layer_types' is not a list of num_hidden_layers (" + std::to_string(d.layers) + ") entries");
-  for (uint32_t l = 0; l < d.layers; ++l) {
-    const common::json::Value& v = lt->arr()[l];
-    const char* want = ModelDesc::is_fa(l) ? "full_attention" : "linear_attention";
-    if (!v.is_string() || v.str() != want)
-      bad(d, "'layer_types'[" + std::to_string(l) + "] is " + (v.is_string() ? "'" + v.str() + "'" : "not a string") +
-                 ", the descriptor has '" + want + "' (full attention at 3, 7, ..., 63)");
-  }
-}
+// layer_types, where the file has it.
+constexpr std::array kLayers =
+    std::to_array<mqb::loader::LayerName<bool>>({{"full_attention", true}, {"linear_attention", false}});
 
 void finish(ModelDesc& d, const TableTuning& t) {
   d.table = make_table(d, t);
@@ -274,14 +260,11 @@ const ModelDesc& qwen38() {
 uint32_t ModelDesc::ffn_fold_s() const { return shape(mqb::blocks::LinearId::Down).S; }
 
 void check_qwen38_config(const ModelDesc& d, const common::json::Value& c) {
-  if (!c.is_object()) bad(d, "not a JSON object");
-  const auto fail = [&](const std::string& what) { bad(d, what); };
-  const common::json::Value* text = c.find("text_config");
-  if (text && !text->is_object()) bad(d, "'text_config' is not an object");
-  const common::json::Value& t = text ? *text : c;
+  const mqb::loader::ConfigCheck bad(d.name, "model/qwen38/desc.h");
+  const common::json::Value& t = bad.text(c);
   if (&t != &c)   // the checkpoints: a ConditionalGeneration wrapper around the text model
-    common::json::expect(c, WrapperKeys{.model_type = "qwen3_5", .tie_word_embeddings = d.tied_embeddings}, fail);
-  if (&t == &c || t.find("model_type")) common::json::expect(t, TextType{"qwen3_5_text"}, fail);
+    common::json::expect(c, WrapperKeys{.model_type = "qwen3_5", .tie_word_embeddings = d.tied_embeddings}, bad);
+  if (&t == &c || t.find("model_type")) common::json::expect(t, TextType{"qwen3_5_text"}, bad);
   common::json::expect(
       t,
       TextKeys{.num_hidden_layers = d.layers, .hidden_size = d.hidden, .intermediate_size = d.intermediate,
@@ -291,27 +274,15 @@ void check_qwen38_config(const ModelDesc& d, const common::json::Value& c) {
                .linear_key_head_dim = Qwen35::kGdnHeadDim, .linear_value_head_dim = Qwen35::kGdnHeadDim,
                .linear_conv_kernel_dim = uint32_t(mqb::blocks::DeltaBlock::kTaps), .attn_output_gate = true,
                .tie_word_embeddings = d.tied_embeddings},
-      fail);
-  check_layer_types(d, t);
-  // rope_parameters (transformers 5) or the top-level keys: the default RoPE at Qwen35::kRopeTheta over the first
-  // Qwen35::kRotaryDim of head_dim.
-  double theta = 0, partial = 0;
-  if (const common::json::Value* rp = t.find("rope_parameters"); rp && rp->is_object()) {
-    if (const common::json::Value* ty = rp->find("rope_type"); ty && (!ty->is_string() || ty->str() != "default"))
-      bad(d, "'rope_parameters.rope_type' is " +
-                 (ty->is_string() ? "'" + ty->str() + "'" : std::string("not a string")) +
-                 ", only 'default' is implemented");
-    if (const common::json::Value* v = rp->find("rope_theta"); v && v->is_number()) theta = v->num();
-    if (const common::json::Value* v = rp->find("partial_rotary_factor"); v && v->is_number()) partial = v->num();
-  }
-  if (theta == 0)
-    if (const common::json::Value* v = t.find("rope_theta"); v && v->is_number()) theta = v->num();
-  if (partial == 0)
-    if (const common::json::Value* v = t.find("partial_rotary_factor"); v && v->is_number()) partial = v->num();
-  if (theta != Qwen35::kRopeTheta) bad(d, "'rope_theta' is " + std::to_string(theta) + ", not 1e7");
+      bad);
+  if (const common::json::Value* types = t.find("layer_types"))
+    mqb::loader::check_layer_kinds(types, "layer_types", d.layers, kLayers, ModelDesc::is_fa, bad);
+  // the default RoPE at Qwen35::kRopeTheta over the first Qwen35::kRotaryDim of head_dim
+  const auto [theta, partial] = bad.rope(t);
+  if (theta != Qwen35::kRopeTheta) bad("'rope_theta' is " + std::to_string(theta) + ", not 1e7");
   if (partial != double(Qwen35::kRotaryDim) / Qwen35::kFaHeadDim)
-    bad(d, "'partial_rotary_factor' is " + std::to_string(partial) + ", not 0.25 (RoPE on the first " +
-               std::to_string(Qwen35::kRotaryDim) + " of head_dim's " + std::to_string(Qwen35::kFaHeadDim) + ")");
+    bad("'partial_rotary_factor' is " + std::to_string(partial) + ", not 0.25 (RoPE on the first " +
+            std::to_string(Qwen35::kRotaryDim) + " of head_dim's " + std::to_string(Qwen35::kFaHeadDim) + ")");
 }
 
 }  // namespace model

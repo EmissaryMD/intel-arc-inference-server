@@ -15,7 +15,7 @@ namespace mqb::blocks {
 inline Matrix matrix(const loader::Slot& s, uint32_t slices = 1) {
   using Out = loader::Form;
   using In = Matrix::Form;
-  Matrix m{.K = s.K, .N = s.N, .data = s.ptr(), .scales = s.scales()};
+  Matrix m{.K = s.K, .N = s.N, .data = s.ptr(), .scales = s.scales(), .hadamard = s.hadamard};
   switch (s.way.out) {
     case Out::Columns: m.form = In::Int4, m.slices = slices, m.layout = s.way.bits == 8 ? 4 : 0; return m;
     case Out::Tiles: m.form = In::Int4, m.slices = slices, m.layout = 1; return m;

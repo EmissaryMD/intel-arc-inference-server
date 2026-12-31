@@ -1,6 +1,6 @@
 #pragma once
 // A routed expert computed on the CPU where it lies in host memory: what every form of an expert gives the host's side
-// (mqb/experts/host.h), which knows no form. The CPU takes part in lists of up to Host::kRows (16) rows; the card reads
+// (mqb/experts/host.h), which knows no form. The CPU takes part in lists of up to kHostRows rows; the card reads
 // every expert of a longer one itself.
 #include <cstdint>
 

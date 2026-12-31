@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
   }
   std::vector<model::KvForm> forms(info.kv_forms.begin(), info.kv_forms.end());
   for (const uint32_t cards : info.settings->cards())
-    for (const model::PromptPass pass : info.passes)
+    for (const mqb::prefill::Pass pass : info.passes)
       for (const model::KvForm kv : forms)
         for (uint32_t at = 0; 1u << (at / 2) <= info.requests_a_card * cards; ++at) {   // 1, 2, 4 .. requests
           const bool trees = at % 2 != 0;
@@ -77,8 +77,7 @@ int main(int argc, char** argv) {
             const model::Qwen4ExpDesc one = cards > 1 ? model::q4_tp_card(m.desc, 0) : m.desc;
             const mqb::experts::Segment seg = model::qwen4::pool_seg(m.desc, cards > 1, m.head);
             for (uint32_t r = 0; r < cards; ++r) {
-              const auto& tier = r ? x.s.tier1 : x.s.tier;
-              const double host = tier ? double(model::qwen4::host_bytes(*tier, one)) : 0, lent = double(seg.bytes[r]) * x.s.pool_borrow;
+              const double host = x.s.tier.empty() ? 0 : double(model::qwen4::host_bytes(x.s.tier[r], one)), lent = double(seg.bytes[r]) * x.s.pool.borrow;
               x.off += std::max(0.0, host - lent) / 1e9;   // of them the read ahead's buffers hold some
             }
             return x;
@@ -89,12 +88,12 @@ int main(int argc, char** argv) {
           first.max_len = uint32_t(std::min<uint64_t>(first.max_len, uint64_t(pages) * mqb::mnemosyne::kKvPage));
           const Rest was = settle(first, mqb::serve::spare(model, checkpoint.facts(), first, left, size_t(mqb::serve::kDefaultReserveGb * 1e9),
                                                     [&](const model::CopyAsk& a, uint32_t n) { return drafter.bytes(model, checkpoint.facts(), a, n); }));
-          const uint32_t most = pages + now.s.pool_segment * now.s.pool_borrow;
+          const uint32_t most = pages + now.s.pool.segment * now.s.pool.borrow;
           std::printf("%u card%s, %s pass, %s K/V, %2u requests: one up to %7u positions (%7u in the %3u pages of the start), "
                       "with loans %4u pages (%u of %u); prompt chunks of %u rows; experts off the cards at rest %.2f GB (%.2f)%s\n",
-                      cards, cards == 1 ? "" : "s", pass == model::PromptPass::L0Int8 ? "int8" : "l0",
+                      cards, cards == 1 ? "" : "s", pass == mqb::prefill::Pass::L0Int8 ? "int8" : "l0",
                       kv == model::KvForm::Int8 ? "int8" : "bf16", requests, start.ask.max_len, first.max_len, pages, most,
-                      now.s.pool_borrow, now.s.pool_segment, now.s.prompt_rows, now.off, was.off, now.trees ? ", trees" : "");
+                      now.s.pool.borrow, now.s.pool.segment, now.s.prompt_rows, now.off, was.off, now.trees ? ", trees" : "");
           for (const uint32_t ram : {32u, 64u, 128u, 256u}) {   // the table's place, of a machine that has eight ninths of it free
             const model::HostTable t = model.host_table(checkpoint.facts(), start.ask, start.spare);
             const common::HostMemory host = common::parse_meminfo(std::format("MemTotal: {} kB\nMemAvailable: {} kB\n", ram << 20, (ram - ram / 9) << 20));
@@ -108,7 +107,7 @@ int main(int argc, char** argv) {
           std::fflush(stdout);
           ++starts;
           with_trees += now.trees;
-          grow += now.s.pool_borrow != 0;
+          grow += now.s.pool.borrow != 0;
           whole += start.ask.max_len == info.trained_context;
           // the pool comes to one request at its longest, and to every request's first positions
           CHECK(uint64_t(most) * mqb::mnemosyne::kKvPage >= start.ask.max_len);
@@ -116,7 +115,7 @@ int main(int argc, char** argv) {
           CHECK_EQ(now.s.prompt_rows, start.ask.chunk_rows);
           // the pool the copy is told of: loans of whole segments behind whole segments
           const model::ModelFamily::PoolGrowth g = model.pool_growth(start.ask, cards);
-          if (now.s.pool_borrow != 0) CHECK(g.step == now.s.pool_segment && pages % g.step == 0);
+          if (now.s.pool.borrow != 0) CHECK(g.step == now.s.pool.segment && pages % g.step == 0);
           // a length asked for changes nothing of the start but the length
           const mqb::serve::CopyPlan given = start_at({.is_auto = false, .value = info.trained_context});
           CHECK_EQ(given.ask.pool_pages, pages);

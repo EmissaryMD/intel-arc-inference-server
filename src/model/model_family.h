@@ -10,7 +10,7 @@
 //     (FamilyCard::record);
 //   - the words its lists read and write: where the host puts a step's ids and finds its answers
 //     (FamilyCard::words, set_step, step_rows), and the table of a request's pages (page_table);
-//   - its state as data: the pieces of a chat, where they lie and how large (state_pieces, kv_pieces, page_pieces);
+//   - its state as data: the pieces of a chat, where they lie and how large (state_pieces, kv_tensors);
 //   - a part of its own where the hardware asks for one, behind the same calls (fed, lend_pages).
 // Its prompt units are XMXCaesar's interface and its taps, embedding and head SpeculationEngine's; a family hands
 // both out here (FamilyCard::prompt_units, taps) and holds no flow of either. The head of a prompt's last row is a
@@ -29,6 +29,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -38,6 +39,7 @@
 #include "model/routes.h"
 #include "model/settings.h"
 #include "mqb/media_tower/units.h"
+#include "mqb/prefill/pass.h"
 
 namespace l0 {
 class Context;
@@ -51,6 +53,7 @@ class PromptUnits;     // mqb/prefill/: a family's layers as the steps of a prom
 struct Room;           // ... and what a chunk of it holds (mqb/prefill/cut.h)
 }
 namespace mqb::speculation {
+struct CardRows;       // mqb/speculation/chat_pieces.h: a tensor of a card whose rows are a chat's positions
 class Taps;            // mqb/speculation/: the rows a drafter reads of the target, its embedding and head
 }
 
@@ -60,9 +63,6 @@ namespace model {
 
 // The most requests a copy holds at once, on any number of cards.
 inline constexpr uint32_t kMostRequests = 16;
-
-// The prompt passes a model can have: the lossless one, and the int8 one.
-enum class PromptPass : uint8_t { L0, L0Int8 };
 
 // What a checkpoint says of itself, read once by the registry (config.json or params.json, and the folder's name).
 struct CheckpointFacts {
@@ -112,19 +112,26 @@ struct CopyAsk {
   uint32_t requests = 1;        // requests at once
   uint32_t pool_pages = 0;      // the copy's K/V pages
   KvForm kv = KvForm::Bf16;     // unread by a model with one form of its own
-  PromptPass pass = PromptPass::L0;
+  mqb::prefill::Pass pass = mqb::prefill::Pass::L0;
   uint32_t drafter = 0;         // the drafter beside it, as the SpeculationEngine numbers its kinds; 0: none
   uint32_t chunk_rows = 0;      // a prompt chunk's most rows: as asked, up to FamilyInfo::limits', else as the start settles them; a family is handed no 0
   uint32_t draft_most = 0;      // the drafts a step verifies at most (a drafter's block less one, or its depth)
   bool draft_trees = false;     // the lists that verify draft trees are recorded (Choices::draft_trees)
   // What a drafter that taps the model reads of it, as its kind answers from its checkpoint: the model's layers
-  // it taps, in slot order, and the positions it reads back. Empty without such a drafter. A share sizes its tap
-  // rows and its prompt staging from them.
+  // it taps, in slot order, the positions it reads back, and the bytes a position over all cards that it keeps on the
+  // pages of the model's K/V pool. Empty without such a drafter. A share sizes its tap rows and its prompt staging from
+  // them.
   struct Taps {
     std::span<const uint32_t> layers{};
     uint32_t window = 0;
+    size_t row_bytes = 0;
   };
   Taps taps{};
+  // The most rows of a step that what stands beside the model takes in this build, on so many cards and for so many requests:
+  // its drafter's answer (mqb::speculation::Kind::step_rows). None: nothing asks for fewer than the model has. settled()
+  // asks it, and the model records no list of chains or trees of more than `step_rows` rows.
+  std::function<uint32_t(uint32_t cards, uint32_t requests)> rows_beside{};
+  uint32_t step_rows = UINT32_MAX;
   bool deterministic = true;    // a row's bits are the same in every list: only lists marked `exact` are recorded
   bool media = false;           // the builds that take image rows
   std::string_view weights_cache{};   // --weights-cache: the folder a load keeps its packed buffers in; empty: off
@@ -164,6 +171,8 @@ enum class ListRole : uint8_t {
 //              Behind the launches of every list that keeps rows the SpeculationEngine records its own
 //   logits     its rows' logits are kept for a sampler; false: a form that leaves ids alone (a coarse head for a
 //              step no sampler reads)
+//   both       it keeps the logits, and its ids are picked as the form without them picks them: for a step whose rows some
+//              of its requests read and others do not, so that the others get the ids they get alone
 //   least, most  the requests whose rows it takes; 0, 0: it is one request's own, recorded once a request, its
 //              rows in order
 //   paged      a request's own list that finds the request's rows through its table of pages (Pages::Table): they may
@@ -171,6 +180,9 @@ enum class ListRole : uint8_t {
 //   deal       how its rows are dealt to the requests, in order ({8, 4, 4}); empty: any deal of `rows`
 //   from, upto the positions (the keys a row reads) this form is taken at, where the model's kernels change with
 //              the depth; upto 0: no end
+//   far        rows from this position on are read in the model's other form, in every list: a list that begins there (`from`)
+//              has both forms and takes each row by its own position. A request's run stands on one side of it, and in a step
+//              the runs before it come first; 0: the model has one form
 //   exact      a row's bits are the plain step's; a list that is not is left out under CopyAsk::deterministic
 //   at_start   recorded when the copy is made; false: at its first use
 //   bound      its launches are bound to the buffers of the requests that step in it: one recording a set of
@@ -188,8 +200,8 @@ struct ListRow {
   uint32_t rows = 1, kept = 0;
   uint32_t least = 0, most = 0;
   std::span<const uint8_t> deal{};
-  uint32_t from = 0, upto = 0;
-  bool exact = true, at_start = true, logits = true;
+  uint32_t from = 0, upto = 0, far = 0;
+  bool exact = true, at_start = true, logits = true, both = false;
   bool bound = false;
   uint32_t kept_sets = 0, variants = 1;
   bool grouped = false, paged = false;
@@ -198,6 +210,7 @@ struct ListRow {
   // Whether a copy that holds so many requests has a use for it: a table states every list with the requests it is for,
   // and leaves out those the copy cannot fill.
   constexpr bool held_by(uint32_t requests) const { return least <= requests; }
+  constexpr bool reads_far() const { return far != 0 && from >= far; }
 };
 // The most rows of a table's lists that compute rows, chains and draft trees alike.
 constexpr uint32_t most_rows(std::span<const ListRow> table) {
@@ -370,14 +383,13 @@ class FamilyCard {
   // still holds the rows behind a point names them; one that staged an image names the image). A tensor every card
   // holds whole is one piece in the image: named by card 0 for a save, by every card at the same place for a load.
   // The image has one layout whatever the cards. A reset zeroes what state_pieces(request, 0, load) names.
-  // kv_pieces(): the K/V rows of positions [begin, end) that lie on `pages` (the request's table from `begin`'s
-  // page on). page_pieces(): rows [0, rows) of one page in every K/V tensor, for any page of the pool, held by a
-  // request or not: what the pool zeroes and copies.
+  // kv_tensors(): the tensors that lie on the pool's pages, in the order of a chat's image, the same on every card: one
+  // that another card holds whole has no base. The card engine makes of them the pieces of a chat's positions and those
+  // of a page the pool zeroes or copies, and counts a position's bytes. A drafting layer whose row needs the next id says so
+  // (CardRows::behind): a call then writes from one row before its own on, and its pages reach that far back.
   virtual void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot,
                             std::vector<mqb::mnemosyne::CopyPiece>& out) = 0;
-  virtual void kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                         std::vector<mqb::mnemosyne::CopyPiece>& out) = 0;
-  virtual void page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) = 0;
+  virtual std::vector<mqb::speculation::CardRows> kv_tensors() const = 0;
   // Asked once a save's copies of a state have ended, with the image in host memory: a model whose image holds words
   // no card has patches them here. And once a restore's copies have ended: what the host keeps beside the card's
   // state (a history rebuilt from the restored image).
@@ -387,14 +399,10 @@ class FamilyCard {
   virtual void restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image) {
     (void)request, (void)pos, (void)image;
   }
-  // The rows before a request's position that its step writes K/V of (a head that drafts reads one row back; most
-  // models 0): its pages reach that far back.
-  virtual uint32_t kv_behind() const { return 0; }
-  // The bytes of a state's image and of one position's rows on pages, for the whole copy. Rows a model keeps
-  // outside the pages (a ring a request) are its state's. kv_key(): what a stored chat's rows must agree on with
+  // The bytes of a state's image, for the whole copy. Rows a model keeps outside the pages (a ring a request) are its
+  // state's. kv_key(): what a stored chat's rows must agree on with
   // the copy that takes it up again (their form).
   virtual size_t state_bytes() const = 0;
-  virtual size_t kv_row_bytes() const = 0;
   virtual uint64_t kv_key() const = 0;
   // Asked whenever a request's place changes outside a step: after a reset (0, 0), a restore, a prompt, a host's
   // choice of the pending id. The family writes its words that say where the request stands.
@@ -452,6 +460,7 @@ class FamilyCard {
   struct Memory {
     size_t weights = 0, kv = 0, state = 0, scratch = 0, host = 0, later = 0;
     std::vector<std::string_view> int8{};
+    size_t on_card() const { return weights + kv + state + scratch; }
   };
   virtual Memory memory() const = 0;
 };
@@ -482,7 +491,7 @@ struct FamilyInfo {
   // (empty: one form of the model's own), image rows.
   uint32_t requests_a_card = 1;
   std::span<const uint32_t> drafters{};
-  std::span<const PromptPass> passes{};
+  std::span<const mqb::prefill::Pass> passes{};
   const Limits* limits = nullptr;         // what its settings may ask of it, its widest prompt chunk among it
   std::span<const Int8Products> int8_products{};
   std::span<const KvForm> kv_forms{};
@@ -507,17 +516,19 @@ struct HostTable {
 };
 
 // The groups of products a copy on `cards` cards multiplies in int8 in this pass: what each card's share holds.
-inline std::vector<std::string_view> int8_products(const FamilyInfo& info, PromptPass pass, uint32_t cards) {
+inline std::vector<std::string_view> int8_products(const FamilyInfo& info, mqb::prefill::Pass pass, uint32_t cards) {
   std::vector<std::string_view> out;
-  if (pass == PromptPass::L0Int8)
+  if (pass == mqb::prefill::Pass::L0Int8)
     for (const Int8Products& p : info.int8_products)
       if (cards >= p.from_cards) out.push_back(p.products);
   return out;
 }
 
-// `ask` with the rows of a prompt chunk that a copy on `cards` cards is planned with first: as asked, else the settings'
+// `ask` for a copy on `cards` cards: with the most rows of a step that what stands beside the model takes, and the rows of a
+// prompt chunk that it is planned with first: as asked, else the settings'
 // (Cut::width). A model that does not write reads a request whole in one chunk, so none is longer than the longest request.
 inline CopyAsk settled(const FamilyInfo& info, CopyAsk ask, uint32_t cards) {
+  ask.step_rows = ask.rows_beside ? ask.rows_beside(cards, ask.requests) : UINT32_MAX;
   const Cut* const cut = info.settings ? info.settings->prompt.cut.find(cards) : nullptr;
   if (ask.chunk_rows != 0 || cut == nullptr) return ask;   // (not a split of the model's: check_ask names it)
   ask.chunk_rows = cut->start_rows(ask.requests);

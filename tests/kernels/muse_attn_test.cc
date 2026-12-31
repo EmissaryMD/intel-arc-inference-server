@@ -15,6 +15,7 @@
 #include "common/bf16.h"
 #include "common/fq4.h"
 #include "kernels/kernels.h"
+#include "kernels/step_codes.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -26,6 +27,24 @@
 namespace {
 
 constexpr uint32_t QH = 32, KVH = 2, HD = 128, RING = 8192, WINDOW = 2048;
+
+struct Buffers {   // what StepCodes asks of a device
+  l0::Context& ctx;
+  l0::CmdList& imm;
+  std::vector<l0::Mem> mems{};
+  template <class T>
+  void* up(const std::vector<T>& v) {
+    mems.emplace_back(ctx, l0::MemKind::Device, v.size() * sizeof(T));
+    imm.copy(mems.back().ptr(), v.data(), v.size() * sizeof(T));
+    return mems.back().ptr();
+  }
+  template <class T>
+  std::vector<T> down(const void* p, size_t n) {
+    std::vector<T> v(n);
+    imm.copy(v.data(), p, n * sizeof(T));
+    return v;
+  }
+};
 
 struct Case {
   bool sliding;
@@ -231,12 +250,14 @@ int main() {
         const float sig = common::bf16_to_f32(common::f32_to_bf16(1.0f / (1.0f + std::exp(-gf))));
         y_bf16[i] = common::f32_to_bf16(sig * common::bf16_to_f32(got[i]));
       }
-      std::vector<int8_t> codes(QH * HD);
-      const uint16_t sq = common::act_int8(y_bf16.data(), QH * HD, codes.data());
-      for (uint32_t i = 0; i < QH * HD; ++i) want_q[i] = common::act_int8_value(y_bf16[i], codes[i], sq);
+      std::vector<int8_t> want_codes(QH * HD);
+      const uint16_t sq = common::act_int8(y_bf16.data(), QH * HD, want_codes.data());
+      for (uint32_t i = 0; i < QH * HD; ++i) want_q[i] = common::act_int8_value(y_bf16[i], want_codes[i], sq);
 
-      l0::Mem d_g(ctx, l0::MemKind::Device, gv.size() * 2), d_am(ctx, l0::MemKind::Device, QH * 4),
-          d_xq(ctx, l0::MemKind::Device, QH * HD * 2);
+      l0::Mem d_g(ctx, l0::MemKind::Device, gv.size() * 2), d_am(ctx, l0::MemKind::Device, QH * 4);
+      Buffers dev{ctx, imm};
+      const StepCodes codes(dev, 1, QH * HD), codes2(dev, 1, QH * HD);
+      size_t wrong = 0;
       imm.copy(d_g.ptr(), gv.data(), gv.size() * 2);
       l0::Module pmod(ctx, kernels::path("residual_step_fp32_M1_W2048_R8192"));
       l0::Kernel rg = mod.kernel("attention_step_fp32_reduce_gate"), qr = pmod.kernel("residual_step_fp32_quant_row");
@@ -252,15 +273,14 @@ int main() {
       qr.arg_ptr(1, d_am.ptr());
       qr.arg(2, QH);
       qr.arg(3, QH * HD);
-      qr.arg_ptr(4, d_xq.ptr());
+      codes.bind(qr, 4);
       l0::CmdList gl = l0::CmdList::regular(ctx);
       gl.launch(rg, QH, 1);
       gl.launch(qr, QH * HD / 256, 1);
       gl.close();
       q.execute(gl, &fence);
       fence.wait();
-      std::vector<uint16_t> got_q(QH * HD);
-      imm.copy(got_q.data(), d_xq.ptr(), got_q.size() * 2);
+      const std::vector<uint16_t> got_q = codes.values(dev, &wrong);
       float amax = 0;
       for (uint16_t w : want_q) amax = std::max(amax, std::fabs(common::bf16_to_f32(w)));
       const float step = amax / 127.0f * 1.01f;
@@ -276,7 +296,7 @@ int main() {
 
       // Also verify the runtime's fused sliding (attention_step_fp32_reduce_gate_quant) and global (attention_step_fp32_reduce_gate_h2 +
       // residual_step_fp32_quant_row) paths match exact sigmoid_f within the same bound.
-      l0::Mem d_xq2(ctx, l0::MemKind::Device, QH * HD * 2), d_am2(ctx, l0::MemKind::Device, 2 * QH * 4);
+      l0::Mem d_am2(ctx, l0::MemKind::Device, 2 * QH * 4);
       l0::CmdList gl2 = l0::CmdList::regular(ctx);
       if (c.sliding) {
         l0::Kernel rgq = mod.kernel("attention_step_fp32_reduce_gate_quant");
@@ -285,7 +305,7 @@ int main() {
         rgq.arg_ptr(1, d_acc.ptr());
         rgq.arg_ptr(2, d_ms.ptr());
         rgq.arg_ptr(3, d_g.ptr());
-        rgq.arg_ptr(4, d_xq2.ptr());
+        codes2.bind(rgq, 4);
         gl2.launch(rgq, 1, 1);
       } else {
         l0::Kernel rgh2 = mod.kernel("attention_step_fp32_reduce_gate_h2");
@@ -302,15 +322,14 @@ int main() {
         qr2.arg_ptr(1, d_am2.ptr());
         qr2.arg(2, 2u * QH);
         qr2.arg(3, QH * HD);
-        qr2.arg_ptr(4, d_xq2.ptr());
+        codes2.bind(qr2, 4);
         gl2.launch(rgh2, 2u * QH, 1);
         gl2.launch(qr2, QH * HD / 256, 1);
       }
       gl2.close();
       q.execute(gl2, &fence);
       fence.wait();
-      std::vector<uint16_t> got_q2(QH * HD);
-      imm.copy(got_q2.data(), d_xq2.ptr(), got_q2.size() * 2);
+      const std::vector<uint16_t> got_q2 = codes2.values(dev, &wrong);
       size_t gdiff2 = 0, gfar2 = 0;
       for (uint32_t i = 0; i < QH * HD; ++i) {
         const float d = std::fabs(common::bf16_to_f32(got_q2[i]) - common::bf16_to_f32(want_q[i]));
@@ -320,7 +339,7 @@ int main() {
       std::printf("  %s %s pos %u: %zu one step apart, %zu further\n",
                   c.sliding ? "reduce_gate_q" : "reduce_gate_h2+quant", c.sliding ? "sliding" : "global", c.pos, gdiff2,
                   gfar2);
-      if (gfar2 || gdiff2 > (QH * HD) / 100) ++bad;
+      if (gfar2 || gdiff2 > (QH * HD) / 100 || wrong) ++bad;
     }
   }
 

@@ -11,12 +11,12 @@ namespace mqb::engine {
 PromptCopy::PromptCopy(Conductor& conductor, std::span<l0::Context* const> ctx,
                        std::span<model::FamilyCard* const> shares, speculation::SpeculationEngine* drafters,
                        const Shape& shape)
-    : c_(conductor), drafters_(drafters), shape_(shape) {
+    : c_(conductor), ctx_(ctx.begin(), ctx.end()), drafters_(drafters), shape_(shape) {
   if (ctx.size() != c_.cards() || shares.size() != c_.cards())
     throw std::invalid_argument("mqb: a prompt copy takes one context and one share a card");
   lists_ = std::make_unique<fiber::UbersMeerImmediateLists>(std::vector<l0::Context*>(ctx.begin(), ctx.end()), shape.waits);
   for (uint32_t r = 0; r < c_.cards(); ++r) {
-    cards_.push_back(std::make_unique<Card>(*ctx[r], shares[r]->prompt_grouped()));
+    cards_.push_back(std::make_unique<Card>(*ctx[r], shares[r]->prompt_grouped(), c_.cards() > 1));
     Card& c = *cards_.back();
     c.units = &shares[r]->prompt_units({&c.compute, &c.copy});
     lists_->bind(r, &c.compute, &c.copy);

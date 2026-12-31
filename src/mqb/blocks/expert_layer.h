@@ -68,6 +68,7 @@ struct ExpertChunk {
   enum class Part { Whole, First, Second };
   Part part = Part::Whole;
   uint32_t rows = 0;
+  uint32_t laid_from = 0;                   // from so many on a form may lay them in the sort's order first (the settings' prompt.laid_rows); 0: never
   bool int8 = false;                        // the products take int8 rows
   ExpertWidths widths{};
   ExpertWeights weights{};

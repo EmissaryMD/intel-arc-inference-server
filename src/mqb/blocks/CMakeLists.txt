@@ -8,7 +8,7 @@ b70_target_kernel_dir(b70_row_moves)
 
 # The lists of kernels that take a row by its words: the table and the words, host arithmetic.
 add_library(b70_row_lists STATIC row_lists.cc)
-target_link_libraries(b70_row_lists PUBLIC b70_model)
+target_link_libraries(b70_row_lists PUBLIC b70_model b70_mqb_lists)
 
 add_library(b70_runtime STATIC)
 target_include_directories(b70_runtime PUBLIC ${CMAKE_SOURCE_DIR}/src)

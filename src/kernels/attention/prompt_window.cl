@@ -87,8 +87,8 @@
 #if !SLIDING && RING != 0
 #error "attention_prompt_window: a full layer has no ring (RING 0)"
 #endif
-#if LFM3 && (RING != 0 || PAIR || INK_PREFILL || KV8 || SPLIT)
-#error "attention_prompt_window LFM3: the 8-row form over the pass's own rows (no ring, PAIR, INK_PREFILL, KV8 or SPLIT)"
+#if LFM3 && (RING != 0 || PAIR || INK_PREFILL || KV8)
+#error "attention_prompt_window LFM3: the 8-row form over the pass's own rows (no ring, PAIR, INK_PREFILL or KV8)"
 #endif
 // QLANE (LFM3's layers; undefined on every other command line): the transposed walk, the query in the lane, under the
 // full layers' `set` mask or the sliding window (the form's comment at its kernel).
@@ -147,7 +147,7 @@
 #ifndef HEAVY_FIRST
 #define HEAVY_FIRST 0
 #endif
-#if HEAVY_FIRST && (!PAIR || SLIDING || defined(BATCH_ROWS))
+#if HEAVY_FIRST && (!PAIR || SLIDING)
 #error "attention_prompt_window HEAVY_FIRST: the full layers' PAIR forms over one chunk's row blocks"
 #endif
 #if PAIR && (!INK_PREFILL || KT != 64 || RPW != 16)
@@ -195,74 +195,15 @@
 #if PV_ONE && !PAIR && !QLANE
 #error "attention_prompt_window PV_ONE: the PAIR and QLANE forms"
 #endif
-// SPLIT=1: the split-K form of the full layers' PAIR form, built only as VERIFY (below).
-// Grid (ceil(C / 16), KV_HEADS, (GQA / HPW) x n): work-group span i walks keys [i span, i span + span) only, the
-// last span to its rows' causal end, so every span but the last holds keys below pos, which every row sees. Each
-// span starts from no key (m -INF, l 0, no sink) and writes its unnormalised O, m and l to `part` [n][C][Q_HEADS]
-// {m, l, O[128]} (the KV8 O still rotated); attention_prompt_window_merge folds the sink and the spans in order (attention/step_window.cl's
-// reduce rule), un-rotates (KV8) and gates. Not bitwise the unsplit walk: the f32 judge.
-#ifndef SPLIT
-#define SPLIT 0
-#endif
-#if OUT_F32 && (!INK_PREFILL || SPLIT)
-#error "attention_prompt_window OUT_F32: Inkling's prompt forms (INK_PREFILL; not the verify forms' spans)"
-#endif
-#if SPLIT && (!PAIR || (SLIDING && !defined(BATCH_ROWS)) || EXP2)
-#error "attention_prompt_window SPLIT: the full layers' PAIR form (a row step's: the window visits too), natural exp"
-#endif
-// VERIFY=1: the SPLIT form as a decode list's verify attention at depth - pos and the rows read
-// from the Control block (ctrl[CTRL_POS], ctrl[CTRL_NACT], at most 16 rows: one row group), the span from pos and
-// the grid's spans, so a recorded list replays at every position; the merge likewise. The rows' q, relative query,
-// sinks, gate and output in attention_step_window's layouts, which are the prompt pass's at C = n_active.
-#ifndef VERIFY
-#define VERIFY 0
-#endif
-#if VERIFY && (!SPLIT || !defined(CTRL_POS) || !defined(CTRL_NACT))
-#error "attention_prompt_window VERIFY: the SPLIT form, with CTRL_POS and CTRL_NACT"
-#endif
-#if SPLIT && !VERIFY
-#error "attention_prompt_window SPLIT: the VERIFY form only"
+#if OUT_F32 && !INK_PREFILL
+#error "attention_prompt_window OUT_F32: Inkling's prompt forms (INK_PREFILL)"
 #endif
 // KV_PAGED (Inkling's full visits, the bound PAIR forms; the KV page in positions, mqb::mnemosyne::kKvPage; undefined on every
 // other command line): Kc / Vc (and KV8's Ks / Vs) are the visit's whole page pool and `pages` (the last argument) the
 // request's page table - key t is cache row pages[t / KV_PAGED] x KV_PAGED + t % KV_PAGED. A KT tile is KT aligned
 // keys, so it never crosses a page: each tile looks its page up once and reads its rows through the unmoved bases,
 // the surfaces ending at the page's last key below depth. Every tile, value and order is the contiguous build's.
-// BATCH_ROWS (Inkling's row steps of several requests; undefined elsewhere): the VERIFY form over a row step's rows,
-// the row table `rows` (mqb::blocks::BatchRowTable, BROW_* words) and the rings' request stride after `part`. Grid x is the
-// step's runs: work-group x takes the x-th maximal run of one request (attention/step_window.cl's walk) - its rows at consecutive
-// positions from its first row's, its keys its request's (SLIDING: its ring at Kc / Vc + request x ring_stride; full:
-// its pages from pages + kv_base / KV_PAGED) - and a work-group past the step's runs returns. The run's keys from its
-// first row's window (full: 0) to its last row split into the grid's spans of whole tiles, ceil(tiles / spans) each, so
-// a row's partials depend on its run alone (bitwise in any step); the partials and the merge are VERIFY's at the step's
-// rows (n_active), a row at its step row. The bound, window, relative bias and masks are the prompt flash's.
-#if defined(BATCH_ROWS) && (!VERIFY || !defined(BROW_WORDS) || (!SLIDING && !defined(KV_PAGED)))
-#error "attention_prompt_window BATCH_ROWS: the VERIFY form, the row table's BROW_* words, the full visits paged"
-#endif
-// QSPLIT (the row step's forms, bf16 K2D / KV8_SHARE; undefined elsewhere): q as hi + lo, hi = rne_bf16(q), lo =
-// rne_bf16(q - hi), two DPAS a dim atom (hi first) - ~16 significant bits of q against bf16's 8 (attention/rows.cl's
-// QSPLIT). A row step's rows are scored this way at every depth: against the one-request decode attention's fp32 q,
-// the outputs' cosine 1 - 2e-7 with one bf16 q, 1 - 2e-10 with the halves (inkling2_pool_kernels_test).
-#ifndef QSPLIT
-#define QSPLIT 0
-#endif
-#if QSPLIT && (KV8_I8S || !(PAIR_K2D || KV8_SHARE))
-#error "attention_prompt_window QSPLIT: the bf16 K2D and KV8_SHARE PAIR forms"
-#endif
-// A row step's run is at most 8 rows (model::inkling2::kRows): its work-groups walk row block 0 only (RBS 1) - half
-// the DPAS, q and relative bias work of the 16-row form.
-#ifdef BATCH_ROWS
-#define RBS 1u
-#else
 #define RBS 2u                /* the work-group's row blocks of 8 rows */
-#endif
-#ifdef BATCH_ROWS
-#define ROWA(x) (m0 + (x))   /* the step's row of the run's row x */
-#define PART_N n_act
-#else
-#define ROWA(x) (x)
-#define PART_N C
-#endif
 #if defined(KV_PAGED) && (!PAIR || SLIDING || KV_PAGED % KT != 0 || (KV8 ? !KV8_SHARE : !(PAIR_K2D && PAIR_V2D)))
 #error "attention_prompt_window KV_PAGED: the full layers' bound PAIR forms (K2D / V2D, KV8_SHARE), whole tiles a page"
 #endif
@@ -303,9 +244,6 @@
 #define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
 #endif
 #if KV8
-#if SPLIT
-#define KV8_N HD
-#endif
 #include "attention/cache_int8.h"
 #define KV_T char
 // int8 -> bf16 bits, exact (|q| <= 127).
@@ -345,19 +283,9 @@ __kernel void attention_prompt_window(__global const float* restrict Q, __global
                                 __global const ushort* restrict Ks, __global const ushort* restrict Vs,
 #endif
                                 __global OUT_T* restrict out,
-#if VERIFY
-                                __global const uint* restrict ctrl,
-#else
                                 uint pos, uint C,
-#endif
                                 __global const float* restrict relative, __global const float* restrict table,
                                 __global const float* restrict sinks, __global const float* restrict gate
-#if VERIFY
-                                , __global float* restrict part
-#ifdef BATCH_ROWS
-                                , __global const uint* restrict rows, uint ring_stride
-#endif
-#endif
 #ifdef KV_PAGED
                                 , __global const uint* restrict pages
 #endif
@@ -365,36 +293,8 @@ __kernel void attention_prompt_window(__global const float* restrict Q, __global
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
   const uint k = s & 1u, hp = s >> 1;                                   // key half / dim half; the pair
   const uint j = get_group_id(1);                                       // kv head
-#if SPLIT
-  const uint span_i = get_group_id(2) / (GQA / HPW), spans = get_num_groups(2) / (GQA / HPW);
-  const uint h = j * GQA + get_group_id(2) % (GQA / HPW) * HPW + hp;   // q head
-#ifdef BATCH_ROWS
-  const uint n_act = min(ctrl[CTRL_NACT], 16u);
-  uint m0 = 0;
-  for (uint z = get_group_id(0); z > 0 && m0 < n_act; --z) {
-    const uint rq = rows[m0 * BROW_WORDS + BROW_SLOT];
-    do ++m0; while (m0 < n_act && rows[m0 * BROW_WORDS + BROW_SLOT] == rq);
-  }
-  if (m0 >= n_act) return;                                              // uniform over the work-group
-  const uint req = rows[m0 * BROW_WORDS + BROW_SLOT];
-  uint C = 1;                                                           // the run's rows
-  while (C < 8u * RBS && m0 + C < n_act && rows[(m0 + C) * BROW_WORDS + BROW_SLOT] == req) ++C;
-  const uint pos = rows[m0 * BROW_WORDS + BROW_POS];
-#if SLIDING
-  Kc += (size_t)req * ring_stride;
-  Vc += (size_t)req * ring_stride;
-#else
-  pages += rows[m0 * BROW_WORDS + BROW_KVB] / KV_PAGED;
-#endif
-#elif VERIFY
-  const uint pos = ctrl[CTRL_POS], C = min(ctrl[CTRL_NACT], 16u), span = pos / spans / 64u * 64u;
-#endif
-#else
   const uint h = j * GQA + get_group_id(2) * HPW + hp;                  // q head
-#endif
-#ifdef BATCH_ROWS
-  const uint r0 = 0u;
-#elif HEAVY_FIRST
+#if   HEAVY_FIRST
   const uint r0 = (get_num_groups(0) - 1u - get_group_id(0)) * 16u;     // the last row block (longest walk) first
   if (r0 >= C) return;                                                  // uniform over the work-group
 #else
@@ -445,9 +345,6 @@ __kernel void attention_prompt_window(__global const float* restrict Q, __global
 #else
   // Q, 16 rows x 128 dims: qa[rb][kk].s_r = q[r0 + 8 rb + r][h][16 kk + lane].
   short8 qa[2][NDA];
-#if QSPLIT
-  short8 ql[2][NDA];   // q's lo halves, as qa
-#endif
 #endif
   float8 m[2], lsum[2] = {(float8)(1.0f), (float8)(1.0f)};
   float rqv[2][8];   // row 8 rb + r's relative query, lane d holding component d
@@ -459,7 +356,7 @@ __kernel void attention_prompt_window(__global const float* restrict Q, __global
 #pragma unroll
     for (uint r = 0; r < 8; ++r) {
       const uint row = min(r0 + 8u * rb + r, C - 1u);
-      const __global float* qr = Q + ((size_t)ROWA(row) * Q_HEADS + h) * HD + 2u * l;
+      const __global float* qr = Q + ((size_t)row * Q_HEADS + h) * HD + 2u * l;
       float qv[NDA];
       float amax = 0.0f;
 #pragma unroll
@@ -485,37 +382,23 @@ __kernel void attention_prompt_window(__global const float* restrict Q, __global
 #pragma unroll
     for (uint kk = 0; kk < NDA; ++kk) {
       ushort t[8];
-#if QSPLIT
-      ushort tl[8];
-#endif
 #pragma unroll
       for (uint r = 0; r < 8; ++r) {
         const uint row = min(r0 + 8u * rb + r, C - 1u);
-        const float qv = Q[((size_t)ROWA(row) * Q_HEADS + h) * HD + 16u * kk + l];
+        const float qv = Q[((size_t)row * Q_HEADS + h) * HD + 16u * kk + l];
         t[r] = rne_bf16(qv);
-#if QSPLIT
-        tl[r] = rne_bf16(qv - bf16f(t[r]));
-#endif
       }
       qa[rb][kk] = as_short8(vload8(0, t));
-#if QSPLIT
-      ql[rb][kk] = as_short8(vload8(0, tl));
-#endif
     }
 #endif
     float sink[8];
 #pragma unroll
     for (uint r = 0; r < 8; ++r) {
       const uint row = min(r0 + 8u * rb + r, C - 1u);
-      sink[r] = sinks[(size_t)ROWA(row) * 64 + h];
-      rqv[rb][r] = relative[((size_t)ROWA(row) * Q_HEADS + h) * 16 + l];
+      sink[r] = sinks[(size_t)row * 64 + h];
+      rqv[rb][r] = relative[((size_t)row * Q_HEADS + h) * 16 + l];
     }
-#if SPLIT
-    m[rb] = (float8)(-INFINITY);
-    lsum[rb] = (float8)(0.0f);
-#else
     m[rb] = vload8(0, sink) * LOG2_DOMAIN;
-#endif
   }
   float8 o[2][NDA / 2];
 #pragma unroll
@@ -523,14 +406,7 @@ __kernel void attention_prompt_window(__global const float* restrict Q, __global
 #pragma unroll
     for (uint dd = 0; dd < NDA / 2; ++dd) o[rb][dd] = (float8)(0.0f);
   const uint last = min(depth, p0 + 16u);
-#if SPLIT
-#ifdef BATCH_ROWS
-  const uint span = ((last - tstart + KT - 1u) / KT + spans - 1u) / spans * KT;
-#endif
-  const uint t_first = tstart + span_i * span, t_end = span_i + 1u == spans ? last : min(last, t_first + span);
-#else
   const uint t_first = tstart, t_end = last;
-#endif
 
   uint t0 = t_first;
 #if !SLIDING
@@ -556,35 +432,7 @@ __kernel void attention_prompt_window(__global const float* restrict Q, __global
     vstore8(lsum[1], 0, sl + hp * 16u + 8u);
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-#if SPLIT
-  // This span's partials, rows below C: O by its dim atoms, m and l by sub-group 0's lane 0.
-#pragma unroll
-  for (uint rb = 0; rb < RBS; ++rb) {
-    const uint rr = r0 + 8u * rb;
-    if (rr >= C) break;
-    float mv[8], lv[8];
-    vstore8(m[rb], 0, mv);
-    vstore8(vload8(0, sl + hp * 16u + 8u * rb), 0, lv);
-#pragma unroll
-    for (uint dd = 0; dd < NDA / 2; ++dd) {
-      float wv[8];
-      vstore8(o[rb][dd], 0, wv);
-      for (uint r = 0; r < 8; ++r) {
-        const uint row = rr + r;
-        if (row >= C) break;
-        part[(((size_t)span_i * PART_N + ROWA(row)) * Q_HEADS + h) * (HD + 2) + 2u + 16u * (4u * k + dd) + l] = wv[r];
-      }
-    }
-    if (k == 0 && l == 0)
-      for (uint r = 0; r < 8; ++r) {
-        const uint row = rr + r;
-        if (row >= C) break;
-        __global float* p = part + (((size_t)span_i * PART_N + ROWA(row)) * Q_HEADS + h) * (HD + 2);
-        p[0] = mv[r];
-        p[1] = lv[r];
-      }
-  }
-#elif KV8
+#if   KV8
   // The 8-row form's KV8 epilogue on this sub-group's dim atoms: O / l, the signs, the FWHT across the lanes, the
   // dim-atom stages 16 and 32 here, 64 with the other half through SLM, x 1/8, the gate.
   float8 u[2][NDA / 2];
@@ -1314,34 +1162,3 @@ __kernel void attention_prompt_window(__global const Q_T* restrict Q, __global c
 }
 #endif  // PAIR
 
-#if SPLIT
-// attention_prompt_window_merge: row `row`'s spans of q head h folded into out - grid (Q_HEADS, C), work-group 128,
-// work-item d = dim d. attention_step_window_reduce's rule: from the sink (mx = sink, sm = 1), the spans ascending, a span that saw
-// no key (m -INF) skipped; rne(O / l) gated (KV8: un-rotated first).
-__attribute__((reqd_work_group_size(HD, 1, 1)))
-__kernel void attention_prompt_window_merge(__global const float* restrict part, __global ushort* restrict out,
-                                 __global const uint* restrict ctrl, uint spans, __global const float* restrict sinks,
-                                 __global const float* restrict gate) {
-  const uint h = get_group_id(0), row = get_group_id(1), d = get_local_id(0);
-  const uint C = min(ctrl[CTRL_NACT], 16u);
-  if (row >= C) return;
-  float mx = sinks[(size_t)row * 64 + h], sm = 1.0f, acc = 0.0f;
-  for (uint sp = 0; sp < spans; ++sp) {
-    const __global float* p = part + (((size_t)sp * C + row) * Q_HEADS + h) * (HD + 2);
-    const float bmx = p[0];
-    if (!(bmx > -INFINITY)) continue;
-    const float nmx = fmax(mx, bmx);
-    const float a = exp(mx - nmx), bs = exp(bmx - nmx);
-    sm = fma(sm, a, p[1] * bs);
-    acc = fma(acc, a, p[2 + d] * bs);
-    mx = nmx;
-  }
-  const size_t i = ((size_t)row * Q_HEADS + h) * HD + d;
-#if KV8
-  __local float rot[HD];
-  out[i] = rne_bf16(kv8n_unrotate(acc / sm, d, rot) / (1.0f + exp(-gate[i])));
-#else
-  out[i] = rne_bf16((acc / sm) / (1.0f + exp(-gate[i])));
-#endif
-}
-#endif

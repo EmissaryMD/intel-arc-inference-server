@@ -44,6 +44,7 @@ struct Fill {
   uint32_t parts_each = 1;
   std::vector<Row> rows;
   uint32_t k0 = 0, K = 0;
+  uint32_t hadamard = 0;              // Slot's
   std::array<size_t, 3> bytes{};      // an item's planes
   std::array<size_t, 3> at{}, aside_at{};   // where the planes lie in the slot's allocation of `plane`
   bool stacked = false;               // every plane lies in the slot's first allocation, one behind the other
@@ -145,6 +146,7 @@ class Table {
 
   std::shared_ptr<const Checkpoint> checkpoint_;
   Share share_;
+  uint32_t hadamard_ = 0;   // how the checkpoint's int4 weights are stored (input_hadamard)
   std::map<std::string, std::pair<std::string, const TensorInfo*>, std::less<>> names_;   // the table's -> the file's
   std::set<std::string, std::less<>> taken_;
   std::set<std::string, std::less<>> computed_from_;   // what the computed weights read

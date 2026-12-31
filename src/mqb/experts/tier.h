@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "mqb/experts/settings.h"
+
 namespace mqb::experts {
 
 // The layer's experts on the card lie whole in its arena, slots in id order; the others in the layer's mirror, read in
@@ -18,6 +20,8 @@ struct Tier {
   std::string source;           // how the residents were chosen (printed at startup)
   std::vector<uint16_t> rank;   // [layer][i]: the fill's order (the profile's, ties to the lower id); empty for a
                                 // placement a test gave
+  size_t ahead = 0;             // the read ahead's memory where the chunks stand apart (Budget::apart); 0: kAheadBuffers
+                                // places for the misses there are
   bool resident(uint32_t l, uint32_t e) const { return vram[size_t(l) * experts + e] != 0; }
   uint32_t n_vram(uint32_t l) const;
   bool all() const;             // every expert resident
@@ -39,12 +43,15 @@ struct Room {
 };
 // How many experts of a layer the room holds; `whole`: a layer held whole first.
 uint32_t held(const Room& r, uint32_t experts, bool whole);
-// The two buffers of the read ahead out of the room (mqb/experts/ahead.h): the bytes of one, which holds the most misses
-// any layer has in the room that is left. None fits: the room is empty and the buffers hold a whole layer - the plan with
-// the tier does not fit then.
-size_t take_ahead(Room& r, uint32_t experts);
-// One such buffer where the layer with the fewest holds `resident`.
+// The read ahead's memory out of the room (mqb/experts/ahead.h): `places`, each of which holds the most misses any layer has
+// in the room that is left. None fits: the room is empty and the places hold a whole layer - the plan with the tier does not
+// fit then.
+size_t take_ahead(Room& r, uint32_t experts, uint32_t places);
+// One such place where the layer with the fewest holds `resident`.
 inline size_t ahead_buffer(uint32_t experts, uint32_t resident, size_t largest) { return size_t(experts - resident) * largest; }
+// The read ahead's memory on a card with the tier `t`, an expert of its largest layer `largest` bytes: Tier::ahead, and
+// kAheadBuffers places at least.
+size_t ahead_bytes(const Tier& t, size_t largest);
 // The table the lists read an expert's address from, and the staged rows of the read ahead: u64 [layers][2][experts].
 inline size_t table_bytes(uint32_t layers, uint32_t experts) { return size_t(layers) * 2 * experts * 8; }
 
@@ -52,12 +59,17 @@ inline size_t table_bytes(uint32_t layers, uint32_t experts) { return size_t(lay
 struct Budget {
   struct Card {
     size_t other = 0;      // what the rest of the plan takes
-    Room room;             // the experts', less the read ahead's two buffers
-    size_t ahead = 0;      // each of those
+    Room room;             // the experts', less the read ahead's memory
+    size_t ahead = 0;      // that memory: kAheadBuffers places, or kAheadPlaces (`apart`)
     size_t segments = 0;   // the K/V pool's segments out of the room (with_segments)
+    bool fits = true;      // the card takes the rest of the plan and the read ahead; with no expert beside them the room is 0
   };
   uint32_t experts = 0;          // a layer's
   std::vector<uint8_t> first;    // [layer]: 1 = held whole first (Room::whole)
+  // A card computes units of a prompt's chunk alone (prefill::Unit::alone), so that the chunks in flight stand several layers
+  // apart; units that every card computes its share of leave them within two. The read ahead then has kAheadPlaces places where
+  // the further ones push no more than one in a hundred of a layer's experts off the card. Said before add().
+  bool apart = false;
   std::vector<Card> cards;
   size_t read_routed = 0, read_other = 0;   // what a token reads on a card: of the routed experts, of all else
   uint32_t layers() const { return uint32_t(first.size()); }
@@ -75,7 +87,7 @@ bool all_held(const Budget& b);
 Tier fill(const Budget& b, uint32_t card, const std::vector<uint32_t>* counts, const std::string& forced = "");
 
 // How many segments of the K/V pool, each `segment[card]` bytes, may lie in the experts' room: no more than `want`, and
-// on every card the room keeps its floor - the read ahead's two buffers of one layer's every expert (the least a prompt
+// on every card the room keeps its floor - the read ahead's kAheadBuffers places for a layer's every expert (the least a prompt
 // chunk streams its experts through), or every expert where they all fit beside the rest of the plan (the segments then
 // take only what is left over, or `least` where that is more: experts leave the card for those).
 uint32_t most_segments(const Budget& b, std::span<const size_t> segment, uint32_t want, uint32_t least);

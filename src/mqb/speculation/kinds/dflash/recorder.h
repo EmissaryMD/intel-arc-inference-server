@@ -31,24 +31,30 @@
 
 namespace mqb::speculation::dflash {
 
-inline constexpr uint32_t kWidth = 16;   // the candidates of a draft row
+inline constexpr uint32_t kWidth = 16;   // the candidates of a draft row in a readback the cards write
 
 // A request's context on this card: K and V, each bf16 [layers][window][the card's kv heads][head dim]; position p
-// lies in slot p % window.
+// lies in slot p % window. The layers without a window have theirs by position (PositionRows): `rows` where every
+// request's begin, `pages` this request's table; null: the drafter has no such layer.
 struct Ring {
   void* k = nullptr;
   void* v = nullptr;
+  void* rows = nullptr;
+  const void* pages = nullptr;
 };
 
 // A list of a draft pass: `rows` rows for the blocks of `blocks` requests, whose rings it binds. A block has at most
 // `deepest` rows; it lies inside one row block of 8, or starts at one where it is deeper. `holds`: the most requests
 // one pass on it drafts (at most `blocks`). `lone`: one request's block over all the list's rows, for kernels that
-// read two control blocks; else the blocks are read from a row table.
+// read two control blocks; else the blocks are read from a row table, which is laid out for `table_rows` rows where the
+// list's kernels are built for more than it has.
 struct DraftList {
   uint32_t rows = 8, blocks = 1, holds = 1, deepest = 8;
   bool lone = false;
+  uint32_t table_rows = 0;
+  uint32_t table() const { return table_rows ? table_rows : rows; }
   // The fewest requests of a copy it is for: one alone has its own list.
-  constexpr uint32_t least() const { return lone ? 1 : 2; }
+  constexpr uint32_t least() const { return blocks == 1 ? 1 : 2; }
 };
 // A list that takes kept rows into the rings: `rows` tapped rows of a step, one behind the other, of up to `blocks`
 // requests. `lone`: one request's, read from a control block; else from a row table, which is laid out for
@@ -65,7 +71,7 @@ struct FollowList {
 };
 
 // The words a list reads. The flow writes them on the host and has them on the card before the list's launches run.
-//   table  u32 [rows + 8 blocks] (a follow list: [table() + 8 blocks]): a row's block (0xFFFFFFFF: none), then eight words a block. A draft list: its first
+//   table  u32 [table() + 8 blocks]: a row's block (0xFFFFFFFF: none), then eight words a block. A draft list: its first
 //          row, its rows, the pending id's position, the drafts, the pending id, the temperature's bits, the seed
 //          (low, high). A follow list: its first row, its rows, the first one's position. No rows: the block is idle.
 //   ids    u32 [rows]: the id each row embeds: the pending id in a block's first row, the mask's in every other;
@@ -104,7 +110,7 @@ struct ProjectBind {
   const void* taps = nullptr;
   uint32_t row0 = 0, rows = 0, turn = 1;
 };
-// A request's staged prompt rows: `n` (at most the window) at `taps`, a row's slots side by side, the first at `pos`.
+// A request's staged prompt rows: `n` (at most the window, where every layer has one) at `taps`, a row's slots side by side, the first at `pos`.
 // `scratch`: card memory nothing reads any more, for as many rows at a time as it holds.
 struct PromptBind {
   const void* taps = nullptr;
@@ -118,12 +124,13 @@ struct PromptBind {
 struct Left {
   bool any = false;       // the list has launches; false: this card has nothing to do at the stage
   bool walked = false;    // the blocks' readbacks are written (DraftBind::out)
-  // This card's 16 candidates of the list's rows 1 .. rows - 1, u32 and fp32 [rows - 1][16], best first, ids of the
-  // whole vocabulary; `base`: a value that travels with each (null: none). The flow joins the cards' and, where a
+  // This card's candidates of the list's rows 1 .. rows - 1, u32 and fp32 [rows - 1][Values::picks], best first, ids
+  // counted from `first`; `base`: a value that travels with each (null: none). The flow joins the cards' and, where a
   // stage follows, has the joined ones back in this memory before its launches run.
   void* cand = nullptr;
   void* unary = nullptr;
   void* base = nullptr;
+  uint32_t first = 0;
   // The selector's projection of the list's rows, fp32 [slices][rows][rank], a row's value the sum of its slices:
   // what scores a row after any sender. One card gives it, where the host walks and under Values::pairs.
   const void* hid = nullptr;
@@ -145,6 +152,7 @@ struct Values {
   // projection lies (FollowList::stride); rows that lie projected go to the lists of that stride alone.
   std::vector<uint32_t> projects{};
   uint32_t rows = 0;   // the rows the scratch of these lists holds: none of them is wider
+  uint32_t picks = kWidth;             // the candidates of a draft row; another number only where the host walks
   // The stages of a pass: 1, or 2 where the cards' launches go on over the joined candidates.
   uint32_t stages = 1;
   // Every card leaves a share of the candidates (Left::cand), which the host joins and, with one stage, walks. Else
@@ -206,6 +214,11 @@ class Form {
   // `why`: one line where the form is the checkpoint's but does not fit; left empty where it is another form's.
   virtual bool fits(const DFlashDesc& d, std::span<Taps* const> cards, const Load& load,
                     std::string* why) const = 0;
+  // Kind::step_rows for a checkpoint of descriptor `d`; UINT32_MAX also where it is another form's.
+  virtual uint32_t step_rows(const DFlashDesc& d, uint32_t cards, uint32_t requests) const {
+    (void)d, (void)cards, (void)requests;
+    return UINT32_MAX;
+  }
   // Each card's part of it.
   virtual std::vector<Plan> plan(const DFlashDesc& d, std::span<Taps* const> cards, const Load& load) const = 0;
   virtual model::CrossingAsk crossings(const DFlashDesc& d, std::span<Taps* const> cards,

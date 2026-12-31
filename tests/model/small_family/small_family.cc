@@ -26,12 +26,14 @@
 #include "model/small_family/small_settings.h"
 #include "mqb/mnemosyne/mqb_copier.h"
 #include "mqb/prefill/units.h"
+#include "mqb/speculation/chat_pieces.h"
 #include "mqb/speculation/speculation_engine.h"
 
 namespace small {
 namespace {
 
 std::atomic<bool> lending{true};   // lends_pages
+std::atomic<uint32_t> handed_off{0};   // steps_handed_off
 uint32_t spoils = kVocab;          // spoil_prompts
 bool spoils_half_way = false;
 std::vector<uint32_t> spoiled_calls;
@@ -96,6 +98,7 @@ struct Shape {
   uint32_t direct = 0;    // one row: its state is the request's at once
   uint32_t bound = 0;     // the runs' states are arguments 6 and 7, not places in the table
   uint32_t reach = 0;     // the positions the recording holds for
+  uint32_t pages = 0;     // of K/V rows; as many of the rows one behind lie after them
   uint32_t heads() const { return kHeads / cards; }
   uint32_t head0() const { return rank * heads(); }
 };
@@ -108,12 +111,25 @@ struct Kv {   // a request's rows, through its part of the table of pages
   uint8_t* at(uint32_t pos, uint32_t h) const {
     return base + (size_t(pages.at(pos / kPage)) * kPage + pos % kPage) * s.heads() * s.width + h * s.width;
   }
-  uint32_t load(uint32_t pos, uint32_t h) const {
-    return s.width == 1 ? get<uint8_t>(at(pos, h)) : get<uint32_t>(at(pos, h));
+  uint32_t value(const uint8_t* p) const { return s.width == 1 ? get<uint8_t>(p) : get<uint32_t>(p); }
+  void value(uint8_t* p, uint32_t v) const {
+    if (s.width == 1) put(p, uint8_t(v));
+    else put(p, v);
   }
+  uint32_t load(uint32_t pos, uint32_t h) const { return value(at(pos, h)); }
+  // A tensor whose rows need the next id, as a drafting layer's do, lies behind the K/V rows' pages: its row q - 1 is what
+  // K/V row q is, written with it.
+  uint8_t* before(uint32_t q, uint32_t h) const { return at(q - 1, h) + size_t(s.pages) * kPage * s.heads() * s.width; }
   void store(uint32_t pos, uint32_t h, uint32_t v) const {
-    if (s.width == 1) put(at(pos, h), uint8_t(v));
-    else put(at(pos, h), v);
+    value(at(pos, h), v);
+    if (pos != 0) value(before(pos, h), v);
+  }
+  // K/V row q, which a call finds. One of kBlock stands for the rest: the row before it goes with it.
+  uint32_t found(uint32_t q, uint32_t h) const {
+    const uint32_t v = load(q, h);
+    if (q != 0 && q % kBlock == 0 && value(before(q, h)) != v)
+      throw std::logic_error("small family: the row before position " + std::to_string(q) + " does not go with the id there");
+    return v;
   }
 };
 uint8_t* row_state(uint8_t* rows, uint32_t request, uint32_t row) {
@@ -168,7 +184,7 @@ bool attend_rows(const ze_null::Launch& l) {
       for (uint32_t h = 0; h < s.heads(); ++h) {
         const uint32_t head = s.head0() + h;
         kv.store(r.pos + j, h, key_of(x, head, s.width));
-        for (uint32_t q = 0; q < r.pos; ++q) sum += attend(kv.load(q, h), q, head);
+        for (uint32_t q = 0; q < r.pos; ++q) sum += attend(kv.found(q, h), q, head);
         for (uint32_t a = j; a != kNoParent; a = w.parent[r.row0 + a])   // the row and the rows it hangs on
           sum += attend(kv.load(r.pos + a, h), r.pos + depth[a], head);
         now.g[h] = head_state(now.g[h], x, head);
@@ -263,7 +279,7 @@ bool prompt_attend(const ze_null::Launch& l) {
     for (uint32_t h = 0; h < s.heads(); ++h) {
       const uint32_t head = s.head0() + h;
       uint32_t sum = 0;
-      for (uint32_t q = 0; q < p.pos; ++q) sum += attend(kv.load(q, h), q, head);
+      for (uint32_t q = 0; q < p.pos; ++q) sum += attend(kv.found(q, h), q, head);
       for (uint32_t j = 0; j < p.rows; ++j) {
         const uint32_t x = embed(w.id[p.row0 + j]);
         kv.store(p.pos + j, h, key_of(x, head, s.width));
@@ -392,7 +408,7 @@ bool draft_head(const ze_null::Launch& l) {
 // --- the lists -------------------------------------------------------------------------------------------------------
 
 constexpr uint8_t kPair[] = {4, 4};
-std::vector<ListRow> table(const CopyAsk& ask, bool defers, bool tree_kernels) {
+std::vector<ListRow> table(const CopyAsk& ask, const Options& options) {
   std::vector<ListRow> t = {
       {.role = ListRole::Step, .rows = 1, .upto = 48},   // the plain step, near
       {.role = ListRole::Step, .rows = 1, .from = 48},   // ... and far, another kernel in a real model
@@ -402,24 +418,39 @@ std::vector<ListRow> table(const CopyAsk& ask, bool defers, bool tree_kernels) {
        .kept_sets = 2},
       {.role = ListRole::Step, .rows = 16, .least = 1, .most = 16},
   };
-  if (ask.draft_trees && tree_kernels) {
+  if (ask.draft_trees && options.tree_kernels) {
     t.push_back({.role = ListRole::Tree, .rows = 8});   // a request's own
     t.push_back({.role = ListRole::Tree, .rows = 16, .least = 1, .most = 4});
   }
-  if (defers) t.push_back({.role = ListRole::Settle, .rows = kMaxRows, .kept = ListRow::kAny});
+  if (options.defers) t.push_back({.role = ListRole::Settle, .rows = kMaxRows, .kept = ListRow::kAny});
   else t.push_back({.role = ListRole::Keep, .rows = kMaxRows, .kept = ListRow::kAny, .least = 1, .most = 16});
   t.push_back({.role = ListRole::Step, .rows = 4, .logits = false, .variants = 2});   // the third again, ids alone
   for (uint32_t rows : {1u, 4u, 8u, 16u}) t.push_back({.role = ListRole::Best, .rows = rows, .least = 1, .most = 16});
+  t.push_back({.role = ListRole::Step, .rows = 16, .least = 1, .most = 16, .both = true});   // the sixth again
   if (!ask.deterministic) t.push_back({.role = ListRole::Step, .rows = 4, .least = 1, .most = 4, .exact = false});
+  if (options.far == 0) return t;
+  std::erase_if(t, [](const ListRow& r) { return !r.deal.empty() || r.from != 0; });   // the plain step's two are the two forms here
+  for (size_t i = 0; i < t.size(); ++i) {
+    if (t[i].role != ListRole::Step && t[i].role != ListRole::Tree) continue;
+    t[i].far = t[i].upto = options.far;
+    ListRow behind = t[i];
+    behind.from = options.far, behind.upto = 0;
+    t.insert(t.begin() + std::ptrdiff_t(++i), behind);
+  }
   return t;
 }
 
+// What a drafter keeps by position on the pool's pages, this card's share; the pages it lends have room for it too.
+size_t beside_bytes(const CopyAsk& ask, uint32_t cards) {
+  return size_t(ask.pool_pages + kLends) * kPage * (ask.taps.row_bytes / cards);
+}
 FamilyCard::Memory sizes(const CopyAsk& ask, uint32_t cards) {
   const size_t page = size_t(kPage) * (kHeads / cards) * width_of(ask.kv);
   return {.weights = kLends * page,   // of its own behind the pool, until it lends them
           .kv = ask.pool_pages * page,
           .state = size_t(ask.requests + kImages) * sizeof(State),
-          .scratch = size_t(ask.requests) * kMaxRows * sizeof(State) + kMaxRows * (kVocab / cards) * 4};
+          .scratch = size_t(ask.requests) * kMaxRows * sizeof(State) + kMaxRows * (kVocab / cards) * 4 + beside_bytes(ask, cards) +
+                     (ask.pool_pages + kLends) * page};   // the rows one behind
 }
 
 uint32_t id_with(uint32_t word) {   // whose embedding is `word`
@@ -439,12 +470,13 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
         drafts_last_(options.drafts_last && seat.cards > 1),
         int8_by_room_(options.int8_by_room && seat.rank + 1 == seat.cards),
         image_count_(options.images),
+        host_rows_(options.host_rows),
         rank_(seat.rank),
         cards_(seat.cards),
-        table_(table(ask, options.defers, options.tree_kernels)),
+        table_(table(ask, options)),
         memory_(sizes(ask, seat.cards)),
         module_(ctx.module(module_file())),
-        kv_(ctx, l0::MemKind::Device, memory_.kv + memory_.weights),
+        kv_(ctx, l0::MemKind::Device, 2 * (memory_.kv + memory_.weights)),
         state_(ctx, l0::MemKind::Device, memory_.state),
         rows_(ctx, l0::MemKind::Device, size_t(ask.requests) * kMaxRows * sizeof(State)),
         logits_(ctx, l0::MemKind::Device, kMaxRows * logits_row()),
@@ -456,14 +488,14 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
         joined_(ctx, l0::MemKind::Device, kLanes * sizeof(PromptRows)),
         taps_(ctx, l0::MemKind::Device, kMaxRows * sizeof(Tap)),
         staged_(ctx, l0::MemKind::Device, kStagedRows * sizeof(Tap)),
+        beside_(ctx, l0::MemKind::Device, std::max<size_t>(beside_bytes(ask, seat.cards), 4)),
         drafted_(ctx, l0::MemKind::Device, size_t(ask.requests) * kDraftDepth * 4),
         draft_logits_(ctx, l0::MemKind::Device, kDraftRows * size_t(kVocab / seat.cards) * 4),
         embedding_(ctx, l0::MemKind::Device, kVocab * 4),
         hidden_(ctx, l0::MemKind::Device, kDraftRows * sizeof(DraftHidden)),
         experts_(ctx, *module_, seat.cards, seat.rank, kMaxRows, kPromptRows, options.pool_experts),
         draft_head_(*this),
-        requests_(ask.requests),
-        media_(ask.requests) {
+        requests_(ask.requests) {
     if (kHeads % cards_ != 0) throw std::invalid_argument("small family: its heads do not divide by the cards");
     if (ask.max_len > kMaxPages * kPage)
       throw std::invalid_argument("small family: a request has at most " + std::to_string(kMaxPages * kPage) +
@@ -492,7 +524,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
   uint32_t record(const ListKey& key, uint32_t reach, l0::CmdList& into) override {
     const ListRow& row = table_.at(key.list);
     Recorded& r = list_of(key);
-    Shape s{.rank = rank_, .cards = cards_, .width = width_of(ask_.kv), .rows = row.rows, .bound = row.bound};
+    Shape s{.rank = rank_, .cards = cards_, .width = width_of(ask_.kv), .rows = row.rows, .bound = row.bound, .pages = kv_pages()};
     if (row.role == ListRole::Settle || row.role == ListRole::Keep) {
       launch(into, "small_keep", r.words->ptr(), kv_.ptr(), nullptr, s, key);
       return UINT32_MAX;
@@ -508,7 +540,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     into.layer(0);
     launch(into, "small_attend", r.words->ptr(), kv_.ptr(), r.partial->ptr(), s, key);
     embeddings(into, "small_embed", r.words->ptr(), row.rows);
-    experts_.step(into, row.rows, !own_list(row), host_of(key), r.partial->ptr());
+    experts_.step(into, row.rows, !own_list(row), key.variant >= row.variants ? host_of(key) : nullptr, r.partial->ptr());
     if (event_ && rank_ == 0) into.barrier_signal(event_);
     send(*module_, into, r.partial->ptr(), landing_);
     if (event_ && rank_ != 0) into.wait_event(event_);
@@ -543,7 +575,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
         throw std::logic_error("small family: a run starts at " + std::to_string(run.pos) + ", its request stands at " +
                                std::to_string(q.pos));
       if (n == 0 || run.row0 + n > row.rows) throw std::logic_error("small family: a run outside its list's rows");
-      if (run.pos < row.from || (row.upto != 0 && run.pos + n > row.upto))
+      if ((run.pos < row.from && !row.reads_far()) || (row.upto != 0 && run.pos + n > row.upto))
         throw std::logic_error("small family: a list outside its positions");
       if (run.pages.size() * kPage < run.pos + n) throw std::logic_error("small family: a run without its pages");
       const uint32_t* held = pages_host_.as<uint32_t>() + size_t(run.request) * kMaxPages;
@@ -564,10 +596,14 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
       }
     }
     *list_of(key).host->as<StepWords>() = w;   // whole or not at all
-    if (rank_ == 0 && host_of(key)) host_of(key)->before_step(row.rows);
+    mqb::experts::Host* const host = host_of(key);
+    if (rank_ == 0 && host) host->before_step(row.rows);
+    const bool hands_off = host && host->on(row.rows);
+    if (rank_ == 0 && hands_off) ++handed_off;
     ++steps_;
     for (const StepRun& run : runs) requests_[run.request].stepping = true, requests_[run.request].step = steps_;
-    return row.variants == 2 ? runs[0].ids[0] % 2 : 0;
+    // the row's own variants, then as many with the hand-offs
+    return (row.variants == 2 ? runs[0].ids[0] % 2 : 0) + (hands_off ? row.variants : 0);
   }
   void stepped(const ListKey& key, bool ended) override {
     const ListRow& row = table_.at(key.list);
@@ -638,21 +674,14 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     out.push_back({.card = rank_, .dev = at + offsetof(State, g), .at = 4 + 4 * size_t(rank_) * heads(),
                    .row_bytes = 4 * size_t(heads())});
   }
-  void page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) override {
+  // its heads' rows, the same one behind, and the rows a drafter keeps beside them
+  std::vector<mqb::speculation::CardRows> kv_tensors() const override {
     const size_t row = size_t(heads()) * width_of(ask_.kv);
-    out.push_back({.card = rank_, .dev = kv_.as<uint8_t>() + size_t(page) * kPage * row, .row_bytes = rows * row});
-  }
-  void kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                 std::vector<mqb::mnemosyne::CopyPiece>& out) override {
-    (void)load;
-    const size_t width = width_of(ask_.kv), row = heads() * width;
-    for (uint32_t q = begin; q < end;) {
-      const uint32_t n = std::min(end - q, kPage - q % kPage);
-      const size_t dev = (size_t(pages[q / kPage - begin / kPage]) * kPage + q % kPage) * row;
-      out.push_back({.card = rank_, .dev = kv_.as<uint8_t>() + dev, .at = (q - begin) * kv_row_bytes() + rank_ * row,
-                     .row_bytes = row, .count = n, .host_pitch = kv_row_bytes(), .dev_end = dev + n * row});
-      q += n;
-    }
+    std::vector<mqb::speculation::CardRows> t{
+        {.base = kv_.as<uint8_t>(), .row_bytes = row},
+        {.base = kv_.as<uint8_t>() + size_t(kv_pages()) * kPage * row, .row_bytes = row, .offset = size_t(kv_pages()) * kPage * row, .behind = true}};
+    if (const size_t beside = ask_.taps.row_bytes / cards_; beside != 0) t.push_back({.base = beside_.as<uint8_t>(), .row_bytes = beside});
+    return t;
   }
   void saved(uint32_t, uint32_t pos, std::span<uint8_t> image) override {   // a word no card has: the position
     std::memcpy(image.data() + 4 + 4 * kHeads, &pos, 4);
@@ -666,14 +695,13 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
   }
   uint64_t kv_key() const override { return width_of(ask_.kv); }
   size_t state_bytes() const override { return 4 + 4 * kHeads + 4; }
-  size_t kv_row_bytes() const override { return size_t(kHeads) * width_of(ask_.kv); }
   void placed(uint32_t request, uint32_t pos, uint32_t) override {
     requests_.at(request) = {.pos = pos, .step_pos = pos};
+    if (pos == 0) experts_.loans().left(request);
   }
 
-  void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override {
+  void media(uint32_t, std::shared_ptr<const mqb::media_tower::Placed> rows) override {
     if (rows && !ask_.media) throw std::invalid_argument("small family: this copy was loaded without file rows");
-    media_.at(request) = std::move(rows);
   }
 
   // The prompt pass.
@@ -686,6 +714,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
             .images = image_count_ != 0 ? image_count_ : kImages};
   }
   Crossings crossings() const override { return {.points = 1, .groups = 2}; }
+  mqb::prefill::HostSource* host_rows() override { return host_rows_; }
   void* buffer(uint32_t lane, uint32_t buffer) const override {
     if (lane >= kLanes) throw std::logic_error("small family: more lanes than its prompt pass has");
     if (buffer == kSent) return sent_.as<uint8_t>() + lane * kHeads * sizeof(PromptRows);
@@ -700,9 +729,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     }
     if (plan.staged > kStagedRows) throw std::logic_error("small family: more staged taps than it has rows for");
     plan_ = &plan;
-    uint32_t widest = 0;
-    for (const mqb::prefill::Chunk& c : plan.chunks) widest = std::max(widest, c.rows);
-    experts_.prompt_begins(plan.chunks.size() == 1, widest);
+    experts_.loans().begin(plan, runs);
     std::vector<uint32_t> read(runs.size());
     for (const mqb::prefill::Run& r : runs)
       if (requests_.at(r.request).kept)
@@ -721,13 +748,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
         w.part[i] = {.request = p.request, .pos = p.pos, .rows = p.rows, .row0 = p.row0};
         w.part[i].tap0 = p.tap0, w.part[i].stage = p.stage;
         if (p.snap && image_count_) w.part[i].image = ask_.requests + next_image_++ % image_count_;
-        for (uint32_t j = 0; j < p.rows; ++j) w.id.at(p.row0 + j) = runs[p.run].ids[read[p.run] + j];
-        // a file's row is a word of the embedding: the id it is of reads the same
-        mqb::media_tower::rows_in(media_[p.request].get(), p.pos, p.rows, kTapHidden,
-                       [&](uint32_t first, uint32_t rows, std::span<const uint16_t> values) {
-                         for (uint32_t j = 0; j < rows; ++j)
-                           w.id.at(p.row0 + first + j) = id_with(values[2 * j] | uint32_t(values[2 * j + 1]) << 16);
-                       });
+        for (uint32_t j = 0; !host_rows_ && j < p.rows; ++j) w.id.at(p.row0 + j) = chunk.ids[p.row0 + j];
         read[p.run] += p.rows, row += p.rows;
       }
       if (row != chunk.rows) throw std::logic_error("small family: a chunk's parts are not its rows");
@@ -768,9 +789,19 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
       const auto* w = words.as<PromptWords>();
       for (const PromptPart& p : w->part)
         if (p.rows != 0 && p.image != UINT32_MAX) image_at(p.request, p.pos + p.rows, p.image);
+      for (const mqb::prefill::FileRows& f : chunk.files) {   // a file's row is a word of the embedding: the id it is of reads the same
+        const auto* const values = static_cast<const uint16_t*>(f.values);
+        for (uint32_t j = 0; j < f.rows; ++j)
+          words.as<PromptWords>()->id.at(f.row + j) = id_with(values[2 * j] | uint32_t(values[2 * j + 1]) << 16);
+      }
+      for (const mqb::prefill::Part& p : chunk.parts)
+        if (p.brought.rows) {
+          mqb::prefill::arrive(*prompt_, p.brought);
+          prompt_->copy(words.as<PromptWords>()->id.data() + p.row0, p.brought.rows, size_t(p.rows) * 4);
+        }
       prompt("small_prompt_attend", {words.ptr(), kv_.ptr(), state_.ptr(), sums}, {}, true);
       embeddings(*prompt_, "small_prompt_embed", words.ptr(), chunk.rows);
-      experts_.chunk(*prompt_, chunk.rows, plan_->chunks.size() == 1, sums);   // the events of the read ahead serve one chunk
+      experts_.chunk(*prompt_, chunk, sums);
       if (cards_ == 1) return join({0, chunk.rows}), finish();
       at.send(to_finish);
       return true;
@@ -804,11 +835,11 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
       q.step_pos = q.pos;
     }
     plan_ = nullptr;
-    experts_.prompt_ends();
+    experts_.loans().end(rows);
   }
   void dropped() override {
     plan_ = nullptr;
-    experts_.prompt_ends();
+    experts_.loans().dropped();
   }
   void lend() { experts_.lend(); }
   bool wants_idle() const override { return experts_.loans().waits(); }
@@ -833,6 +864,10 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
   const void* step_taps(const ListKey& list) const override {
     const ListRole role = table_.at(list.list).role;
     return role == ListRole::Step || (role == ListRole::Tree && !defers_) ? taps_.ptr() : nullptr;
+  }
+  mqb::speculation::PositionRows position_rows() const override {
+    return {.rows = beside_.ptr(), .pages = pages_.ptr(), .table_bytes = 4 * size_t(kMaxPages),
+            .row_bytes = ask_.taps.row_bytes / cards_, .page_rows = kPage};
   }
   uint32_t most_step_rows() const override { return kMaxRows; }
   mqb::speculation::Embedding embedding() const override {
@@ -903,7 +938,9 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     explicit DraftHead(SmallCard& c) : c_(c) {}
     uint32_t depth() const override { return kDraftDepth; }
     std::span<const uint32_t> rows() const override { return kRows; }
-    std::shared_ptr<void> record(const mqb::speculation::StepList& list, l0::CmdList& into) override {
+    // A card that computes its share of the layer ranks its share of the head in the same launch; the last card alone
+    // leaves the rows for every card's head.
+    std::shared_ptr<void> layer(const mqb::speculation::StepList& list, l0::CmdList& into) override {
       if (c_.drafts_last_) return on_last(list, into);
       l0::Kernel k = c_.module_->kernel("small_draft");
       k.group_size(16);
@@ -943,36 +980,37 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     const void* logits(const mqb::speculation::StepList&, uint32_t row) const override {
       return c_.draft_logits_.as<uint8_t>() + size_t(row) * (kVocab / c_.cards_) * 4;
     }
+    std::shared_ptr<void> head(const mqb::speculation::StepList& list, l0::CmdList& into) override {
+      if (!c_.drafts_last_) return nullptr;
+      l0::Kernel k = c_.module_->kernel("small_draft_head");
+      k.group_size(16);
+      k.arg_ptr(0, of(list).card->ptr());
+      k.arg_ptr(1, c_.hidden_.ptr());
+      k.arg_ptr(2, c_.draft_logits_.ptr());
+      k.arg(3, shape_of(list));
+      into.launch(k, list.rows);
+      return nullptr;
+    }
+    Handed handed(const mqb::speculation::StepList& list) const override {
+      if (!c_.drafts_last_) return {};
+      return {.rows = c_.hidden_.ptr(), .bytes = list.rows * sizeof(DraftHidden), .out = c_.draft_out_, .in = c_.draft_in_, .event = c_.draft_event_};
+    }
     bool layer_here() const override { return !c_.drafts_last_ || c_.rank_ + 1 == c_.cards_; }
 
    private:
     static constexpr std::array<uint32_t, 2> kRows{1, kDraftRows};
-    // The layer on the last card, its rows into every other one and the event behind them; each card's share of the
-    // head reads them there.
+    Shape shape_of(const mqb::speculation::StepList& list) const {
+      return {.rank = c_.rank_, .cards = c_.cards_, .width = width_of(c_.ask_.kv), .rows = list.rows, .reach = list.step};
+    }
     std::shared_ptr<void> on_last(const mqb::speculation::StepList& list, l0::CmdList& into) {
-      const Shape s{.rank = c_.rank_, .cards = c_.cards_, .width = width_of(c_.ask_.kv), .rows = list.rows,
-                    .reach = list.step};
-      if (layer_here()) {
-        l0::Kernel k = c_.module_->kernel("small_draft_layer");
-        k.group_size(16);
-        k.arg_ptr(0, of(list).card->ptr());
-        k.arg_ptr(1, c_.kv_.ptr());
-        k.arg_ptr(2, c_.drafted_.ptr());
-        k.arg_ptr(3, c_.hidden_.ptr());
-        k.arg(4, s);
-        k.arg_ptr(5, c_.pages_.ptr());
-        into.launch(k, list.rows);
-        for (void* to : c_.draft_out_) into.copy(to, c_.hidden_.ptr(), list.rows * sizeof(DraftHidden));
-        into.barrier_signal(c_.draft_event_);
-      } else {
-        into.wait_event(c_.draft_event_);
-      }
-      l0::Kernel k = c_.module_->kernel("small_draft_head");
+      l0::Kernel k = c_.module_->kernel("small_draft_layer");
       k.group_size(16);
       k.arg_ptr(0, of(list).card->ptr());
-      k.arg_ptr(1, layer_here() ? c_.hidden_.ptr() : c_.draft_in_);
-      k.arg_ptr(2, c_.draft_logits_.ptr());
-      k.arg(3, s);
+      k.arg_ptr(1, c_.kv_.ptr());
+      k.arg_ptr(2, c_.drafted_.ptr());
+      k.arg_ptr(3, c_.hidden_.ptr());
+      k.arg(4, shape_of(list));
+      k.arg_ptr(5, c_.pages_.ptr());
       into.launch(k, list.rows);
       return nullptr;
     }
@@ -1004,7 +1042,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     uint32_t i = 0;
     for (void* m : memory) k.arg_ptr(i++, m);
     if (rows.count) k.arg(i++, rows.first), k.arg(i++, rows.count);
-    k.arg(i++, Shape{.rank = rank_, .cards = cards_, .width = width_of(ask_.kv)});
+    k.arg(i++, Shape{.rank = rank_, .cards = cards_, .width = width_of(ask_.kv), .pages = kv_pages()});
     if (pages) k.arg_ptr(i++, pages_.ptr());
     prompt_->launch(k, 1);
   }
@@ -1026,6 +1064,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
   static constexpr std::array<uint32_t, 2> kTapped{0, 1};
   static constexpr uint32_t kStagedRows = 1024;
   uint32_t heads() const { return kHeads / cards_; }
+  uint32_t kv_pages() const { return ask_.pool_pages + kLends; }
   size_t logits_row() const { return size_t(kVocab / cards_) * 4; }
   uint32_t slot_of(const ListKey& key, const ListRow& row, const StepRun& run, uint32_t at) const {
     if (!row.bound && row.most != 0) return at;
@@ -1086,6 +1125,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
   const CopyAsk ask_;
   const bool defers_, drafts_last_, int8_by_room_;
   const uint32_t image_count_;
+  IdRows* const host_rows_;
   const uint32_t rank_, cards_;
   const std::vector<ListRow> table_;
   const Memory memory_;
@@ -1097,7 +1137,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
   l0::Mem kv_, state_, rows_, logits_, pages_, pages_host_, last_, sums_, sent_, joined_;
   // taps_: the last step's rows. staged_: a prompt call's. drafted_: the ids a request's drafting layer has read
   // hidden_: the rows it leaves for the head, where it lies on one card
-  l0::Mem taps_, staged_, drafted_, draft_logits_, embedding_, hidden_;
+  l0::Mem taps_, staged_, beside_, drafted_, draft_logits_, embedding_, hidden_;
   SmallExperts experts_;
   std::shared_ptr<Hosts> hosts_;   // null: the card reads every expert itself
   DraftHead draft_head_;
@@ -1109,7 +1149,6 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
   uint32_t lent_ = 0;   // of its own pages, from the first behind the pool on
   uint64_t steps_ = 0, keep_step_ = 0;   // the step the Keep list's table is of
   std::vector<Request> requests_;
-  std::vector<std::shared_ptr<const mqb::media_tower::Placed>> media_;   // by request
   l0::CmdList* prompt_ = nullptr;
   const mqb::prefill::Plan* plan_ = nullptr;   // the call's, from begin() to its end
   uint32_t runs_ = 0;                 // ... and its runs
@@ -1121,11 +1160,12 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
 };
 
 constexpr uint32_t kDrafters[] = {mqb::speculation::kMtp};
-constexpr model::PromptPass kPasses[] = {model::PromptPass::L0};
+constexpr mqb::prefill::Pass kPasses[] = {mqb::prefill::Pass::L0};
 constexpr KvForm kForms[] = {KvForm::Bf16, KvForm::Int8};
 }  // namespace
 
 void lends_pages(bool on) { lending = on; }
+uint32_t steps_handed_off() { return handed_off; }
 void spoil_prompts(uint32_t id, bool half_way) {
   spoils = id;
   spoils_half_way = half_way;

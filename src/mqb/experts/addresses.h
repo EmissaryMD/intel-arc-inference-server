@@ -21,6 +21,7 @@ struct Blocks {
 // Layer `l` behind the layers of `part`; its part of the table, u64 [2][experts], behind `rows`.
 inline void add_layer(Part& part, std::vector<uint64_t>& rows, const Tier& tier, uint32_t l, const Blocks& b) {
   const size_t E = tier.experts, up = b.gate_up_bytes, down = b.down_bytes, away = E - tier.n_vram(l), first = rows.size();
+  part.ahead = tier.ahead;
   Layer& out = part.layers.emplace_back();
   out.gate_up = up;
   out.down = down;

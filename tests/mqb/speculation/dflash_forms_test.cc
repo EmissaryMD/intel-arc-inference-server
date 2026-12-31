@@ -1,4 +1,4 @@
-// The forms of block drafter checkpoints whose linears lie in 16-row tiles: every list a copy of 1 to 16 requests asks
+// The forms of block drafter checkpoints whose linears lie in 16-row tiles or in bf16: every list a copy of 1 to 16 requests asks
 // for names kernels the build holds, on every way a drafter lies on one card and on two. A name no build lists ends
 // the process, so a start of that many requests would. No card: a checkpoint's config and headers are read, and the
 // model beside it is this file's, which only says where its rows and its head lie.
@@ -48,6 +48,9 @@ class Beside final : public Taps {
     landing_.rows = kernels::cards::tp_landing_rows(rows);
     return &landing_;
   }
+  PositionRows position_rows() const override {   // of a card's half of the heads
+    return {.rows = nullptr, .row_bytes = size_t(d_.whole_layers()) * d_.kv_heads * d_.head_dim * 2, .page_rows = 2048};
+  }
   uint32_t max_len() const override { return 32768; }
   uint32_t requests() const override { return requests_; }
 
@@ -70,11 +73,15 @@ void hold(const std::string& path) {
   const auto built = std::ranges::find_if(kernels::drafter::kTiledBuilds, [&](const kernels::drafter::TiledBuild& b) {
     return b.whole->H == d.hidden && b.whole->M == d.block;
   });
-  CHECK(built != std::end(kernels::drafter::kTiledBuilds));
+  const bool by_rows = std::ranges::any_of(kernels::drafter::kRowsBuilds, [&](const kernels::drafter::RowsBuild& b) {
+    return b.whole.H == d.hidden && b.whole.M == d.block;
+  });
+  CHECK(by_rows || built != std::end(kernels::drafter::kTiledBuilds));
   const Kind& kind = *kind_of(d.dspine() ? kDSpine : kDFlash2);
-  const uint32_t vocab = built->head_rows ? built->head_rows : d.vocab;
-  const Way two = built->half ? Way::Halves : built->merges ? Way::Whole : Way::Split;
+  const uint32_t vocab = !by_rows && built->head_rows ? built->head_rows : d.vocab;
+  const Way two = by_rows || built->half ? Way::Halves : built->merges ? Way::Whole : Way::Split;
   for (const Way way : {Way::One, two}) {
+    if (by_rows && way == Way::One) continue;   // its kernels are a card's half
     const uint32_t cards = way == Way::One ? 1 : 2;
     std::printf("  %-14s", name(way));
     for (uint32_t requests = 1; requests <= 8 * cards; requests *= 2) {
@@ -110,7 +117,8 @@ int main(int argc, char** argv) {
     drafters = {"z-lab/Qwen3.8-27B-DFlash2", "urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound",
                 "urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound", "urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound",
                 "incoai/Qwen4-35B-A3B-DFlash2", "urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound",
-                "urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound"};
+                "urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound",
+                "TensorFold/NemoChonk-Nano-95B-A7B-DFlash2"};
   uint32_t held = 0;
   for (const std::string& repo : drafters) {
     std::string path;

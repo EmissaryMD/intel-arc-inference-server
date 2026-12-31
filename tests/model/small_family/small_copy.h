@@ -31,6 +31,7 @@
 #include "model/small_family/small_family.h"
 #include "mqb/fiber/ubers_meer_mailbox.h"
 #include "mqb/mnemosyne/mqb_copier.h"
+#include "mqb/speculation/chat_pieces.h"
 #include "mqb/speculation/speculation_engine.h"
 
 namespace small {
@@ -187,7 +188,7 @@ class Copy {
   // The chat where it stands; `snapshot`: where its text ends, as the last prompt call kept it there.
   Image save(const Chat& chat, bool snapshot = false) {
     if (!snapshot) settle(chat.request);
-    Image image{std::vector<uint8_t>(card(0).state_bytes()), std::vector<uint8_t>(chat.pos() * card(0).kv_row_bytes())};
+    Image image{std::vector<uint8_t>(card(0).state_bytes()), std::vector<uint8_t>(mqb::speculation::kv_bytes({0, cards()}, card(0).kv_tensors(), chat.pos()))};
     move(chat.request, chat.pos(), false, image.state, snapshot);
     rows(chat, false, image.kv);
     for (Card& c : cards_) c.family->saved(chat.request, chat.pos(), image.state);
@@ -215,6 +216,7 @@ class Copy {
       std::vector<mqb::speculation::StepHead::Row> table;
       for (size_t i = 0; i < chats.size(); ++i)
         table.push_back({chats[i]->request, chats[i]->pos() + step, step == 0 ? chats[i]->text.back() : out[i].back()});
+      std::vector<std::vector<std::shared_ptr<void>>> holds;   // what the lists' launches need
       std::vector<std::unique_ptr<l0::CmdList>> lists;
       for (Card& c : cards_) {
         mqb::speculation::StepHead& head = *c.family->taps().step_head();
@@ -222,7 +224,7 @@ class Copy {
         const std::vector<model::ListWords> words = head.words(list);
         lists.push_back(std::make_unique<l0::CmdList>(l0::CmdList::regular(*c.ctx)));
         for (const model::ListWords& w : words) lists.back()->copy(w.card, w.host, w.bytes);
-        head.record(list, *lists.back());
+        holds.push_back(mqb::speculation::record_step(head, list, *lists.back()));
         for (const model::ListWords& w : words) lists.back()->copy(w.host, w.card, w.bytes);
         lists.back()->close();
         c.queue->execute(*lists.back(), c.fence.get());
@@ -340,7 +342,7 @@ class Copy {
   void rows(const Chat& chat, bool load, std::span<uint8_t> image) {
     for (Card& c : cards_) {
       std::vector<mqb::mnemosyne::CopyPiece> pieces;
-      c.family->kv_pieces(0, chat.pos(), chat.pages, load, pieces);
+      mqb::speculation::kv_pieces({uint32_t(&c - cards_.data()), cards()}, c.family->kv_tensors(), 0, chat.pos(), chat.pages, load, pieces);
       carry(c, pieces, load, image);
     }
   }
@@ -348,6 +350,10 @@ class Copy {
     for (const mqb::mnemosyne::CopyPiece& p : pieces) {
       CHECK_EQ(size_t(p.card), size_t(&c - cards_.data()));
       CHECK(p.at + (p.count - 1) * p.host_step() + p.row_bytes <= image.size());
+      if (p.zero && !load) {   // no row on a card: zeros in the image
+        std::memset(image.data() + p.at, 0, p.row_bytes);
+        continue;
+      }
       for (size_t i = 0; i < p.count; ++i) {
         uint8_t *dev = p.dev + i * p.dev_step(), *host = image.data() + p.at + i * p.host_step();
         if (load) c.copies->copy(dev, host, p.row_bytes);

@@ -45,7 +45,7 @@ int main() {
   for (const model::Settings* m : model::kAllSettings)
     for (const uint32_t cards : model::kSplits)
       if (const model::Prices* prices = m->prices.find(cards)) {
-        for (const auto pass : {model::PromptPass::L0, model::PromptPass::L0Int8})
+        for (const auto pass : {mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8})
           CHECK(std::ranges::is_sorted(mqb::engine::call_ms(*prices, pass), {}, &Timed::ms));
         CHECK_EQ(mqb::engine::step_ms(*prices, 1, false, KvForm::Bf16).empty(), m == &model::kD1);   // it does not write
       }

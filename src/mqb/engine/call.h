@@ -31,6 +31,7 @@ struct Candidates {
   uint32_t width = 1;
   uint32_t* with = nullptr;     // [rows][width]: a column that travels with its candidate (a drafter's base logit)
   uint32_t real = UINT32_MAX;   // ids from here on stand for no candidate: a real one goes before them
+  uint32_t first = 0;           // a share's ids count from here; the copy's are written back counted from 0
   bool takes = false;
   const Candidates* more = nullptr;   // further rows that lie elsewhere (a second pass's), joined the same way
 };

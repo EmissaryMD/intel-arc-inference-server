@@ -39,6 +39,7 @@
 
 #include "check.h"
 #include "kernels/kernels.h"
+#include "kernels/step_codes.h"
 #include "muse_kref.h"
 
 namespace {
@@ -324,12 +325,14 @@ void post_row(Dev& dev, Tally& t, uint32_t M, bool tp, uint32_t rank) {
   }
   void *d_part = dev.alloc(size_t(M) * H * 4), *d_post = dev.up(post), *d_next = dev.up(next);
   struct Side {
-    void *land, *peer, *ctr, *state, *h, *xq;
+    void *land, *peer, *ctr, *state, *h;
+    StepCodes next;
   };
-  std::array<Side, 2> side;
-  for (Side& s : side)
-    s = {dev.filled(size_t(kBoxWords) * 4), dev.filled(size_t(kBoxWords) * 4), dev.filled(size_t(G) * kRows * 4),
-         dev.filled(kStateWords * 4),       dev.alloc(size_t(M + 1) * H * 2),  dev.alloc(size_t(M + 1) * H * 2)};
+  const auto made = [&] {
+    return Side{dev.filled(size_t(kBoxWords) * 4), dev.filled(size_t(kBoxWords) * 4), dev.filled(size_t(G) * kRows * 4),
+                dev.filled(kStateWords * 4),       dev.alloc(size_t(M + 1) * H * 2),  StepCodes(dev, M + 1, H)};
+  };
+  const std::array<Side, 2> side{made(), made()};
   void *d_a = dev.alloc(size_t(M) * H * 2), *d_ssa = dev.alloc(size_t(M) * G * 4), *d_ssh = dev.alloc(size_t(M) * G * 4),
        *d_mh = dev.alloc(size_t(M) * G * 4), *d_mn = dev.alloc(size_t(M) * G * 4);
   const uint32_t calls = tp ? 5 : 4;
@@ -362,7 +365,7 @@ void post_row(Dev& dev, Tally& t, uint32_t M, bool tp, uint32_t rank) {
     for (const Side& s : side) {
       dev.put(s.land, land);
       dev.put(s.h, h);
-      dev.put(s.xq, std::vector<uint8_t>(size_t(M + 1) * H * 2, 0xA5));
+      dev.put(s.next.xq, StepCodes::none(size_t(M + 1) * H));
     }
     const auto mail = [&](l0::Kernel& k, uint32_t a, const Side& s) {
       k.arg_ptr(a++, s.peer);
@@ -390,13 +393,14 @@ void post_row(Dev& dev, Tally& t, uint32_t M, bool tp, uint32_t rank) {
     a = 0;
     for (void* p : {side[0].h, d_next, d_ssh, d_mh, d_mn}) kn.arg_ptr(a++, p);
     kn.arg(a++, G);
-    kn.arg_ptr(a++, side[0].xq);
+    side[0].next.bind(kn, a);
     dev.run(kn, G, M);
 
     kr.group_size(832);
     kr.arg_ptr(0, d_part);
     a = tp ? mail(kr, 1, side[1]) : 1;
-    for (void* p : {d_post, side[1].h, d_next, side[1].xq}) kr.arg_ptr(a++, p);
+    for (void* p : {d_post, side[1].h, d_next}) kr.arg_ptr(a++, p);
+    side[1].next.bind(kr, a);
     dev.run(kr, 1, M);
 
     const std::string what = tag + " call " + std::to_string(call);
@@ -404,7 +408,12 @@ void post_row(Dev& dev, Tally& t, uint32_t M, bool tp, uint32_t rank) {
       same(t, dev.down<uint32_t>(side[1].*p, words), dev.down<uint32_t>(side[0].*p, words), what + name);
     };
     equal(&Side::h, size_t(M + 1) * H / 2, ": h");
-    equal(&Side::xq, size_t(M + 1) * H / 2, ": the next activation");
+    const auto codes = [&](void* StepCodes::*p, size_t words, const char* name) {
+      same(t, dev.down<uint32_t>(side[1].next.*p, words), dev.down<uint32_t>(side[0].next.*p, words), what + name);
+    };
+    codes(&StepCodes::xq, size_t(M + 1) * H / 4, ": the next activation");
+    codes(&StepCodes::xs, StepCodes::kStride + StepCodes::kBehind, ": its scales");
+    codes(&StepCodes::xsum, size_t(G) * StepCodes::kStride + StepCodes::kBehind, ": its group sums");
     equal(&Side::peer, kBoxWords, ": the words sent");
     equal(&Side::land, kBoxWords, ": the box left empty");
     equal(&Side::ctr, size_t(G) * kRows, ": the call counters");

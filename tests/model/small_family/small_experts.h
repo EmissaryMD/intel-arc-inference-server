@@ -42,14 +42,9 @@ class SmallExperts {
   // The experts of `rows` rows into `sums`, a word a row, added to what stands there. `several`: rows of several requests.
   // `host`: the CPU computes those in host memory; null: the card reads them there.
   void step(l0::CmdList& into, uint32_t rows, bool several, const mqb::experts::Host* host, void* sums);
-  // The same for a prompt chunk. `ahead`: those in host memory are copied to the card first.
-  void chunk(l0::CmdList& into, uint32_t rows, bool ahead, void* sums);
-  // A prompt call of chunks up to `rows` rows, every list idle; `ahead` as its chunks have it. And its end.
-  void prompt_begins(bool ahead, uint32_t rows) {
-    experts_->take_scratch(ahead, rows);
-    experts_->begin_walk();
-  }
-  void prompt_ends() { experts_->give_scratch(); }
+  // The same for a chunk of the prompt call the loans() were told of, those in host memory copied to the card first where
+  // they say so.
+  void chunk(l0::CmdList& into, const mqb::prefill::Chunk& chunk, void* sums);
   // The pool has pages of the model's (`borrowed`), or none any more.
   void pool(bool borrowed);
   // The first loans, once the CPU's side has read where the experts lie at home.

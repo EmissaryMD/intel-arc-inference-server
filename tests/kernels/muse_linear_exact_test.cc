@@ -8,6 +8,9 @@
 //   linear_prompt_int4_offset   `l0` chunks of up to 320 rows
 //   residual_step_fp32_dequant       the bf16 weights of the longer `l0` chunks' GEMM
 //   linear_prompt_int8_int4_offset  `l0-int8`
+//   gate|up's product that ends in the activation, and the quantiser of its rows (residual_step_fp32_act_quant), where the
+//                      build holds them: down's operand, every byte the plain product and residual_step_fp32_swiglu_quant_tab
+//                      leave, `l0` and `l0-int8`
 //
 // Two kinds of input take the fp32 accumulation's order out of the result, so the bytes are fixed:
 //   - one value a row: every other activation is 0, so the output is one weight times one activation, exact in fp32.
@@ -22,9 +25,14 @@
 // operations can make, (2 G + 3) x 2^-24 of the sum of the groups' terms (G groups: one rounded (o + 8) x s and two
 // fused multiply-adds a group, one multiply by the row scale), then one rounding to bf16.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -33,6 +41,8 @@
 #include "kernels/kernels.h"
 #include "kernels/muse_kref.h"
 #include "kernels/packed_fq4.h"
+#include "mqb/blocks/args.h"
+#include "mqb/blocks/linear.h"
 
 namespace {
 using namespace muse_kref;
@@ -519,6 +529,110 @@ void pf_gemm_w4a8(Dev& dev, const PfShape& sh, uint32_t M, bool whole, Tally& t)
   t.fail(tag, bad, total);
   dev.release();
 }
+
+// gate|up over the products the prompt pass launches (mqb/blocks/linear.h), then the activation's rows quantised for down:
+// the product that ends in the activation against the plain one, every byte of both forms' buffers.
+void gate_up(Dev& dev, const PfShape& sh, bool int8, Tally& t) {
+  using mqb::blocks::Gate, mqb::blocks::Matrix;
+  const std::string sfx = sh.N == 39936 ? "" : "_TP";
+  const std::string prep = "residual_step_fp32_M4096_W2048_R8192" + sfx, quant = int8 ? "residual_step_fp32_M4096_I8" + sfx : prep;
+  std::map<std::string, std::unique_ptr<l0::Module>> mods;
+  std::map<std::string, l0::Kernel> made;
+  const auto module = [&](const std::string& bin) -> l0::Module& {
+    auto& m = mods[bin];
+    if (!m) m = std::make_unique<l0::Module>(dev.ctx, kernels::path(bin));
+    return *m;
+  };
+  const auto kernel = [&](const std::string& bin, const char* entry) -> l0::Kernel& {
+    const std::string key = bin + ":" + entry;
+    const auto it = made.find(key);
+    return it != made.end() ? it->second : made.emplace(key, module(bin).kernel(entry)).first->second;
+  };
+  const auto launch = [&](l0::Kernel& k, uint32_t x, uint32_t y) { dev.run(k, x, y); };
+
+  const uint32_t K = sh.K, N = sh.N, I = N / 2, kRoom = 2304;   // nine tiles of rows: past one group of the products' walk
+  const Src src = make_src(K, N, false);
+  const OnCard on = upload(dev, src);
+  Matrix w{Matrix::Form::Packed4, K, N, on.codes, on.scale};
+  w.offsets = on.offset;
+  void* const table = dev.alloc(65536 * 4);
+  mqb::blocks::run(kernel, launch, {prep, "residual_step_fp32_silu_table", 256, 256}, table);
+  const Gate silu{.table = table, .f32 = true, .lie = Gate::Lie::Halves};
+  const auto codes = [&](std::optional<Gate> gate) {
+    return mqb::blocks::PromptPacked4{.w = w, .build = {"linear_prompt_int8_int4_offset_RG8", "linear_prompt_int8_int4_offset", 512},
+                                      .rows_a_group = 128, .columns = 256, .gate = gate};
+  };
+  const auto dense = [&](std::optional<Gate> gate) {
+    return mqb::blocks::DenseProduct{.K = K, .out = mqb::blocks::Sums::Bf16, .order = mqb::blocks::DenseProduct::Order::RowGroups,
+                                     .gate = gate};
+  };
+  const std::string what = std::string("the activation inside ") + sh.name + (int8 ? ", l0-int8" : ", l0");
+  const std::string inside = int8 ? codes(silu).bind(kRoom).binary : dense(silu).bind(kRoom, kRoom, N).binary;
+  if (!std::filesystem::exists(kernels::path(inside)) || !module(quant).has("residual_step_fp32_act_quant")) {
+    std::printf("%s: NOT COMPARED, this build has no product that ends in it\n", what.c_str());
+    dev.release();
+    return;
+  }
+
+  // the rows as the norm before leaves them: `l0` bf16, `l0-int8` codes, their scale and the sums of their groups of 256
+  std::normal_distribution<float> nd(0.0f, 0.4f);
+  std::uniform_int_distribution<int> code(-127, 127);
+  std::uniform_real_distribution<float> scale(1e-3f, 5e-2f);
+  std::vector<uint16_t> x;
+  std::vector<int8_t> c;
+  c.resize(int8 ? size_t(kRoom) * K : 0), x.resize(int8 ? 0 : size_t(kRoom) * K);
+  for (int8_t& v : c) v = int8_t(code(rng));
+  for (uint16_t& v : x) v = f32_to_bf16(nd(rng));
+  void* const d_x = int8 ? dev.up(c) : dev.up(x);
+  void* weights = nullptr;
+  if (!int8) {
+    weights = dev.alloc(size_t(K) * N * 2);
+    mqb::blocks::PromptPacked4{.w = w, .build = {prep, "residual_step_fp32_dequant", 256}}.unpack(kernel, launch, weights);
+  }
+  for (const uint32_t M : {1u, 129u, 300u, kRoom}) {
+    const uint32_t Mp = (M + 127) / 128 * 128;   // the rows the int8 pass's sums are apart
+    void *d_xs = nullptr, *d_sums = nullptr;
+    if (int8) {
+      std::vector<float> xs(Mp), sums(size_t(K / 256) * Mp);
+      for (uint32_t m = 0; m < Mp; ++m) {
+        xs[m] = f16r(scale(rng));
+        for (uint32_t g = 0; g < K / 256; ++g) {
+          int s = 0;
+          for (uint32_t j = 0; j < 256; ++j) s += c[size_t(m) * K + g * 256 + j];
+          sums[size_t(g) * Mp + m] = float(s);
+        }
+      }
+      d_xs = dev.up(xs), d_sums = dev.up(sums);
+    }
+    // down's operand of either form: the rows, and in the int8 pass their scales and their groups' sums
+    const auto operand = [&](bool gated) {
+      const std::optional<Gate> gate = gated ? std::optional(silu) : std::nullopt;
+      void* const part = dev.filled(size_t(kRoom) * N * 2, kFill);
+      if (int8) codes(gate).record_int8(kernel, launch, M, d_x, d_xs, d_sums, part);
+      else dense(gate).record(kernel, launch, M, kRoom, d_x, weights, N, part, gated ? I : N);
+      const std::array<size_t, 3> bytes{size_t(kRoom) * I * (int8 ? 1 : 2), int8 ? size_t(Mp) * 4 : 0, int8 ? size_t(I / 256) * Mp * 4 : 0};
+      std::array<void*, 3> to{};
+      mqb::blocks::ArgList a;
+      a.ptr(part);
+      if (!gated) a.ptr(table);
+      for (size_t i = 0; i < (int8 ? 3u : 1u); ++i) a.ptr(to[i] = dev.filled(bytes[i], kFill));
+      if (int8) a.num(Mp);
+      mqb::blocks::run_list(kernel, launch, {quant, gated ? "residual_step_fp32_act_quant" : "residual_step_fp32_swiglu_quant_tab", 512, 1, M},
+                            a.all());
+      std::vector<uint8_t> out;
+      for (size_t i = 0; i < 3; ++i) {
+        const auto part_of = dev.down<uint8_t>(to[i], bytes[i]);
+        out.insert(out.end(), part_of.begin(), part_of.end());
+      }
+      return out;
+    };
+    const std::vector<uint8_t> want = operand(false), got = operand(true);
+    size_t bad = 0;
+    for (size_t i = 0; i < want.size(); ++i) bad += want[i] != got[i];
+    t.fail(what + ", " + std::to_string(M) + " rows", bad, want.size());
+  }
+  dev.release();
+}
 }  // namespace
 
 int main() {
@@ -542,6 +656,8 @@ int main() {
     pf_gemm_w4a8(dev, sh, 128, false, t);
     pf_gemm_w4a8(dev, sh, 128, true, t);
   }
+  for (const uint32_t i : {2u, 6u})
+    for (const bool int8 : {false, true}) gate_up(dev, pf[i], int8, t);
   // more row tiles than one wave of the int8 GEMM's raster holds
   pf_gemm_w4a8(dev, pf[0], 1280, false, t);
   pf_gemm_w4a8(dev, pf[1], 1280, true, t);

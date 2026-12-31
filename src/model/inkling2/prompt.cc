@@ -12,6 +12,7 @@
 #include "l0/launches.h"
 #include "model/inkling2/state.h"
 #include "model/settings.h"
+#include "mqb/prefill/inputs.h"
 
 namespace model::inkling2 {
 namespace {
@@ -302,9 +303,9 @@ void Units::Record::control(void* last, const void* query, const void* messages,
 }
 
 void Units::Record::embed() {
-  s.launch(into, glue, "residual_conv_mix_embed_norm", 128, m, 1, w.ids, s.weight(kRoot + "embed.weight"),
+  s.launch(into, glue, "residual_conv_mix_embed_norm", 128, m, 1, chunk.ids, s.weight(kRoot + "embed.weight"),
            s.weight(kRoot + "embed_norm.weight"), w.current, s.desc.eps);
-  for (size_t i = 0; i < chunk.parts.size(); ++i) u.inject_media(w.current, chunk.parts[i], w.media[i]);
+  mqb::prefill::files_over(u.list_, chunk, w.current, D::hidden * kF32);
 }
 
 // The depth mix or the controller and the norms in front of a visit's attention; on a split chunk this card's rows of
@@ -656,8 +657,8 @@ std::optional<Units::Crossing> Units::Record::last() {
 
 // ---- the units -----------------------------------------------------------------------------------------------------
 
-Units::Units(Share& share, l0::CmdList& list, const Media& media)
-    : s_(share), list_(list), media_(media), sums_(sums_of(share)),
+Units::Units(Share& share, l0::CmdList& list)
+    : s_(share), list_(list), sums_(sums_of(share)),
       ends_(share.shape.requests) {}
 
 mqb::prefill::Room Units::room(mqb::prefill::Pass pass) const {
@@ -669,7 +670,7 @@ mqb::prefill::Room Units::room(mqb::prefill::Pass pass) const {
 mqb::prefill::Room Units::room_of(const Shape& shape) {
   // The state behind a chunk's rows is what each visit leaves of them, so a snapshot point ends its request's rows of
   // the chunk.
-  return {.rows = shape.prompt_rows, .requests = shape.requests, .image = true, .image_tail = 0, .images = shape.images()};
+  return {.rows = shape.prompt_rows, .requests = shape.requests, .image = true, .image_tail = 0, .images = shape.images(), .file_value_bytes = kF32};
 }
 
 void* Units::buffer(uint32_t lane, uint32_t buffer) const {
@@ -688,52 +689,16 @@ void* Units::buffer(uint32_t lane, uint32_t buffer) const {
   }
 }
 
-// f(first row in the part, rows, their bf16 values) for each block of image rows in the part.
-template <class F>
-void Units::media_blocks(const mqb::prefill::Part& part, F&& f) const {
-  mqb::media_tower::rows_in(media_.at(part.request).get(), part.pos, part.rows, D::hidden,
-                      [&](uint32_t first, uint32_t rows, std::span<const uint16_t> values) { f(first, rows, values.data()); });
-}
-
-// The part's image rows into the staging from row `first` on, as fp32; the row behind them.
-size_t Units::stage_media(const mqb::prefill::Part& part, size_t first) {
-  media_blocks(part, [&](uint32_t, uint32_t rows, const uint16_t* from) {
-    // bf16 to fp32 is a shift: the rows reach the walk as the image side made them
-    auto* to = media_stage_.as<uint32_t>() + first * D::hidden;
-    for (size_t i = 0; i < size_t(rows) * D::hidden; ++i) to[i] = uint32_t(from[i]) << 16;
-    first += rows;
-  });
-  return first;
-}
-
-void Units::inject_media(void* x, const mqb::prefill::Part& part, size_t first) {
-  constexpr size_t row = D::hidden * kF32;
-  media_blocks(part, [&](uint32_t in, uint32_t rows, const uint16_t*) {
-    list_.copy(row_at(x, size_t(part.row0) + in, row), media_stage_.as<std::byte>() + first * row, rows * row);
-    first += rows;
-  });
-}
-
 void Units::begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::Run> runs) {
   plan_ = &plan;
   s_.prompt_taps.begin(plan);
   walks_.assign(plan.chunks.size(), {});
-  const std::vector<uint32_t> starts = mqb::prefill::starts(plan);
-  size_t rows = 0, image_rows = 0;
-  for (const mqb::prefill::Part& t : plan.parts) {
-    rows += t.rows;
-    media_blocks(t, [&](uint32_t, uint32_t n, const uint16_t*) { image_rows += n; });
-  }
-  auto* ids = ids_.take<uint32_t>(s_.ctx, rows);
-  if (image_rows != 0) media_stage_.take<uint32_t>(s_.ctx, image_rows * D::hidden);
   kept_.clear();
   ends_.begin(runs);
-  size_t staged = 0;
   for (size_t c = 0; c < plan.chunks.size(); ++c) {
     const mqb::prefill::Chunk& chunk = plan.chunks[c];
     Walk& w = walks_[c];
-    w.ids = ids;
-    w.lane = chunk.index % uint32_t(s_.prompt.size());
+    w.lane = chunk.lane;
     const size_t hidden = size_t(chunk.rows) * D::hidden * kF32;
     const Buffer& residual = lane(w).residual;
     w.current = at(residual);
@@ -745,13 +710,9 @@ void Units::begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::
     if (std::ranges::count_if(chunk.parts, &mqb::prefill::Part::snap) > 1) turn_ = 0;   // they take the images in a row
     for (const mqb::prefill::Part& t : chunk.parts) {
       w.prompts.push_back({t.row0, t.rows});
-      w.media.push_back(staged);
       w.images.push_back(t.snap ? lane(w).image->as<std::byte>() + turn_ * image : nullptr);
       if (t.snap) turn_ = (turn_ + 1) % images;
-      staged = stage_media(t, staged);
     }
-    mqb::prefill::chunk_ids(chunk, runs, starts, ids);
-    ids += chunk.rows;
   }
 }
 

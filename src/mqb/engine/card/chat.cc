@@ -7,10 +7,13 @@
 
 #include "mqb/engine/card/card.h"
 #include "mqb/mnemosyne/kv_form.h"
+#include "mqb/speculation/chat_pieces.h"
 
 namespace mqb::engine::card {
 
 namespace {
+Seat at(const model::CardSeat& s) { return {s.rank, s.cards}; }
+
 // Each row of a piece on the card.
 template <class F>
 void rows_of(const mnemosyne::CopyPiece& p, F&& f) {
@@ -36,6 +39,7 @@ void zero(const l0::Context& ctx, l0::CmdList& list, std::span<const mnemosyne::
 void Card::bind(mnemosyne::MQBMnemosyne& pool, mnemosyne::MQBCopier& copier) {
   (void)copier;   // the conductor names the copies; the card gives pieces and lists
   pool_ = &pool;
+  behind_ = std::ranges::any_of(share_.kv_tensors(), &speculation::CardRows::behind) ? 1 : 0;
 }
 
 void Card::on_pages(std::function<void()> work) {
@@ -52,13 +56,15 @@ mnemosyne::MQBMnemosyne::Card Card::pool_card() {
   mnemosyne::MQBMnemosyne::Card c;
   c.zero = [this](std::span<const mnemosyne::KvPool::Zero> pages) {
     std::vector<mnemosyne::CopyPiece> pieces;
-    for (const mnemosyne::KvPool::Zero& z : pages) share_.page_pieces(z.page, z.rows, pieces);
+    const std::vector<speculation::CardRows> tensors = share_.kv_tensors();
+    for (const mnemosyne::KvPool::Zero& z : pages) speculation::page_pieces(at(seat_), tensors, z.page, z.rows, pieces);
     on_pages([this, pieces = std::move(pieces)] { zero(ctx_, now_, pieces); });
   };
   c.copy = [this](uint32_t from, uint32_t to, uint32_t rows) {
     std::vector<mnemosyne::CopyPiece> a, b;
-    share_.page_pieces(from, rows, a);
-    share_.page_pieces(to, rows, b);
+    const std::vector<speculation::CardRows> tensors = share_.kv_tensors();
+    speculation::page_pieces(at(seat_), tensors, from, rows, a);
+    speculation::page_pieces(at(seat_), tensors, to, rows, b);
     if (a.size() != b.size()) throw std::logic_error("mqb card: two pages' rows lie in different pieces");
     on_pages([this, a = std::move(a), b = std::move(b)] {
       for (size_t i = 0; i < a.size(); ++i)
@@ -83,10 +89,8 @@ void Card::tables_to_card() {
   pages_dirty_ = false;
 }
 
-std::span<const uint32_t> Card::pages_from(uint32_t request, uint32_t pos) const {
-  if (!pool_) return {};
-  const std::vector<uint32_t>& pages = pool_->pages_of(request);
-  return std::span<const uint32_t>(pages).subspan(std::min<size_t>(pos / mnemosyne::kKvPage, pages.size()));
+std::span<const uint32_t> Card::pages_of(uint32_t request) const {
+  return pool_ ? std::span<const uint32_t>(pool_->pages_of(request)) : std::span<const uint32_t>{};
 }
 
 void Card::set_pending(uint32_t request, uint32_t id) {
@@ -122,13 +126,13 @@ void Card::media(uint32_t request, std::shared_ptr<const media_tower::Placed> ro
 
 bool Card::take_pages(uint32_t request, uint32_t upto) {
   const uint32_t pos = reqs_.at(request).pos;
-  return !pool_ || pool_->take(request, upto, pos - std::min(pos, share_.kv_behind()), pos);
+  return !pool_ || pool_->take(request, upto, pos - std::min(pos, behind_), pos);
 }
 
 void Card::need_pages(uint32_t request, uint32_t ahead, const char* what) {
   const uint32_t pos = reqs_.at(request).pos;
   if (pool_)
-    pool_->need(request, std::min(pos + ahead, ask_.max_len), pos - std::min(pos, share_.kv_behind()), pos, what,
+    pool_->need(request, std::min(pos + ahead, ask_.max_len), pos - std::min(pos, behind_), pos, what,
                 "its rows' K/V");
 }
 
@@ -147,9 +151,21 @@ void Card::state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot
   share_.state_pieces(request, pos, load, snapshot, out);
 }
 
+size_t Card::kv_bytes(uint32_t positions) const {
+  return speculation::kv_bytes(at(seat_), share_.kv_tensors(), positions);
+}
+
+// A page another request holds too is there with its rows' next ids (PrefixSlots shares a page to go on behind it only
+// where the id behind it is the same): its last row is the prompt's.
+uint32_t Card::kv_front(uint32_t request, uint32_t begin) const {
+  if (begin == 0 || behind_ == 0 || pool_->refs(pages_of(request)[(begin - 1) / mnemosyne::kKvPage]) > 1) return begin;
+  return begin - behind_;
+}
+
 void Card::kv_pieces(uint32_t request, uint32_t begin, uint32_t end, bool load, std::vector<mnemosyne::CopyPiece>& out) {
   if (begin >= end) return;
-  share_.kv_pieces(begin, end, pages_from(request, begin), load, out);
+  speculation::kv_pieces(at(seat_), share_.kv_tensors(), begin, end, pages_of(request), load, out,
+                         !load || kv_front(request, begin) < begin);
 }
 
 void Card::saved(uint32_t request, uint32_t pos, std::span<uint8_t> image) {

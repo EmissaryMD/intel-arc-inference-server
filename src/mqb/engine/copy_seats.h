@@ -22,6 +22,10 @@ class CopySeats {
  public:
   explicit CopySeats(std::span<l0::Context* const> ctx);
   uint32_t cards() const { return uint32_t(ctx_.size()); }
+  // The memory one card's ends of a part's crossings take in a copy of `cards` cards, before there is one.
+  static size_t bytes(const model::CrossingAsk& ask, uint32_t cards) {
+    return fiber::UbersMeerFiber::mailbox_bytes(boxes_of(ask), cards);
+  }
   // The crossings of one part, laid out between the cards while they are idle: each card's ends, in rank order.
   // They live until the copy ends. `limit`: the rounds a reader polls before it gives up (0: the kernels' own).
   std::vector<model::CardSeat> add(const model::CrossingAsk& ask, uint32_t limit = 0);
@@ -40,6 +44,12 @@ class CopySeats {
   void zero();
 
  private:
+  static std::vector<fiber::UbersMeerFiber::Box> boxes_of(const model::CrossingAsk& ask) {
+    std::vector<fiber::UbersMeerFiber::Box> out;
+    for (const model::LandingAsk& a : ask.landings)
+      out.push_back({"", a.rows, size_t(a.rows) * a.turns * a.row_bytes, a.counter_bytes, a.own_bytes});
+    return out;
+  }
   struct Part {
     std::unique_ptr<fiber::UbersMeerFiber::Mailbox> mail;
     std::vector<fiber::UbersMeerFiber::Box> boxes;

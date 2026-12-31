@@ -1,8 +1,10 @@
 #pragma once
 // The routed experts of a model as this component reads them: how many there are and how many a row takes, and on one
 // card each layer's blocks and its mirror in host memory. A model fills it once its weights lie where they stay.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "mqb/experts/mirror.h"
@@ -29,6 +31,7 @@ struct Layer {
 struct Part {
   Shape shape;
   std::vector<Layer> layers;
+  size_t ahead = 0;   // Tier::ahead
   void* table = nullptr;
   bool in_host() const {
     for (const Layer& l : layers)
@@ -36,5 +39,18 @@ struct Part {
     return false;
   }
 };
+
+// Whether an expert's address in `rows`, a table of the part's, lies in host memory: then a step hands off or reads over the
+// link, and a prompt has experts to copy ahead. Which experts have their home there does not tell it: a table points at the
+// copies in lent card memory (lend.h) while they are there.
+inline bool reads_host(const Part& part, std::span<const uint64_t> rows) {
+  const size_t n = size_t(2) * part.shape.experts;
+  for (size_t l = 0; l < part.layers.size(); ++l) {
+    const Mirror& host = part.layers[l].host;
+    const uint64_t from = reinterpret_cast<uint64_t>(host.base);
+    if (host.base && std::ranges::any_of(rows.subspan(l * n, n), [&](uint64_t at) { return at - from < host.bytes; })) return true;
+  }
+  return false;
+}
 
 }  // namespace mqb::experts

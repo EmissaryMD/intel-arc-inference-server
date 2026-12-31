@@ -63,7 +63,6 @@
 // `slab_buffer()` (17408 x 1024 x 2 B = 35,651,584 B, the L0 backend's expansion) is allocated lazily on first use;
 // `lazy_bytes()` reports whichever lazy buffers a session has actually built.
 //
-//   ids          2048 x 4 B                                    =         8,192
 //   resid        2048 x 5120 x 2 B                             =    20,971,520
 //   x            2048 x 17408 x 2 B  (largest GEMV K: down)     =    71,303,168
 //   partials     2048 x 34816 x 4 B  (S=1 max-N: gate||up, R1)  =   285,212,672
@@ -84,7 +83,7 @@
 //   attention_prompt_composed      same                                           =    25,165,824
 //   pf_o         24 x 2048 x 256 x 4 B                          =    50,331,648
 //   pf_rowsum    24 x 2048 x 4 B                                =       196,608
-//                                                        total =   675,397,528
+//                                                        total =   675,389,336
 //
 // `pf_s` / `pf_p` are LAZY, `pf_s_buffer()` / `pf_p_buffer()`, built on
 // the first composed `attn_chunk`; the default flash path never builds them:
@@ -94,24 +93,24 @@
 // be 9,663,676,416 B (derived: 6 x 2048 x 131072 x 6).
 //
 // Cross-checks, each of which fails loudly if a row above is wrong:
-//   * the prefill-owned rows alone (everything but the six pf_* ones) = 573,489,048;
+//   * the prefill-owned rows alone (everything but the six pf_* ones) = 573,480,856;
 //   * the six pf_* rows = 1,308,819,456; the four
 //     eager (pf_q, attention_prompt_composed, pf_o, pf_rowsum) = 100,859,904;
-//   * 573,489,048 + 100,859,904 = 674,348,952, + 1,048,576 for ab_out at the a||b GEMM's pitch 256
-//     = 675,397,528.
+//   * 573,480,856 + 100,859,904 = 674,340,760, + 1,048,576 for ab_out at the a||b GEMM's pitch 256
+//     = 675,389,336.
 static void check_prefill_scratch(l0::Context& ctx) {
   // at max_len 131072 no score scratch exists until a composed call asks for it.
   {
     model::q38::PrefillScratch big(ctx, 131072, model::qwen38(), 2048u);
     std::printf("prefill scratch @131072: %zu B, lazy %zu B, pf_s %zu B\n", big.bytes(),
                 big.lazy_bytes(), big.pf_s_bytes());
-    CHECK_EQ(big.bytes(), size_t{675397528});
+    CHECK_EQ(big.bytes(), size_t{675389336});
     CHECK_EQ(big.lazy_bytes(), size_t{0});
     CHECK_EQ(big.pf_s_bytes(), size_t{0});
   }
   model::q38::PrefillScratch pf(ctx, 16384, model::qwen38(), 2048u);
   std::printf("prefill scratch %zu B (%.3f GB)\n", pf.bytes(), pf.bytes() / 1e9);
-  CHECK_EQ(pf.bytes(), size_t{675397528});
+  CHECK_EQ(pf.bytes(), size_t{675389336});
   CHECK_EQ(pf.lazy_bytes(), size_t{0});
   CHECK_EQ(pf.pf_s_bytes(), size_t{0});
   // The composed path's two, on first use: 6 x 2048 x 16384 x 4 B and x 2 B.
@@ -121,7 +120,7 @@ static void check_prefill_scratch(l0::Context& ctx) {
   CHECK_EQ(pf.pf_p_buffer().size(), size_t{402653184});
   CHECK_EQ(&pf.pf_s_buffer(), &pf.pf_s_buffer());   // built once
   CHECK_EQ(pf.lazy_bytes(), size_t{805306368 + 402653184});
-  CHECK_EQ(pf.bytes(), size_t{675397528});          // lazy buffers are not in bytes()
+  CHECK_EQ(pf.bytes(), size_t{675389336});          // lazy buffers are not in bytes()
   // 17408 x 1024 x 2 B (derived: qwen38().intermediate * 1024 * kBf16, the formula in PrefillScratch::slab_buffer()).
   CHECK_EQ(pf.slab_buffer().size(), size_t{35651584});
   CHECK_EQ(pf.lazy_bytes(), size_t{805306368 + 402653184 + 35651584});
@@ -133,16 +132,14 @@ static void check_prefill_scratch(l0::Context& ctx) {
   CHECK_EQ(pf.pf_q.size() + pf.pf_attn.size() + pf.pf_s_buffer().size() +
                pf.pf_p_buffer().size() + pf.pf_o.size() + pf.pf_rowsum.size(),
            size_t{1308819456});
-  // `ids` is the one host-resident field: the host writes C ids per chunk.
-  CHECK(pf.ids.kind() == l0::MemKind::Host);
   CHECK(pf.resid.kind() == l0::MemKind::Device);
   // the same scratch at a 4096-row chunk cap - memory_plan_test's 4096 table,
-  // every row recomputed (1,349,738,392 B: +674,340,864), against real allocations.
+  // every row recomputed (1,349,722,008 B: +674,332,672), against real allocations.
   {
     model::q38::PrefillScratch pf4(ctx, 16384, model::qwen38(), 4096u);
     std::printf("prefill scratch at cap 4096: %zu B (%.3f GB)\n", pf4.bytes(), pf4.bytes() / 1e9);
     CHECK_EQ(pf4.chunk_cap(), 4096u);
-    CHECK_EQ(pf4.bytes(), size_t{1349738392});
+    CHECK_EQ(pf4.bytes(), size_t{1349722008});
     CHECK_EQ(pf4.partials.size(), size_t{4096} * 34816 * 4);
     CHECK_EQ(pf4.gdn_A2.size(), size_t{64} * 48 * 64 * 64 * 4);
     CHECK_EQ(pf4.slab_buffer().size(), size_t{35651584});

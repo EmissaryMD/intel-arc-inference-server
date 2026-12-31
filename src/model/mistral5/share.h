@@ -23,8 +23,10 @@
 #include "mqb/blocks/streams.h"
 #include "mqb/blocks/token_attention.h"
 #include "mqb/engine/seat.h"
+#include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/mnemosyne/mqb_mnemosyne.h"
 #include "mqb/speculation/chat_pieces.h"
+#include "mqb/speculation/tapped_rows.h"
 
 namespace model::mistral5 {
 
@@ -52,7 +54,14 @@ struct Dims {
   uint32_t prompt_rows = 0;   // the prompt scratch's: a chunk's most
   bool draft = false;         // the model's own drafting layer drafts
   bool trees = false;         // drafts may branch
-  bool taps = false;          // a block drafter reads the model's rows
+  uint32_t step_rows = UINT32_MAX;   // CopyAsk's
+  uint32_t hadamard = 0;      // the gated delta's weights are stored for turned rows (mqb::blocks::HadamardRows)
+  // What a block drafter reads: the rows behind which blocks, in slot order (empty: none does), how far back from the newest
+  // position, and the bytes a position it keeps on the pool's pages, this card's share.
+  std::vector<uint32_t> tap_layers{};
+  uint32_t tap_window = 0;
+  size_t tap_kept = 0;
+  mqb::prefill::Cut cut{};     // of a prompt, on these cards
 
   mqb::blocks::DeltaProduct delta() const {
     return {.heads = d.delta.heads / at.cards, .keys = d.delta.qk_dim, .values = d.delta.v_dim, .updates = d.delta.updates};
@@ -70,8 +79,8 @@ struct Dims {
   uint32_t dense_inter() const { return d.dense_inter / at.cards; }
   uint32_t shared_inter() const { return d.experts.shared_inter / at.cards; }
   uint32_t router_n() const { return d.experts.count + d.experts.hidden; }
-  bool draft_here() const { return draft && at.rank + 1 == at.cards; }
-  bool sparse_here(const Block& b) const { return b.mixer == Mixer::Sparse && sparse_card(b.mixer_at, at.cards) == at.rank; }
+  bool draft_here() const { return draft && at.rank == mqb::fiber::UbersMeerFiber::drafter_card(at.cards); }
+  bool sparse_here(const Block& b) const { return b.mixer == Mixer::Sparse && mqb::fiber::UbersMeerFiber::layer_card(b.mixer_at, at.cards) == at.rank; }
   uint32_t sparse_layers() const {
     return uint32_t(std::ranges::count_if(d.blocks, [&](const Block& b) { return sparse_here(b); }));
   }
@@ -79,7 +88,17 @@ struct Dims {
   static constexpr TokenAttention kLayer{.bf16 = false}, kDraftLayer{.bf16 = true};
   // A position's bytes on the pool's pages, this card's.
   size_t kv_row(const TokenAttention& a) const { return a.kv_row() + a.scales_row() + d.index.dim + 1; }
-  size_t kv_row_bytes() const { return sparse_layers() * kv_row(kLayer) + (draft_here() ? kv_row(kDraftLayer) : 0); }
+  size_t kv_row_bytes() const { return sparse_layers() * kv_row(kLayer) + (draft_here() ? kv_row(kDraftLayer) : 0) + tap_kept; }
+  // The rows it reads: a tap behind a block is what the next one's mixer reads, behind the last block the final norm's rows.
+  mqb::speculation::TapRows tap_rows() const {
+    return {.layers = tap_layers, .slots = uint32_t(tap_layers.size()), .hidden = d.hidden};
+  }
+  mqb::speculation::TappedSteps::Facts step_taps(uint32_t rows) const { return {.rows = tap_rows(), .most = tap_layers.empty() ? 0 : rows}; }
+  // The slot of what the mixer of block `l` reads, or the final norm leaves (`l` past the blocks); none: ~0.
+  uint32_t tap_slot(uint32_t l) const {
+    const auto at = std::ranges::find(tap_layers, l - 1);
+    return l == 0 || at == tap_layers.end() ? UINT32_MAX : uint32_t(at - tap_layers.begin());
+  }
 };
 
 // The positions the rows' scores have room for where a step reaches `reach`: whole steps, so that a list is recorded again
@@ -98,6 +117,7 @@ struct StepSizes {
   [[=gs::scratch]] size_t words = 0, keep = 0, behind = 0, best = 0;   // read and written by the host
   [[=gs::scratch]] size_t streams = 0;                 // bf16 [rows][3][hidden]
   [[=gs::scratch]] size_t mixer_in = 0, mixer_fp8 = 0; // a mixer's rows, bf16; the same rounded
+  [[=gs::scratch]] size_t turned = 0;                  // the rows in front of a gated delta's products, turned
   [[=gs::scratch]] size_t feed_in = 0;                 // a feed-forward's, rounded
   [[=gs::scratch]] size_t y = 0, gates = 0;            // a mixer's products
   [[=gs::scratch]] size_t raw = 0, mixed = 0, decay = 0;   // [delta block][rows]: what the keep reads
@@ -115,7 +135,7 @@ struct StateBuffers {
   std::unique_ptr<l0::Mem> delta, kept, hidden;
 };
 struct StepBuffers {
-  std::unique_ptr<l0::Mem> words, keep, behind, best, streams, mixer_in, mixer_fp8, feed_in, y, gates, raw, mixed, decay, walked,
+  std::unique_ptr<l0::Mem> words, keep, behind, best, streams, mixer_in, mixer_fp8, turned, feed_in, y, gates, raw, mixed, decay, walked,
       mixer_out, index_in, index_y, index_q, index_w, q, scores, hist, counts, lists, inner, inner_in, part, more, experts_in,
       router, latent, route, plan, expert_inner, expert_parts, latent_out, logits, best_parts;
 };
@@ -148,6 +168,7 @@ struct Share {
   const void* embed = nullptr;   // the embedding in host memory, which card 0 loaded
   StateBuffers state;
   StepBuffers step;
+  mqb::speculation::TappedSteps taps;   // the rows a block drafter reads of a step
   std::vector<PoolRows> pool;    // [sparse layers of the model], then the drafting layer's
   std::unique_ptr<l0::Mem> pages;
   std::vector<CardSeat::Landing> landings;

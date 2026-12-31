@@ -15,9 +15,43 @@ double Planner::plain_price(const Book::Shape& shape) const {
   return p.ms + book_.rest();
 }
 
+double Planner::Outcome::plain_ratio() const {
+  const uint32_t n = std::min(plain_rounds, kPlain);
+  std::array<double, kPlain> of = plain;
+  std::ranges::nth_element(of.begin(), of.begin() + n / 2, of.begin() + n);
+  return of[n / 2];
+}
+
+std::pair<double, double> Planner::Outcome::ahead(double speed) const {
+  const double more = since.ids - speed * since.ms;
+  const double square = since.ids2 - 2 * speed * since.both + speed * speed * since.ms2;
+  return {more, square > 1e-12 ? more / std::sqrt(square) : 0.0};
+}
+
+template <class F>
+const Planner::Outcome* Planner::nearest(const Book::Shape& shape, F&& has) const {
+  const uint32_t most = book_.cards().requests;
+  for (uint32_t far = 0; far <= most; ++far)
+    for (const int64_t n : {int64_t(shape.requests) - far, int64_t(shape.requests) + far}) {
+      if (n < 1 || n > int64_t(most)) continue;
+      Book::Shape s = shape;
+      s.requests = uint32_t(n);
+      if (const Outcome& o = outcome(s); has(o)) return &o;
+    }
+  return nullptr;
+}
+
 double Planner::plain_ms(const Book::Shape& shape) const {
+  // what this server's plain rounds take over the book's price is nearly the same for every number of requests
+  const Outcome* const o = nearest(shape, [](const Outcome& x) { return x.plain_rounds >= kFew; });
+  return plain_price(shape) * (o ? o->plain_ratio() : 1.0);
+}
+
+bool Planner::plain_due(const Book::Shape& shape, uint32_t more) const {
   const Outcome& o = outcome(shape);
-  return plain_price(shape) * (o.plain_rounds >= kEnough ? o.plain_ms / o.plain_price : 1.0);
+  if (!book_.learns()) return false;   // the book's price is a plain round's time then
+  if (!nearest(shape, [](const Outcome& x) { return x.plain_rounds >= kPlain; })) return o.drafted + more >= kRetry;
+  return o.drafted + more >= kWindow && o.speed() * plain_ms(shape) - shape.requests <= kCost * o.written;
 }
 
 void Planner::part(std::span<const Request> requests, const Book::Shape& shape) {
@@ -29,13 +63,32 @@ void Planner::part(std::span<const Request> requests, const Book::Shape& shape) 
 
 Planner::Mode Planner::begin(const Book::Shape& shape) {
   Outcome& o = outcome(shape);
-  if (o.speed() == 0.0 || o.speed() >= shape.requests / plain_ms(shape)) {
-    o.wait = kRetry, o.skipped = 0;
-    return mode_ = Mode::Draft;
+  weighed_ = false;
+  if (!o.met) {
+    if (const Outcome* const near = nearest(shape, [](const Outcome& x) { return x.met; }))
+      o.drafts = near->drafts, o.wait = near->wait;
+    o.met = true;
   }
-  if (++o.skipped < o.wait) return mode_ = Mode::Plain;
-  o.wait = std::min(2 * o.wait, kWindow), o.skipped = 0;
+  if (o.drafts) return mode_ = plain_due(shape, 0) ? Mode::Plain : Mode::Draft;
+  if (!o.trial) {
+    if (++o.skipped < o.wait) return mode_ = Mode::Plain;
+    o.skipped = 0;
+    o.trial = true;
+    o.since = {};
+  }
   return mode_ = Mode::Retry;
+}
+
+void Planner::reset(Request r) {
+  of_[r] = {};
+  for (size_t i = 0; i < outcome_.size(); ++i) {
+    Outcome& o = outcome_[i];
+    const uint32_t requests = uint32_t(i % (book_.cards().requests + 1));
+    if (o.drafts || o.trial || requests == 0) continue;
+    const uint32_t nearer = kWindow / requests;
+    o.skipped += nearer;
+    o.wait = std::max(kRetry, o.wait - std::min(o.wait, nearer));
+  }
 }
 
 void Planner::trunks(std::span<const Candidate> c) {
@@ -56,7 +109,7 @@ void Planner::trunks(std::span<const Candidate> c) {
 }
 
 Planner::Plan Planner::fill(std::span<const Candidate> c, const Book::Shape& shape, const Spent& spent, double sunk,
-                            bool drafts, std::span<const uint32_t> tests, uint32_t due) {
+                            bool drafts, std::span<const uint32_t> tests, uint32_t due, double spare) {
   const uint32_t m = uint32_t(c.size());
   const double speed = outcome(shape).speed(), plain = plain_price(shape);
   // the step's other lists: their time, their plain rounds, and what the one of their requests with the least to spare has:
@@ -73,9 +126,13 @@ Planner::Plan Planner::fill(std::span<const Candidate> c, const Book::Shape& sha
   std::vector<Book::Pick> lists;
   std::vector<uint32_t> n(m);
   std::vector<double> ids(m);
-  std::vector<uint8_t> barred(m);
   std::vector<uint32_t> rows(m), room(m);
-  for (uint32_t i = 0; i < m; ++i) room[i] = c[i].room;
+  std::vector<double> behind(m), right(m), first(m), head(m);   // head: the odds of i's next draft, below 0: none goes in
+  for (uint32_t i = 0; i < m; ++i) {
+    room[i] = c[i].room;
+    behind[i] = owed(c[i].request);
+    right[i] = rate(c[i].request);
+  }
   for (const bool trees : {false, true}) {
     if (trees && !branches_) break;
     // the odds of candidate i's draft `at`, below 0 where it has none; a tree that grows makes the node here
@@ -84,11 +141,14 @@ Planner::Plan Planner::fill(std::span<const Candidate> c, const Book::Shape& sha
       const std::span<const double> of = trees ? c[i].drafts.odds : line_[i];
       return at < of.size() ? of[at] : -1.0;
     };
-    const auto can = [&](uint32_t i) { return drafts && !barred[i] && n[i] + 1 < c[i].room && odds(i, n[i]) >= 0; };
+    const auto next_odds = [&](uint32_t i) { return drafts && n[i] + 1 < c[i].room ? odds(i, n[i]) : -1.0; };
+    std::ranges::fill(n, 0u);
+    for (uint32_t i = 0; i < m; ++i) first[i] = next_odds(i);
     book_.lists(shape, trees, lists);
     bool tested = false;   // the cheapest list that takes the test drafts has been filled
     for (const Book::Pick& l : lists) {
-      // The first list that takes the due test drafts runs them whatever the floor says; a retry goes no wider.
+      // The first list that takes the due test drafts runs them whatever the floor says; a trial takes the first that pays
+      // (kTrial) and goes no wider.
       const bool exempt = due > 0 && !tested;
       if (mode_ == Mode::Retry && due > 0 && !exempt) break;
       bool refused = false;   // the floor refused a deal of the likeliest drafts
@@ -96,49 +156,52 @@ Planner::Plan Planner::fill(std::span<const Candidate> c, const Book::Shape& sha
         if (weakest && (!refused || exempt)) break;
         std::ranges::fill(n, 0u);
         std::ranges::fill(ids, 1.0);
-        std::ranges::fill(barred, uint8_t(0));
         std::ranges::fill(rows, 1u);
+        head = first;
+        uint32_t total = m;
         if (!book_.takes(l.list, rows, room)) break;
         std::optional<double> pass = spent(l.list, n);
         // one draft more of candidate i, or i is barred: what does not fit now fits no wider deal either
         const auto add = [&](uint32_t i) {
           ++rows[i];
           ++n[i];
-          if (book_.takes(l.list, rows, room))
+          if (book_.takes_more(l.list, i, rows[i], total + 1, room[i]))
             if (const std::optional<double> p = spent(l.list, n); p) {
               pass = p;
-              ids[i] += odds(i, n[i] - 1);
+              ids[i] += head[i];
+              head[i] = next_odds(i);
+              ++total;
               return true;
             }
           --rows[i];
           --n[i];
-          barred[i] = 1;
+          head[i] = -1.0;
           return false;
         };
         bool all = true;   // of the tests that must be in; those behind them join where rows are free
         for (uint32_t t = 0; t < tests.size(); ++t) {
-          const bool in = can(tests[t]) && add(tests[t]);
+          const bool in = head[tests[t]] >= 0 && add(tests[t]);
           if (!in && t < std::max(due, 1u)) all = false;
         }
         if (!all) break;
         while (true) {
           const double ms = *pass + l.ms + book_.rest(), floor = share_ * (ms - sunk + beside_ms) / (plain + beside_plain);
           uint32_t next = m;
-          const bool none = std::ranges::all_of(n, [](uint32_t k) { return k == 0; });   // a plain round always holds
+          const bool none = total == m;   // a plain round always holds
           bool holds = floor <= beside + 1e-9;
           double most = 0;
           for (uint32_t i = 0; i < m; ++i) {
-            const Request r = c[i].request;
-            const double below = floor + owed(r) - 1.0 - std::min(double(n[i]), rate(r) * (ids[i] - 1.0));
+            const double below = floor + behind[i] - 1.0 - std::min(double(n[i]), right[i] * (ids[i] - 1.0));
             if (below <= 1e-9) continue;
             holds = false;
-            if (weakest && can(i) && below > most) {
+            if (weakest && head[i] >= 0 && below > most) {
               most = below;
               next = i;
             }
           }
           refused = refused || !holds;
-          if ((holds || none || exempt) && book_.fills(l.list, rows)) {
+          const bool pays = total * plain >= kTrial * m * (ms - spare);
+          if ((mode_ == Mode::Retry && due > 0 ? pays : holds || none || exempt) && book_.fills(l.list, rows)) {
             tested = tested || due > 0;
             const double sum = std::accumulate(ids.begin(), ids.end(), 0.0);
             const auto keep = [&](Plan& p, double w) {
@@ -148,11 +211,12 @@ Planner::Plan Planner::fill(std::span<const Candidate> c, const Book::Shape& sha
             keep(top, worth(sum, ms, speed));
             if (l.untimed) keep(trial, worth(sum, ms - 0.1 * l.ms, speed));
           }
+          if (total == book_.facts(l.list).rows) break;
           if (next == m) {   // the likeliest draft not yet in
             most = 0;
             for (uint32_t i = 0; i < m; ++i)
-              if (can(i) && odds(i, n[i]) > most) {
-                most = odds(i, n[i]);
+              if (head[i] > most) {
+                most = head[i];
                 next = i;
               }
           }
@@ -187,8 +251,12 @@ Planner::Plan Planner::best(std::span<const Candidate> c, const Book::Shape& sha
     if (tests.empty() || (due_n == 0 && rank(tests[0]) < 2)) tests.clear();   // nobody to join
     std::erase_if(tests, [&](uint32_t i) { return rank(i) == 0; });
   }
-  if (!tests.empty())
+  if (!tests.empty()) {
     if (Plan p = fill(c, shape, spent, sunk, true, tests, due_n); p.list >= 0) return p;
+    // the pass of a trial has run: where no list earns its time too, one that earns its own
+    if (mode_ == Mode::Retry && sunk > 0)
+      if (Plan p = fill(c, shape, spent, sunk, true, tests, due_n, sunk); p.list >= 0) return p;
+  }
   Plan p = fill(c, shape, spent, sunk, mode_ == Mode::Draft, {}, 0);
   if (p.list < 0) throw std::logic_error("Planner: no list takes a row of each request");
   return p;
@@ -226,6 +294,13 @@ void Planner::fill_up(std::vector<DraftAsk>& asks, std::span<const Asker> askers
   }
 }
 
+bool Planner::steps(std::span<const Asker> askers, const Book::Shape& shape) const {
+  const std::vector<uint32_t> one(askers.size(), 1);
+  std::vector<uint32_t> room;
+  for (const Asker& a : askers) room.push_back(a.room);
+  return book_.list(shape, false, one, room).list >= 0;
+}
+
 Planner::Ask Planner::ask(std::span<const Asker> askers, const Book::Shape& shape, Drafters& drafters) {
   Ask out;
   if (mode_ == Mode::Plain) return out;
@@ -233,7 +308,7 @@ Planner::Ask Planner::ask(std::span<const Asker> askers, const Book::Shape& shap
   std::vector<Candidate> c(askers.size());
   std::vector<std::vector<double>> expected(askers.size());
   std::vector<DraftAsk> asks;
-  double most_worth = -std::numeric_limits<double>::infinity();
+  double most_worth = -std::numeric_limits<double>::infinity(), least_ms = std::numeric_limits<double>::infinity();
   for (uint32_t s = 0; s < sources.size(); ++s) {
     const SourceFacts& f = sources[s];
     for (size_t i = 0; i < askers.size(); ++i) {
@@ -250,27 +325,47 @@ Planner::Ask Planner::ask(std::span<const Asker> askers, const Book::Shape& shap
         of_[a.request].drafts = true;
       }
     }
+    weighed_ = weighed_ || std::ranges::any_of(c, [](const Candidate& x) { return !x.drafts.empty(); });
+    // How deep asker i is asked for where list `list` verifies n of its drafts; 0: not at all.
+    const auto depth = [&](int list, size_t i, uint32_t n) -> uint32_t {
+      const Asker& a = askers[i];
+      if (n == 0 || !a.copy.empty()) return 0;
+      const uint32_t more = f.whole_block ? f.most : f.stepwise ? std::min(n + 1, book_.share(list, i) - 1) : n;
+      return std::min({more, f.most, a.room - 1});
+    };
     const auto name = [&](int list, std::span<const uint32_t> n) {
       asks.clear();
       for (size_t i = 0; i < askers.size(); ++i) {
         const Asker& a = askers[i];
         if (n[i] == 0 || !a.copy.empty()) continue;
-        const uint32_t more = f.whole_block ? f.most : f.stepwise ? std::min(n[i] + 1, book_.share(list, i) - 1) : n[i];
-        const uint32_t depth = std::min({more, f.most, a.room - 1});
-        asks.push_back({.request = a.request, .pos = a.pos, .anchor = a.anchor, .depth = depth,
+        asks.push_back({.request = a.request, .pos = a.pos, .anchor = a.anchor, .depth = depth(list, i, n[i]),
                         .temperature = a.temperature, .seed = a.seed});
       }
     };
+    // The lists deal the same drafts out in nearly the same order, so the same depths come once a list: their passes are
+    // laid out and priced once.
+    priced_.clear();
     const Spent spent = [&](int list, std::span<const uint32_t> n) -> std::optional<double> {
-      name(list, n);
-      if (asks.empty()) return 0.0;
-      const double ms = book_.pass(s, drafters.passes(s, asks), shape.depth);
-      if (ms <= 0) return std::nullopt;
-      return ms;
+      depths_.clear();
+      for (size_t i = 0; i < askers.size(); ++i) depths_.push_back(char16_t(depth(list, i, n[i])));
+      const auto [at, fresh] = priced_.try_emplace(depths_, 0.0);
+      if (fresh) {
+        name(list, n);
+        if (!asks.empty()) {
+          const double ms = book_.pass(s, drafters.passes(s, asks), shape.depth);
+          at->second = ms > 0 ? std::optional(ms) : std::nullopt;
+        }
+      }
+      return at->second;
     };
     const Plan p = best(c, shape, spent, 0.0);
-    if (p.worth <= most_worth) continue;
-    most_worth = p.worth;
+    if (mode_ == Mode::Retry) {   // of the sources' trials the one of the least time
+      if (p.ms >= least_ms || std::ranges::all_of(p.n, [](uint32_t n) { return n == 0; })) continue;
+      least_ms = p.ms;
+    } else {
+      if (p.worth <= most_worth) continue;
+      most_worth = p.worth;
+    }
     name(p.list, p.n);
     out = {};
     if (asks.empty()) continue;
@@ -314,17 +409,37 @@ void Planner::wrote(std::span<const Candidate> c, const Plan& plan, std::span<co
   const double plain = plain_ms(shape);
   const uint32_t ids = std::accumulate(kept.begin(), kept.end(), uint32_t(c.size()));
   const bool drafted = passed || std::ranges::any_of(plan.n, [](uint32_t n) { return n > 0; });
-  if (drafted) {
-    // a retry that wrote more than plain rounds do counts alone: what drafts were worth before is over
-    const double plain_speed = shape.requests / plain;
-    if (o.speed() > 0 && o.speed() < plain_speed && ids / ms >= plain_speed) o.ids = o.ms = 0;
-    o.ids = o.ids * kFade + ids;
-    o.ms = o.ms * kFade + ms;
+  const auto offered = [](const Candidate& x) { return !x.drafts.empty(); };
+  if (drafted || weighed_ || (mode_ != Mode::Plain && std::ranges::any_of(c, offered))) {
+    const auto add = [](double& sum, double fade, double x) { sum = sum * fade + x; };
+    add(o.ids, kFade, ids);
+    add(o.ms, kFade, ms);
+    add(o.since.ids, kFade, ids);
+    add(o.since.ms, kFade, ms);
+    add(o.since.ids2, kFade * kFade, double(ids) * ids);
+    add(o.since.both, kFade * kFade, ids * ms);
+    add(o.since.ms2, kFade * kFade, ms * ms);
+    const auto [more, sure] = o.ahead(shape.requests / plain);
+    if (o.drafts && sure <= -kSure) {
+      o.drafts = o.trial = false;
+      o.wait = kRetry, o.skipped = 0;
+    } else if (!o.drafts && sure >= kSure) {   // what drafts were worth before is over
+      o.drafts = true;
+      o.trial = false;
+      o.wait = kRetry;
+      o.ids = o.since.ids;
+      o.ms = o.since.ms;
+    } else if (!o.drafts && more <= 0) {
+      o.trial = false;
+      o.wait = std::min(2 * o.wait, kWindow);
+    }
     ++o.rounds;
+    ++o.drafted;
+    o.written += ids;
   } else {
-    o.plain_ms = o.plain_ms * kFade + ms;
-    o.plain_price = o.plain_price * kFade + plan.ms;
-    ++o.plain_rounds;
+    o.plain[o.plain_rounds++ % kPlain] = ms / plan.ms;
+    o.drafted = 0;
+    o.written = 0;
   }
   constexpr double kKeeps = 1.0 - 1.0 / kWindow;
   // in a step of `took` plain rounds

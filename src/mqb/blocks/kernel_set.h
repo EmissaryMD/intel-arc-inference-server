@@ -43,6 +43,9 @@ class KernelSet {
     return it != has_.end() ? it->second : has_.emplace(key, module(bin).has(entry)).first->second;
   }
 
+  // Whether the build has the binary and it holds the entry.
+  bool holds(const std::string& bin, const char* entry) { return has_.contains(bin + ":" + entry) ? has(bin, entry) : built(bin) && has(bin, entry); }
+
   l0::Context& ctx;
 
  private:

@@ -7,7 +7,7 @@
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/gemm_l0.h"
 #include "mqb/prefill/kernels.h"
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 
 namespace model::q38 {
 
@@ -80,13 +80,13 @@ void attn_prep_chunk(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, m
 // int8-score split (in place, or over attention_cache_widen's rows with K kept int8), so a row scores alike in any chunk. The
 // writer then stores q as int8 with its fp32 scales and attn_chunk reads them: both ask this with the same backend, pos
 // and C.
-bool kv8_int8_scores(const model::ModelDesc& d, mqb::prefill::PrefillBackend b, uint32_t pos, uint32_t C);
+bool kv8_int8_scores(const model::ModelDesc& d, mqb::prefill::Pass b, uint32_t pos, uint32_t C);
 
 // (2) Causal attention of the C queries `q` over the cache rows [0, pos + C) into `s.pf_o`, fp32
 //     [q-heads][attn_rows(C)][256]: the int8 cache's rows widened once where the form does not read them in place, then
 //     the split (flash_split_span) or the walk in attn_launch_rows' launches.
 void attn_chunk(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, uint32_t pos, uint32_t C, const uint16_t* q,
-                const model::q38::KvLayer& kv, mqb::prefill::PrefillBackend backend, const void* pages);
+                const model::q38::KvLayer& kv, mqb::prefill::Pass backend, const void* pages);
 
 // (3) The output gate: `out[m][h*256+d] = rne_bf16(f32(rne_bf16(o)) . sigmoid(f32(rne_bf16(gate))))`, with the gate read
 //     straight out of `qkv_partials`; `int8_cache`: the walk was over int8 rows, and each head is turned back first.
@@ -130,7 +130,7 @@ inline uint32_t attn_launch_rows(const model::ModelDesc& d, uint32_t pos, uint32
 }
 // What attn_chunk's attention appends: a split chunk its spans and the merge, a whole chunk attn_launch_rows' launches
 // (the widening of an int8 cache is not counted). `paged`: a sequence slot's cache.
-inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, mqb::prefill::PrefillBackend b, uint32_t pos, mqb::mnemosyne::KvCache kv,
+inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, mqb::prefill::Pass b, uint32_t pos, mqb::mnemosyne::KvCache kv,
                                   bool paged) {
   if (flash_split_span(d, pos, C)) return 2;
   const bool int8_scores = kv == mqb::mnemosyne::KvCache::Int8 && kv8_int8_scores(d, b, pos, C);

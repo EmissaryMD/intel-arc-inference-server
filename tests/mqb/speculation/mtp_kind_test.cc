@@ -67,13 +67,15 @@ class BoundHead final : public StepHead {
   std::span<const uint32_t> rows() const override { return kRows; }
   bool bound() const override { return true; }
   uint32_t kept_sets() const override { return 2; }
-  std::shared_ptr<void> record(const StepList& list, l0::CmdList& into) override {
+  std::shared_ptr<void> layer(const StepList& list, l0::CmdList& into) override { return in_.layer(inner(list), into); }
+  Handed handed(const StepList& list) const override { return in_.handed(inner(list)); }
+  std::shared_ptr<void> head(const StepList& list, l0::CmdList& into) override {
     l0::Kernel k = module_->kernel("bound_step");
     k.arg(0, of(list));
     into.launch(k, 1);
     ++g_recorded;
     ++g_kept;
-    return {nullptr, [in = in_.record(inner(list), into)](void*) { --g_kept; }};
+    return {nullptr, [in = in_.head(inner(list), into)](void*) { --g_kept; }};
   }
   std::vector<model::ListWords> words(const StepList& list) override { return in_.words(inner(list)); }
   void set(const StepList& list, std::span<const Row> table) override {

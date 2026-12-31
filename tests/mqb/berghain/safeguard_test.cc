@@ -1,5 +1,7 @@
 // The rules mqb::berghain::Planner holds beside a plan's worth, through whole rounds, host only: drafts that are never right
-// leave the server at its plain speed, and the text behind one of those is drafted from its start; a request whose odds are stated as 0 still has a draft verified within the
+// leave the server at its plain speed, and the text behind one of those is drafted from its start; texts whose
+// drafts become right are drafted again; a slow search for drafts
+// is no part of a plain round's time; a request whose odds are stated as 0 still has a draft verified within the
 // window and drafts on; nobody waits longer than the window; and with weak requests among strong ones nobody falls
 // below the share of its plain speed the floor names, its price printed for four shares.
 #include <algorithm>
@@ -48,13 +50,81 @@ void test_next_text() {
   CHECK(speed >= 2 * plain.speed());
 }
 
+// Texts whose drafts are never right for 200 rounds and nearly always from there on, on cards with a list for every number of
+// rows, the first of them past the plain one far dearer: a trial shows that drafts pay again.
+void test_texts_turn() {
+  const std::vector<double> q(8, 1e-9);
+  const auto of = [&](bool drafts) {
+    auto f = std::make_unique<fake::Fake>(8);
+    f->drafters.q = q;
+    if (drafts) f->drafters.facts_[0].pass_ms.clear();   // the step drafter alone
+    else f->drafters.facts_.clear();
+    std::ranges::fill(f->drafters.stated, 7e8);
+    f->cards.facts_.lists.clear();
+    for (uint32_t rows = 8; rows <= 40; ++rows)
+      f->cards.facts_.lists.push_back({.rows = rows, .ms = fake::over_depth(rows, 1, rows == 8 ? 20.2 : 25.6 + 0.95 * (rows - 9))});
+    f->cards.asked.assign(f->cards.facts_.lists.size(), 0);
+    auto s = std::make_unique<fake::Serve>(*f, mqb::berghain::Round::Rules{.copies = false, .plain_share = fake::kShare});
+    for (uint32_t r = 0; r < 8; ++r) s->jobs.push_back({.request = r});
+    return std::pair(std::move(f), std::move(s));
+  };
+  const auto rounds = [](fake::Fake& f, fake::Serve& s, uint32_t n) {   // ids a second
+    const double from = f.clock.now;
+    const uint64_t had = s.total();
+    s.run([&, to = s.rounds + n] { return s.rounds >= to; });
+    return double(s.total() - had) / (f.clock.now - from) * 1000;
+  };
+  auto [f, s] = of(true);
+  auto [g, plain] = of(false);
+  const double slow = rounds(*g, *plain, 200), before = rounds(*f, *s, 200);
+  std::ranges::fill(f->drafters.q, 0.95);
+  std::ranges::fill(f->drafters.stated, 1.0);
+  rounds(*f, *s, 2 * Planner::kWindow);
+  const double after = rounds(*f, *s, 200);
+  std::printf("texts that turn: %.1f ids a second while no draft is right, %.1f once 0.95 are; %.1f in plain rounds\n", before,
+              after, slow);
+  CHECK(before >= 0.95 * slow);
+  CHECK(after >= 1.2 * slow);
+}
+
+// The search for drafts takes the host's time, so a round that searched and then drafts nothing says nothing of a plain
+// one's time. Drafts worth more than such rounds and less than plain ones leave the server at its plain speed, whether its
+// first rounds draft or find nothing to draft; drafts worth the search are drafted from either start.
+void test_slow_search() {
+  for (const bool good : {false, true})
+    for (const uint32_t m : {1u, 8u, 16u})
+      for (const bool trees : {false, true})
+        for (const uint32_t nothing : {0u, 24u}) {   // the rounds before there is anything to draft
+          const std::vector<double> q(m, good ? 0.95 : 0.5);
+          Side s(q), plain(q, false);
+          if (trees) s.f.drafters.facts_.pop_back();   // the block drafter's drafts have branches
+          else std::erase_if(s.f.cards.facts_.lists, [](const auto& l) { return l.trees; });
+          s.s = std::make_unique<fake::Serve>(s.f, mqb::berghain::Round::Rules{.copies = false, .plain_share = fake::kShare});
+          for (uint32_t r = 0; r < m; ++r) s.s->jobs.push_back({.request = r});
+          s.f.drafters.search = good ? 2 : 8;
+          std::ranges::fill(s.f.drafters.stated, 1e-6);
+          s.rounds(nothing);
+          std::ranges::fill(s.f.drafters.stated, 1.0);
+          s.rounds(2 * Planner::kWindow);
+          const double from = s.f.clock.now;
+          const uint64_t had = s.s->total(), drafts = s.f.drafters.drafts;
+          s.rounds(512);
+          plain.rounds(512);
+          const double speed = double(s.s->total() - had) / (s.f.clock.now - from) * 1000 / plain.speed();
+          std::printf("a slow search, odds %.2f, %2u requests, %s, %2u rounds without drafts first: %.3f of the plain speed, "
+                      "%.0f %% of the rounds draft\n", q[0], m, trees ? "trees " : "chains", nothing, speed,
+                      double(s.f.drafters.drafts - drafts) / 5.12);
+          CHECK(speed >= (good ? 1.05 : 0.96));
+        }
+}
+
 void test_understated() {
   Side s({0.9});
   s.f.drafters.stated[0] = 0;
-  s.rounds(Planner::kWindow);
+  s.rounds(Planner::kWindow + 8);   // with the plain ones timed among them
   CHECK(s.f.drafters.checked_[0] > 0);
   s.rounds(400);
-  std::printf("odds stated as 0, truly 0.9: %u drafts verified in 464 rounds, %u kept\n", s.f.drafters.checked_[0],
+  std::printf("odds stated as 0, truly 0.9: %u drafts verified in 472 rounds, %u kept\n", s.f.drafters.checked_[0],
               s.f.drafters.kept_[0]);
   CHECK(s.f.drafters.checked_[0] > 50);   // a kept one is followed by the next until one misses
 }
@@ -107,6 +177,8 @@ void test_floor() {
 int main() {
   test_never_right();
   test_next_text();
+  test_texts_turn();
+  test_slow_search();
   test_understated();
   test_all_right();
   test_floor();

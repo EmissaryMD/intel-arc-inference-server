@@ -4,8 +4,9 @@
 //
 // A card's compute list runs what it is given in order. Where a chunk's unit ends in rows that cross to the other cards,
 // the chunk's next unit waits for theirs, and the card has work in the meantime only if another chunk's units stand
-// between the two and take at least as long as the copy. A model states what is true of its units (Unit); the order
-// follows from that.
+// between the two and take at least as long as the copy. Where one card computes a unit alone, the others have work only if
+// another chunk's units stand there that are theirs. A model states what is true of its units (Unit); the order follows from
+// that, the same on every card.
 #include <compare>
 #include <cstdint>
 #include <span>
@@ -26,13 +27,18 @@ struct Unit {
   // The state the chunks of a walk hand on (K/V, recurrent state, rings), in a count of the model's own that grows with
   // the layers: the unit reads what the chunk before has left up to `reads`, and leaves the chunk's own up to `leaves`.
   uint32_t reads = 0, leaves = 0;
-  // The unit reads experts that are copied to the card ahead of it (mqb/experts/ahead.h): the how manieth such layer of
-  // the chunk, from 1. 0: none.
+  // The unit computes routed experts, which may be copied to the card ahead of it (mqb/experts/ahead.h): the how manieth
+  // such layer of the chunk, from 1. 0: none. It counts in a walk for which a card copies some (order(), `places`).
   uint32_t ahead = 0;
   // Scratch that every chunk in flight shares, a bit a buffer of the model's: what the unit writes, and what it leaves
   // there for the chunk's next unit, which keeps none itself. No unit of another chunk that writes one of `keeps` is
   // recorded between the two.
   uint32_t writes = 0, keeps = 0;
+  // The card that computes it, and sends at its end, while the others have no launches in it. kEvery: every card its share.
+  static constexpr uint32_t kEvery = UINT32_MAX;
+  uint32_t alone = kEvery;
+  // It reads rows that crossed at the end of the unit before it. False: the unit behind it waits for them.
+  bool waits = true;
   auto operator<=>(const Unit&) const = default;
 };
 
@@ -51,15 +57,15 @@ inline constexpr uint32_t kCuts = 3;
 struct Order {
   Cuts cuts = Cuts::None;
   std::vector<uint32_t> steps{};
-  double us = 0, idle_us = 0;   // the estimate it was chosen by: the walk's time, and the card's time without work in it
+  double us = 0, idle_us = 0;   // the estimate it was chosen by: the walk's time, and the most a card waits for rows in it
 };
 
 // The rule, from a walk's chunks as their units are at each of the Cuts. The chunks in flight take turns, a unit each. A
 // turn is passed over while the chunk's unit may not be recorded:
 // - its lane is taken: chunk c waits for the end of chunk c - lanes, and no chunk begins ahead of the one before it
 // - the chunk before has not left the state it reads (Unit::reads), up to the unit that lets go of what it keeps
-// - it reads experts copied ahead (Unit::ahead) into a buffer that a chunk behind it still reads the layer kAheadBuffers
-//   before from: the chunks in flight read a buffer one after the other, and the last of them gives it back. Recorded
+// - it reads experts copied ahead (Unit::ahead) into a place that a chunk behind it still reads the layer `places` before
+//   from: the chunks in flight read a place one after the other, and the last of them gives it back. Recorded
 //   sooner, the unit would wait for commands behind it on the card's own list. So a walk with such units on several lanes
 //   has no more chunks than lanes
 // - it writes scratch another chunk keeps, or would keep what that chunk writes before it lets go
@@ -69,10 +75,24 @@ struct Order {
 // the walk so far ends first. That order is taken where the estimate has it kSure faster than the plain one. The estimate
 // is good for that and no more: the work of a prompt of 4,096 ids was within an eighth of the cards' on five models, the
 // time a card waits for a crossing off by up to half, and the gaps from one launch to the next are not in it.
+// Where cards compute units alone, the estimate has a clock a card, and a third order is looked for, chunks as far apart as it
+// takes for one chunk's unit of one card to stand beside another's of the next card: unit by unit, of every order the facts
+// allow the kKept in which the cards have waited least so far, kAlike of them at most with the same units recorded. The chunks at
+// each fixed distance are estimated beside it, and the fastest is taken where the estimate has it kSure faster too. Units alike
+// on every card have the first two orders alone.
 // Shapes alone decide, no clock: the same walk has the same order in every process. kMostTurns bounds the search alone: each
 // further turn is one more estimate of the walk a chunk, on the host.
 inline constexpr uint32_t kMostTurns = 12;
 inline constexpr double kSure = 0.02;
-Order order(std::span<const std::vector<std::vector<Unit>>, kCuts> forms, uint32_t lanes);
+inline constexpr uint32_t kKept = 64, kAlike = 2;
+inline constexpr uint32_t kMostCards = 8;
+// `cards`: that share the walk. It counts only where a unit is one card's (Unit::alone). `places`: of the read ahead on the
+// card that has the fewest (PromptUnits::copies_ahead); 0: no card copies experts ahead of the walk.
+Order order(std::span<const std::vector<std::vector<Unit>>, kCuts> forms, uint32_t lanes, uint32_t cards, uint32_t places);
+// The order of a walk whose chunks have the units of another walk's, with other numbers: that one's, `like`, where every unit
+// may be recorded so and this walk's own estimate has it kSure faster than its first two orders; else the better of these. No
+// search for units that cards compute alone.
+Order order_like(std::span<const std::vector<std::vector<Unit>>, kCuts> forms, uint32_t lanes, uint32_t cards, uint32_t places,
+                 const Order& like);
 
 }  // namespace mqb::prefill

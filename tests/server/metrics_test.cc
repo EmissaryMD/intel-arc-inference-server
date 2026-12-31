@@ -20,6 +20,7 @@
 #include "check.h"
 #include "embeds/test_data.h"
 #include "mqb/chat/dialects/qwen_xml.h"
+#include "server/comes.h"
 #include "server/engine_slots.h"
 #include "server/metrics.h"
 #include "server/mock.h"
@@ -171,11 +172,8 @@ struct Http {
   }
   // The metrics once `sample` reached `want` (the server records a cancelled request when it notices).
   std::string once(const std::string& sample, double want) {
-    for (int i = 0; i < 500; ++i) {
-      const std::string t = get("/metrics");
-      if (value(t, sample) == want) return t;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    std::string t;
+    if (comes([&] { return value(t = get("/metrics"), sample) == want; }, std::chrono::milliseconds(10))) return t;
     std::fprintf(stderr, "metrics: %s never reached %g\n", sample.c_str(), want);
     std::exit(1);
   }

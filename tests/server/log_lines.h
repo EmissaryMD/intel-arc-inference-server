@@ -3,14 +3,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <string>
-#include <thread>
 
 #include "check.h"
+#include "server/comes.h"
 
 class LogLines {
  public:
@@ -32,12 +31,14 @@ class LogLines {
   LogLines& operator=(const LogLines&) = delete("one stderr");
   // The first line that begins with `with`, waited for: a server logs a request behind its answer.
   std::string line(const std::string& with) const {
-    for (int i = 0; i < 500; ++i) {
+    std::string found;
+    const bool there = comes([&] {
       std::ifstream in(path_);
       for (std::string l; std::getline(in, l) && !in.eof();)
-        if (l.starts_with(with)) return l;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+        if (l.starts_with(with)) return found = l, true;
+      return false;
+    }, std::chrono::milliseconds(10));
+    if (there) return found;
     std::printf("no line of the log begins with '%s'\n", with.c_str());
     std::exit(1);
   }

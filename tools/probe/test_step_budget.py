@@ -182,7 +182,7 @@ class WalkTest(unittest.TestCase):
                                   "controller qkv linear_step_bf16"])
 
     def test_muse_s_four_linears_a_layer_and_its_head(self):
-        fq4 = "linear_rows_int4_offset linear_rows_int4_offset_M8"
+        fq4 = "linear_rows_int8_int4_offset linear_rows_int8_int4_offset_M16"
         rows = self.table("muse-glimmer-1.5", [
             (1.0, "-- residual_step_fp32_embed residual_step_fp32_M1_W2048_R8192"), (2.0, f"L0 {fq4}"), (2.0, f"L0 {fq4}"), (2.0, f"L0 {fq4}"),
             (1.0, "L0 residual_step_fp32_swiglu_quant_sg residual_step_fp32_M1_W2048_R8192"), (2.0, f"L0 {fq4}"), (2.0, f"-- {fq4}")])

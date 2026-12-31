@@ -1,25 +1,33 @@
 #pragma once
-// Inkling 2 Mini's decode lists as data: which lists a card records (the table, model::ListRow) and how each is recorded.
+// Inkling 2 Mini's decode lists as data: the rows its kernels take, out of which the platform makes the table
+// (mqb/berghain/lists.h), and how a list of the table is recorded.
 #include <cstdint>
 #include <vector>
 
 #include "model/model_family.h"
+#include "mqb/berghain/lists.h"
 
 namespace model::inkling2 {
 
-// The lists of a copy on `cards` cards: the table, and how each row of it is recorded.
+enum class Form : uint8_t {
+  Own,        // one request's rows
+  Shared,     // several requests' chains
+  Trees,      // draft trees of any requests
+  Keep,       // what a request's own list leaves of its rows
+  KeepRows,   // ... a list of several requests
+  KeepTree,   // ... of draft trees
+  Best,
+};
+
+// The lists of a copy on `cards` cards. `trees`: the lists that verify draft trees are among them.
 struct Lists {
-  struct Recipe {
-    bool deep = false;
-    uint32_t runs = 0;   // StepForm::runs
-    bool tree = false;   // of a step of draft trees
-  };
-  std::vector<ListRow> rows;
-  std::vector<Recipe> recipes;
-  // `deep`: the build holds the deep steps' attention; `trees`: the lists that verify draft trees are among them.
-  Lists(const CopyAsk& ask, uint32_t cards, bool deep, bool trees);
-  uint32_t keep_of(uint32_t had, uint32_t kept) const;   // a request's own keep
+  mqb::berghain::ListTable table;
   uint32_t keep_rows = UINT32_MAX, keep_tree = UINT32_MAX;   // a row step's, and a step's of draft trees
+  Lists(const CopyAsk& ask, uint32_t cards, bool trees);
+  // The runs a list of several requests has launches for (StepForm::runs): a request each, and where the attention's kRows
+  // do not hold a request's tree, one more. 0: one request's own.
+  uint32_t runs(uint32_t list) const;
+  uint32_t keep_of(uint32_t had, uint32_t kept) const;   // a request's own keep
 };
 // ... for the kernels this build holds.
 Lists lists_of(const CopyAsk& ask, uint32_t cards);

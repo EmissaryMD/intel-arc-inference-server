@@ -13,6 +13,7 @@ drafters and what the engine is measured to run best with ([21-adding-a-model.md
 | Qwen3.8-27B | `src/model/qwen38` | one card or two | images | DFlash 2, DSpine, its MTP head |
 | Inkling 2 Mini | `src/model/inkling2` | one card or two | images | DFlash 2, its DSpark drafter |
 | Muse Glimmer 1.5 | `src/model/muse15` | one card or two | images | DFlash 2 |
+| Mistral 5 Nano | `src/model/mistral5` | two cards | nothing | its MTP layer, DFlash 2 |
 | d1-Omni-2B, d1-2B | `src/model/d1` | one card | sound (d1-Omni-2B) | none |
 
 The architectures:
@@ -24,6 +25,7 @@ The architectures:
 | Qwen3.8-27B | dense | 64: 48 gated delta-net, 16 full attention | 5,120 | 24 query, 4 KV heads of 256 | dense, width 17,408 | 262,144 |
 | Inkling 2 Mini | looped mixture of experts | 24, run as 48 visits: 20 sliding-window (1,024 tokens), 4 full attention | 2,304 | 24 query, 8 KV heads of 128 | 128 experts of width 1,152, 8 per token | 1,048,576 |
 | Muse Glimmer 1.5 | dense | 52: 39 sliding-window (2,048 tokens), 13 full attention | 6,656 | 32 query, 2 KV heads of 128 | dense, width 19,968 | 1,048,576 |
+| Mistral 5 Nano | mixture of experts | 40 blocks: 32 gated delta-net, 8 sparse attention | 3,072 | 16 query heads on one KV head of 256 | 28 blocks with 512 experts of width 4,096 in a row of 768, 10 per token, plus a shared expert; 4 dense, width 12,288; 8 without | 1,048,576 |
 | d1-Omni-2B, d1-2B | dense, one pass per request | 24: short convolutions, full attention, sliding-window attention (256 tokens) | 2,048 | 16 query, 4 KV heads of 128 | dense | 65,536 |
 
 - A **gated delta-net (GDN)** layer is linear attention with a state of fixed size, so its memory does not grow with the
@@ -38,6 +40,10 @@ The architectures:
 - **Muse Glimmer 1.5** runs the release's trained quantisation: int4 weights, int8 activations into every linear, and
   a 4-bit KV cache on its full-attention layers ([Muse Glimmer 1.5](#muse-glimmer-15) below).
 - **d1** reads a prompt once and returns the rows the client asks for. It does not generate text.
+- **Mistral 5 Nano** carries three residual streams, each block reading a weighted sum of them. A token is three
+  updates of its delta net's state. Its sparse attention has no positions and reads the 2,048 of them an index of its own
+  scores best, one by one instead of in blocks. The router and the experts read the streams in front of the block's
+  attention, so the experts run beside it.
 
 ## Qwen3.8-27B
 
@@ -308,8 +314,8 @@ From `qat_quantization_spec.json` and `tools/oracle/muse_ref.py`:
 
 | Recipe component | Specification | Engine implementation |
 |---|---|---|
-| Int4 weights (`fractional_q4` g256) | `bf16((q + offset) * scale)` for all 418 text modules | Applied in every path (`linear/step_int4.cl` `GEMV_FQ4`, `linear_prompt_int4_offset`, `residual_step_fp32_dequant`, `linear_prompt_int8_int4_offset`) |
-| Per-token int8 activations | Symmetric per-token `sq = f16(max(amax / 127, 2^-24))`, `q = clamp(round_even(x / sq), -127, 127)` before `q\|k\|v\|g`, `o_proj`, `gate\|up`, `down` and `lm_head` | Applied in decode (`residual/step_fp32.cl` `QUANT_ROW`), default `l0` prefill (dequantised bf16 `q * sq`), and native int8 `l0-int8` prefill (`OUT_I8=1`, `linear_prompt_int8_int4_offset`). On two cards (`--parallel tp`) the `o_proj` and `down` inputs take `amax` over each card's half of the row |
+| Int4 weights (`fractional_q4` g256) | `bf16((q + offset) * scale)` for all 418 text modules | Applied in every path (`linear_rows_int4_offset`, `linear_prompt_int4_offset`, `residual_step_fp32_dequant`); the products of int8 activations (`linear_rows_int8_int4_offset`, `linear_prompt_int8_int4_offset`) sum the codes as integers and apply offset and scale to a group's sum in fp32 |
+| Per-token int8 activations | Symmetric per-token `sq = f16(max(amax / 127, 2^-24))`, `q = clamp(round_even(x / sq), -127, 127)` before `q\|k\|v\|g`, `o_proj`, `gate\|up`, `down` and `lm_head` | Applied in decode as codes (`residual/step_fp32.cl`, `linear_rows_int8_int4_offset`), default `l0` prefill (dequantised bf16 `q * sq`), and native int8 `l0-int8` prefill (`OUT_I8=1`, `linear_prompt_int8_int4_offset`). On two cards (`--parallel tp`) the `o_proj` and `down` inputs take `amax` over each card's half of the row |
 | 4-bit KV cache on global layers | Asymmetric uint4 per group of 32 dims with fp16 `scale` and `offset`, K in interleaved order (`16*j..16*j+15` paired with `64+16*j..64+16*j+15`), V contiguous (`32*j..32*j+31`); sliding layers stay bf16 | Applied in both decode and prefill (`residual/step_fp32.cl` `WINDOW == 0`, `attention/step_fp32.cl`, `residual_step_fp32_kv_widen`) |
 
 Rounding points and fp32 operations of the `qat` reference (`tools/oracle/muse_ref.py`):

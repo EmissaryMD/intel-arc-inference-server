@@ -1,6 +1,6 @@
 #pragma once
-// The names a snapshot gives its files: the Hugging Face layout, or the one of a release that describes itself in a params.json. Host only,
-// nothing to link.
+// The names a snapshot gives its files, and those its config gives the model's sizes: the Hugging Face layout, or the one of a
+// release that describes itself in a params.json. Host only, nothing to link.
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -12,11 +12,13 @@ struct SnapshotLayout {
   std::string_view tokenizer;
   std::string_view index;       // which file holds a tensor
   std::string_view weights;     // the one file of a checkpoint without an index
+  // in the config: the model's width and its layers, and the kind of a model whose config names none (model_type)
+  std::string_view hidden, layers, type;
 };
 inline constexpr SnapshotLayout kHubLayout{"config.json", "tokenizer.json", "model.safetensors.index.json",
-                                           "model.safetensors"};
+                                           "model.safetensors", "hidden_size", "num_hidden_layers", ""};
 inline constexpr SnapshotLayout kParamsLayout{"params.json", "tekken.json", "consolidated.safetensors.index.json",
-                                               "consolidated.safetensors"};
+                                               "consolidated.safetensors", "dim", "n_layers", "params"};
 
 // The layout of the snapshot in `dir`: the second where it has a params.json and no config.json.
 inline const SnapshotLayout& layout_of(const std::string& dir) {

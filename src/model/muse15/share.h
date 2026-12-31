@@ -20,6 +20,7 @@
 #include "model/muse15/muse15.h"
 #include "model/muse15/sizes.h"
 #include "mqb/blocks/attention.h"
+#include "mqb/blocks/buffers.h"
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/launch_list.h"
 #include "mqb/blocks/linear.h"
@@ -41,6 +42,7 @@ struct Dims {
   bool deterministic = true;
   bool taps = false;            // a block drafter reads the model's rows
   bool trees = false;           // ... and its drafts may branch
+  uint32_t step_rows = UINT32_MAX;   // the most rows of a step that what stands beside the model takes (CopyAsk)
 
   uint32_t q_heads() const { return d.q_heads / at.cards; }
   uint32_t kv_heads() const { return d.kv_heads / at.cards; }
@@ -66,12 +68,7 @@ class Device : public mqb::blocks::KernelSet {
   Device(l0::Context& ctx, const Dims& dims)
       : KernelSet(ctx, dims.at.cards > 1), now(l0::CmdList::immediate(ctx)) {}
 
-  std::unique_ptr<l0::Mem> make(size_t FamilyCard::Memory::* what, size_t bytes) {
-    const size_t n = std::max<size_t>(bytes, 64);
-    auto m = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, n);
-    held.*what += n;
-    return m;
-  }
+  std::unique_ptr<l0::Mem> make(size_t bytes) const { return std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, bytes); }
   std::unique_ptr<l0::Mem> host(size_t bytes) const {
     auto m = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, std::max<size_t>(bytes, 64));
     std::fill_n(m->as<uint8_t>(), m->size(), uint8_t(0));
@@ -79,8 +76,45 @@ class Device : public mqb::blocks::KernelSet {
   }
 
   l0::CmdList now;   // synchronous: fills and tables, the zeros of lent pages
-  FamilyCard::Memory held{};
 };
+
+// This card's buffers (mqb/blocks/buffers.h).
+template <class T>
+struct StepOf {   // the decode lists' scratch, one for all of them: rows of the widest list, the attention's partials of 16
+  T h{}, x_data{}, x_scales{}, x_sums{};   // the residual; the rows the linears read (Scratch::x)
+  T part{}, qv{}, g{}, attn_acc{}, attn_ms{}, attn_out{}, logits{}, argmax_part{}, sw_amax{}, post_a{}, post_ssa{},
+      post_ssh{}, post_mh{}, post_mn{};
+  T ctrl{}, tree{};   // two Controls; lists of draft trees: their rows' table
+};
+template <class T>
+struct LaneOf {   // of a chunk of the prompt pass in flight
+  T ctrl{}, ids{}, h{}, xq{}, part{}, q{}, g{}, attn{};
+  T xq_i8{}, xs{}, xsum{};   // l0-int8: the int8 activations, their rows' scales, their group sums
+  T peer{}, wire{};          // several cards: the others' partial sums; int8 sums: this card's packed
+};
+template <class T>
+struct PromptOf {        // what every lane reads
+  T wide_k{}, wide_v{};    // a global layer's K and V of one request in bf16
+  T silu{}, sigmoid{};     // their values of every bf16 word
+  T unpacked{};            // `l0`: a linear's bf16 weights where it has no copy
+  T last_rows{};           // [requests][hidden]: the activation row a request's head reads
+};
+struct Sizes {
+  size_t loaded = 0;              // the checkpoint's
+  size_t pool = 0, page_table = 0;
+  size_t ring = 0;                // a sliding layer's K or V of every request; `rings` of them
+  uint32_t rings = 0;
+  StepOf<size_t> step{};
+  LaneOf<size_t> lane{};
+  uint32_t lanes = 1;
+  PromptOf<size_t> prompt{};
+  size_t taps = 0;                // the rows a drafter reads, behind a step and a prompt's chunks
+  bool int8_pass = false;
+  FamilyCard::Memory memory() const;
+};
+// `loaded`: the bytes of the weights' table on the card (tensors.h); `rows`: the widest list's, `trees`: some take trees;
+// `pages`: the pool's.
+Sizes sizes(const Dims& s, size_t loaded, uint32_t rows, bool trees, uint32_t pages);
 
 // A linear's bf16 copy for long prompt chunks, where it has one: in memory of its own, or in the pool's segments while
 // none of them is lent.
@@ -93,6 +127,7 @@ struct WeightCopy {
   void* place() const { return own ? own->ptr() : lent_out ? nullptr : lent; }
 };
 using mqb::loader::Slot;
+using mqb::blocks::Buffer;
 // A packed 4-bit linear as the shared layers bind it.
 inline mqb::blocks::Matrix packed4(const Slot& w) {
   return {.form = mqb::blocks::Matrix::Form::Packed4, .K = w.K, .N = w.N, .data = w.ptr(), .scales = w.scales(),
@@ -128,10 +163,13 @@ struct Weights {
 
 using mqb::blocks::Launch;
 
-// A packed linear over `rows` activation rows bf16 [rows][K] at `x` into fp32 [rows][N] at `part`. `wide_lists`: the
-// copy has lists of 32 rows, whose split of the inputs then holds at every row count.
-void product(Device& dev, const Launch& launch, const Dims& s, const Slot& w, const void* x, void* part,
-             uint32_t rows, bool wide_lists);
+// The rows the linears of a step read, in every list.
+inline constexpr mqb::blocks::Rows::Form kRowsForm =
+    mqb::blocks::Rows::form_of(kMuse15.linear_inputs, mqb::blocks::Matrix::Form::Packed4);
+// The decode lists' scratch as their launches take it.
+struct Scratch : StepOf<void*> {
+  mqb::blocks::Rows x{.form = kRowsForm};
+};
 // The residual rows bf16 [rows][hidden] at `h` of `rows` ids, by a step's or a prompt's `binary`.
 void embed_rows(Device& dev, const Launch& launch, const Weights& w, const std::string& binary, const void* ids, void* h,
                 uint32_t rows);

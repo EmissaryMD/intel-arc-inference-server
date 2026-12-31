@@ -303,12 +303,12 @@ bool case_flash_vs_composed(l0::Context& ctx, l0::CmdList& imm, uint32_t pos, ui
   auto run = [&](bool flash, std::vector<float>& out) {
     const size_t before = cx.launches();
     if (flash)
-      model::q38::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), {dk.ptr(), dv.ptr()}, mqb::prefill::PrefillBackend::L0, nullptr);
+      model::q38::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), {dk.ptr(), dv.ptr()}, mqb::prefill::Pass::L0, nullptr);
     else
       composed::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), dk.as<uint16_t>(), dv.as<uint16_t>());
     cx.wait();
     CHECK_EQ(cx.launches() - before,
-             flash ? model::q38::attn_chunk_launches(model::qwen38(), C, mqb::prefill::PrefillBackend::L0, pos, mqb::mnemosyne::KvCache::Bf16, false)
+             flash ? model::q38::attn_chunk_launches(model::qwen38(), C, mqb::prefill::Pass::L0, pos, mqb::mnemosyne::KvCache::Bf16, false)
                    : composed::launches(model::qwen38(), C));
     imm.copy(out.data(), s.pf_o.ptr(), o_elems * 4);
   };
@@ -380,7 +380,7 @@ bool case_flash_pair_bitwise(l0::Context& ctx, l0::CmdList& imm, const model::Mo
             {PtrArg(s.pf_q.ptr()), PtrArg(dk.ptr()), PtrArg(dv.ptr()), PtrArg(dctl.ptr()), arg_val(pos), arg_val(C),
              arg_val(rows), arg_val(model::q38::PrefillScratchDims::kFoldSpan), PtrArg(dpages.ptr())});
   model::q38::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), {dk.ptr(), dv.ptr()},
-                               mqb::prefill::PrefillBackend::L0, nullptr);
+                               mqb::prefill::Pass::L0, nullptr);
   cx.wait();
   std::vector<float> ctl(o_elems), got(o_elems);
   imm.copy(ctl.data(), dctl.ptr(), o_elems * 4);

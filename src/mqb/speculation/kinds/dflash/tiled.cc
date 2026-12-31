@@ -399,9 +399,7 @@ std::vector<uint16_t> normed_mask(l0::CmdList& now, const Mask& m, const Embeddi
 // A weight as the layers' linears read it: int4 with the scales in its tiles, int8 with a scale an output, or DSpine's
 // code bridge, bf16 in groups of the rows that are fastest for its shape.
 blocks::StepLinear step(const Slot& w) {
-  using blocks::StepLinear;
-  if (w.way.out != mqb::loader::Form::Bf16Tiles)
-    return {.w = blocks::matrix(w, kernels::drafter::int4_slices(w.K, w.N)), .rule = StepLinear::Rule::Rows};
+  if (w.way.out != mqb::loader::Form::Bf16Tiles) return {.w = blocks::matrix(w, kernels::drafter::int4_slices(w.K, w.N))};
   const uint32_t rows = kernels::drafter::spine_bridge_rows(w.K, w.N);
   return {.w = blocks::matrix(w), .groups = {rows < kernels::drafter::kSpineM ? rows : 0, "_RGS"}};
 }

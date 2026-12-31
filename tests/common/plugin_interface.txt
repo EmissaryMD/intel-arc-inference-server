@@ -6,15 +6,14 @@ PromptUnits::room            the rows, requests and snapshot images its prompt s
 PromptUnits::crossings       how many places its rows cross at, and how many kinds of rows
 PromptUnits::buffer          where a buffer of a lane that crosses lies on the card
 PromptUnits::begin           told of a call before its first walk: the host's ids, positions and pictures are staged
-PromptUnits::expect          told of a waiting prompt: what it would read from the drive may start
-PromptUnits::units           what is true of each unit of a chunk: work, bytes that cross, state, scratch, experts read ahead
+PromptUnits::host_rows       which rows of a prompt the host brings while the cards read it; none for most models
+PromptUnits::units           what is true of each unit of a chunk: work, bytes that cross, state, scratch, its layer of experts
+PromptUnits::copies_ahead    into how many places this card copies experts ahead of a walk's chunks: what its table of addresses says
 PromptUnits::unit            the launches of one unit of a chunk
 PromptUnits::tails           whether chunks have commands that read rows later chunks' units write over; orders nothing between chunks
 PromptUnits::tail            the launches of a chunk that stand behind every chunk's units; orders nothing between chunks
-PromptUnits::recorded        told that a chunk is recorded: the host's work behind it
 PromptUnits::staged          where a part's staged rows for a drafter lie, and scratch nothing reads any more
 PromptUnits::image           the bytes a chunk writes that a save may still read
-PromptUnits::landed          told that a chunk has ended on every card: the host's work behind it
 PromptUnits::walked          told that a walk has ended: the host's work the next one needs
 PromptUnits::end             told how far each request was read
 PromptUnits::dropped         told that the call failed: what was staged is let go
@@ -35,13 +34,10 @@ FamilyCard::path_lists       the lists that put any kept path of a step of draft
 FamilyCard::no_path          told that a step has ended: the words of those lists say that no row moves
 FamilyCard::settled          whether the state on the card is the request's
 FamilyCard::state_pieces     where a request's state lies on the card and in its image
-FamilyCard::kv_pieces        where a request's K/V rows lie on the card and in host memory
-FamilyCard::page_pieces      where a page's rows lie on the card
+FamilyCard::kv_tensors       which tensors lie on the pool's pages, and what of a row this card holds
 FamilyCard::saved            told that a state is in host memory: words no card has are written into it
 FamilyCard::restored         told that a state is back on the card: what the host keeps beside it is rebuilt
-FamilyCard::kv_behind        how many rows before its position a step writes K/V of
 FamilyCard::state_bytes      the bytes of a state's image
-FamilyCard::kv_row_bytes     the bytes of a position's K/V rows
 FamilyCard::kv_key           the form of its K/V rows, which a stored chat has to share
 FamilyCard::placed           told where a request stands now
 FamilyCard::media            told a request's picture or sound rows
@@ -71,7 +67,9 @@ StepHead::depth              the steps the drafting layer is trained to chain
 StepHead::rows               the row counts it has lists for
 StepHead::bound              whether its lists are recorded for a set of requests
 StepHead::kept_sets          how many such recordings it keeps
-StepHead::record             the launches of a list of the layer
+StepHead::layer              the launches of a list up to the layer's hidden rows
+StepHead::head               the launches behind them: the card's share of the output head
+StepHead::handed             where those rows lie, and land on the cards that do not compute the layer
 StepHead::grouped            whether its launches are marked that run side by side
 StepHead::words              the words that list reads and writes
 StepHead::set                told the rows of a step: writes the words its list reads
@@ -91,6 +89,7 @@ Taps::here                   whether this card's lists write them
 Taps::step_taps              where a step's tapped rows lie
 Taps::most_step_rows         the most tapped rows of a step
 Taps::embedding              its embedding, for a drafter that shares it
+Taps::position_rows          where the rows a drafter keeps by position lie on this card
 Taps::head                   its output head, for a drafter that shares it
 Taps::step_ids               where a step list reads its ids on the card
 Taps::landing                the landing between the cards for so many rows
@@ -129,6 +128,7 @@ Kind::number                 its number
 Kind::wants                  what it reads of the model
 Kind::check                  whether the checkpoint is the drafter the settings describe
 Kind::fits                   whether it can draft for the model
+Kind::step_rows              the most rows of a step it takes
 Kind::plan                   the card memory it needs on each card
 Kind::crossings              the landings and events it needs between the cards
 Kind::make                   the drafter on the copy's cards

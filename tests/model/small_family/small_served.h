@@ -54,10 +54,11 @@ struct Server {
     size_t store = size_t(64) << 20;
     bool warm = true;                       // MqbServed::warm, as the programs do
     uint32_t queue = 64;                    // requests that may wait, a copy
+    uint32_t far = 0;                       // where the family's rows change their form (Options::far)
     bool recompute = false;                 // no answer's rows are taken up again (--deterministic)
   };
   Server(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests, Form f)
-      : form(f), family({.defers = f.defers, .tree_kernels = f.tree_kernels}), model(f.kv), kind({.kv = f.kv, .window = 512}) {
+      : form(f), family({.defers = f.defers, .far = f.far, .tree_kernels = f.tree_kernels}), model(f.kv), kind({.kv = f.kv, .window = 512}) {
     const model::CopyAsk ask = model::settled(family.info(), {.max_len = f.length, .requests = requests,
                                               .pool_pages = f.pages != 0 ? f.pages : 2 * requests + 2, .kv = f.kv,
                                               .draft_trees = f.trees, .deterministic = false, .media = true}, cards);

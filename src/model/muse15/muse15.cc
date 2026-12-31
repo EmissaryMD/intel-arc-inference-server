@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "common/json_reflect.h"
+#include "mqb/loader/config_check.h"
 
 namespace model {
 namespace {
@@ -36,8 +37,8 @@ Muse15Desc make_muse15() {
   return d;
 }
 
-[[noreturn]] void bad(const Muse15Desc& d, const std::string& what) {
-  throw std::runtime_error("config.json: " + what + " - " + d.name + " (model/muse15/muse15.h) is not written for it");
+mqb::loader::ConfigCheck check_of(const Muse15Desc& d, std::string_view file = "config.json") {
+  return {d.name, "model/muse15/muse15.h", file};
 }
 
 // config.json's keys held to the descriptor by common::json::expect: a member without an initializer is required, the
@@ -65,31 +66,29 @@ struct MuseKeys {
   QuantKeys quantization_config;
 };
 
-const common::json::Value& need(const Muse15Desc& d, const common::json::Value& o, const char* key) {
+const common::json::Value& need(const mqb::loader::ConfigCheck& bad, const common::json::Value& o, const char* key) {
   const common::json::Value* v = o.find(key);
-  if (!v) bad(d, std::string("'") + key + "' is missing");
+  if (!v) bad(std::string("'") + key + "' is missing");
   return *v;
 }
 
 // layer_types and layer_rope_theta: `layers` entries each, the real pattern's prefix (global, NoPE, exactly at
 // l % 4 == 3; theta 0 there and rope_theta elsewhere).
 void check_pattern(const Muse15Desc& d, const common::json::Value& t, uint32_t layers) {
-  const common::json::Value& lt = need(d, t, "layer_types");
-  const common::json::Value& th = need(d, t, "layer_rope_theta");
-  if (!lt.is_array() || lt.arr().size() != layers || !th.is_array() || th.arr().size() != layers)
-    bad(d, "'layer_types' or 'layer_rope_theta' is not a list of num_hidden_layers (" + std::to_string(layers) +
-               ") entries");
+  static constexpr std::array kLayers =
+      std::to_array<mqb::loader::LayerName<bool>>({{"sliding_attention", true}, {"full_attention", false}});
+  const mqb::loader::ConfigCheck bad = check_of(d);
+  mqb::loader::check_layer_kinds(t.find("layer_types"), "layer_types", layers, kLayers,
+                                 [&](uint32_t l) { return d.is_sliding(l); }, bad);
+  const common::json::Value& th = need(bad, t, "layer_rope_theta");
+  if (!th.is_array() || th.arr().size() != layers)
+    bad("'layer_rope_theta' is not a list of num_hidden_layers (" + std::to_string(layers) + ") entries");
   for (uint32_t l = 0; l < layers; ++l) {
-    const common::json::Value& v = lt.arr()[l];
-    const char* want = d.is_sliding(l) ? "sliding_attention" : "full_attention";
-    if (!v.is_string() || v.str() != want)
-      bad(d, "'layer_types'[" + std::to_string(l) + "] is " + common::json::show(v) +
-                 ", the real pattern (global at 3, 7, ..., 51) has '" + want + "'");
     const common::json::Value& r = th.arr()[l];
     const double theta = d.is_sliding(l) ? d.rope_theta : 0.0;
     if (!r.is_number() || r.num() != theta)
-      bad(d, "'layer_rope_theta'[" + std::to_string(l) + "] is " + common::json::show(r) + ", the real pattern has " +
-                 std::to_string(theta) + " (RoPE on the sliding layers, NoPE on the global ones)");
+      bad("'layer_rope_theta'[" + std::to_string(l) + "] is " + common::json::show(r) + ", the real pattern has " +
+              std::to_string(theta) + " (RoPE on the sliding layers, NoPE on the global ones)");
   }
 }
 
@@ -137,7 +136,8 @@ const Muse15Desc& muse15() {
 bool is_muse15_model_type(const std::string& t) { return t == "muse_glimmer"; }
 
 void check_muse15_config(const Muse15Desc& d, const common::json::Value& c) {
-  if (!c.is_object()) bad(d, "not a JSON object");
+  const mqb::loader::ConfigCheck bad = check_of(d);
+  if (!c.is_object()) bad("not a JSON object");
   common::json::expect(
       c,
       MuseKeys{.model_type = d.model_type,
@@ -151,19 +151,13 @@ void check_muse15_config(const Muse15Desc& d, const common::json::Value& c) {
                                .final_logit_softcapping = d.softcap, .rope_parameters = {.rope_theta = d.rope_theta}},
                .quantization_config = {.quant_method = "fractional_q4", .format = "packed", .bits = 4,
                                        .group_size = d.group}},
-      [&](const std::string& what) { bad(d, what); });
-  const common::json::Value* archs = c.find("architectures");
-  if (!archs || !archs->is_array() || archs->arr().empty() || !archs->arr()[0].is_string() ||
-      archs->arr()[0].str() != d.architecture)
-    bad(d, "architectures[0] is not '" + d.architecture + "'");
+      bad);
+  bad.architecture(c, d.architecture);
   check_pattern(d, c.at("text_config"), d.layers);
 }
 
 void check_muse15_qat_spec(const Muse15Desc& d, const common::json::Value& s) {
-  auto fail = [&](const std::string& what) {
-    throw std::runtime_error("qat_quantization_spec.json: " + what + " - " + d.name + " (model/muse15/muse15.h) is not "
-                             "written for it");
-  };
+  const mqb::loader::ConfigCheck fail = check_of(d, "qat_quantization_spec.json");
   if (!s.is_object()) fail("not a JSON object");
   struct Weights {
     std::string format;
@@ -204,12 +198,13 @@ void check_muse15_qat_spec(const Muse15Desc& d, const common::json::Value& s) {
 
 Muse15Desc muse15_desc(const common::json::Value& config) {
   Muse15Desc d = muse15();
-  if (!config.is_object()) bad(d, "not a JSON object");
-  const common::json::Value& t = need(d, config, "text_config");
-  const common::json::Value& n = need(d, t, "num_hidden_layers");
+  const mqb::loader::ConfigCheck bad = check_of(d);
+  if (!config.is_object()) bad("not a JSON object");
+  const common::json::Value& t = need(bad, config, "text_config");
+  const common::json::Value& n = need(bad, t, "num_hidden_layers");
   if (!n.is_number() || n.num() < 1 || n.num() > d.layers || n.num() != std::floor(n.num()))
-    bad(d, "'num_hidden_layers' is " + common::json::show(n) + ": a Muse Glimmer 1.5 checkpoint has 1.." +
-               std::to_string(d.layers) + " layers (the real 52, or a synthetic prefix)");
+    bad("'num_hidden_layers' is " + common::json::show(n) + ": a Muse Glimmer 1.5 checkpoint has 1.." +
+            std::to_string(d.layers) + " layers (the real 52, or a synthetic prefix)");
   d.layers = uint32_t(n.num());
   check_muse15_config(d, config);
   return d;

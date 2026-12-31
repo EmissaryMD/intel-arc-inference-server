@@ -217,9 +217,9 @@ int serve(Start& s) {
   cli::check_before_load(s.max_len, info.trained_context, /*require_quantum=*/true);
 
   model::CopyAsk ask;
-  const bool int8_pass = f.prefill_backend.given && f.prefill_backend.value == prefill::PrefillBackend::L0Int8;
-  ask.pass = int8_pass ? model::PromptPass::L0Int8 : model::PromptPass::L0;
-  if (!std::ranges::contains(info.passes, ask.pass)) throw std::runtime_error(name + " has no such prompt pass");
+  const bool int8_pass = f.prefill_backend.given && f.prefill_backend.value == mqb::prefill::Pass::L0Int8;
+  ask.pass = int8_pass ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0;
+  if (!std::ranges::contains(info.passes, ask.pass)) throw std::runtime_error(name + (ask.pass == mqb::prefill::Pass::L0Int8 ? " does not run with --prefill-backend l0-int8; use l0, the default" : " runs with --prefill-backend l0-int8 only"));
   ask.kv = kv_form(info, ask.pass, f.kv_cache);
   ask.deterministic = f.deterministic;
   ask.chunk_rows = chunk_rows(info, ask.pass, f.prefill_chunk);
@@ -270,7 +270,7 @@ int serve(Start& s) {
   if (info.writes) options.sampling_defaults = generation_defaults(dir, info.settings->sampling, f);
 
   // ---- the cards and the mode
-  const cli::Hardware hw = cli::hardware_gate(f.parallel);
+  const cli::Hardware hw = cli::hardware_gate();
   const cli::Parallel mode = cli::resolve_parallel(f.parallel, *info.settings, hw.cards, requests, hw.no_peer);
   check_requests(info, mode, requests);
   cli::set_card_memory(*info.settings, mode);   // before any card memory is asked for

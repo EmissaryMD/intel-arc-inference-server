@@ -145,7 +145,7 @@ class Q4PleStage {
 
 // A prompt's chunks' PLE rows on two threads of their own, so the cards start on the prompt while its rows are looked up
 // and read: one looks the chunks up in the order they were started (Q4PleStage::chunk), the other waits for each one's
-// reads in that order and signals its event, which the chunk's gather waits for on the device (Q4PleRows::ready). The
+// reads in that order and signals its event, which the chunk's gather waits for on the device (mqb/prefill/host_rows.h). The
 // event is signalled when a read failed too, so no list waits forever: the chunk then runs over what its slot holds, and
 // wait() throws the read's error. Where the drive would take longer than kSlowS for a chunk (Q4PleReader::expected_s)
 // the host waits, before the chunk's lists are submitted (hand()), and no card does. Lives inside one prefill call; the
@@ -156,11 +156,8 @@ class Q4PleChunks {
   ~Q4PleChunks();
   Q4PleChunks(const Q4PleChunks&) = delete("runs its own threads; pass it by reference");
   Q4PleChunks& operator=(const Q4PleChunks&) = delete("runs its own threads; pass it by reference");
-  // Q4PleStage::chunk's arguments (`ids` outlives this object), then the event: number `at` of `ev`, reset here - no
-  // list still waits for it. Returns the chunk's number for wait().
-  size_t start(Q4PleStage& stage, uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst,
-               l0::SyncEventPool& ev, uint32_t at);
-  // ... `signal` called where the event would be signalled.
+  // Q4PleStage::chunk's arguments (`ids` outlives this object), then what signals the event. Returns the chunk's number for
+  // wait().
   size_t start(Q4PleStage& stage, uint32_t base, const uint32_t* ids, uint32_t pos, uint32_t C, uint8_t* dst,
                std::function<void()> signal);
   // Right before chunk `k`'s first list is submitted. From then the chunk's rows have Q4PleStage::kLimit to land: past it

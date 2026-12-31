@@ -67,23 +67,19 @@ struct KvMemory {
 
 // The K/V tensors of `main` and, with the MTP head, of its one layer `head`, which lies whole on every card.
 inline std::vector<mqb::speculation::CardRows> kv_tensors(const KvMemory& main, const KvMemory& head) {
-  std::vector<mqb::speculation::CardRows> out;
-  const auto add = [&out](const KvMemory& m, uint8_t* base, bool scales, const mqb::speculation::CardRows& as) {
-    if (!m.lay || (scales && m.lay->scale_row_bytes() == 0)) return;
-    for (uint32_t l = 0; l < m.lay->layers; ++l) {
-      mqb::speculation::CardRows t = as;
-      t.offset = scales ? m.lay->scales_offset(l) : m.lay->rows_offset(l);
-      t.base = base + t.offset;
-      t.row_bytes = scales ? m.lay->scale_row_bytes() : m.lay->row_bytes();
-      out.push_back(t);
-    }
+  using mqb::speculation::CardRows, mqb::speculation::LayerRows;
+  const auto of = [](const KvMemory& m, uint8_t* at, bool scales, CardRows as) -> std::vector<LayerRows> {
+    if (!m.lay) return {};
+    as.offset = scales ? m.lay->scales_offset(0) : m.lay->rows_offset(0);
+    as.base = at + as.offset;
+    as.row_bytes = scales ? m.lay->scale_row_bytes() : m.lay->row_bytes();
+    return {{.first = as, .layers = m.lay->layers, .apart = scales ? m.lay->layer_scales() : m.lay->layer_rows()}};
   };
-  for (const bool values : {false, true})
-    for (const bool scales : {false, true}) {
-      add(main, values ? main.v : main.k, scales, {});
-      add(head, values ? head.v : head.k, scales, {.holds = mqb::speculation::CardRows::Holds::Whole, .rewritten = true});
-    }
-  return out;
+  const CardRows share{}, whole{.holds = CardRows::Holds::Whole, .behind = true};
+  return mqb::speculation::layer_tensors({of(main, main.k, false, share), of(head, head.k, false, whole),
+                                          of(main, main.k, true, share), of(head, head.k, true, whole),
+                                          of(main, main.v, false, share), of(head, head.v, false, whole),
+                                          of(main, main.v, true, share), of(head, head.v, true, whole)});
 }
 
 }  // namespace model::q38::pieces

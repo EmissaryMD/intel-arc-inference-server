@@ -13,7 +13,7 @@ target_link_libraries(b70_mqb_speculation_dflash PUBLIC b70_mqb_speculation b70_
 add_library(b70_mqb_speculation_kinds STATIC kinds/kinds.cc kinds/dflash/kind.cc kinds/dflash/forms.cc
                                          kinds/dflash/block.cc kinds/dflash/ranking.cc
                                          kinds/dflash/card_sum.cc kinds/dflash/wide.cc kinds/dflash/tiled.cc kinds/dflash/tensors.cc
-                                         kinds/dflash/packed4.cc kinds/dspark/kind.cc kinds/mtp/kind.cc)
+                                         kinds/dflash/packed4.cc kinds/dflash/by_rows.cc kinds/dspark/kind.cc kinds/mtp/kind.cc)
 target_include_directories(b70_mqb_speculation_kinds PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_mqb_speculation_kinds PUBLIC b70_mqb_speculation_dflash b70_dflash_model b70_mqb_loader b70_prefill_host)
 b70_target_kernel_dir(b70_mqb_speculation_kinds)

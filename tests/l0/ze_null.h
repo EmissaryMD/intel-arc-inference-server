@@ -46,7 +46,9 @@
 //   B70_NULL_ANSWERS="head_argmax_stage2:0.0=0.0+0.1;..."   a launch of this entry sets word 0 of its argument 0 to the sum
 //       of words 0 and 1 of argument 0 (a term may be a number): what the host goes on with, as a position that grows.
 //       "<entry>/8:..." only a launch with 8 arguments, "<binary's digest>/<entry>:..." only this binary's;
-//       "3.0@2=..." only where the launch has more than 2 groups in x. "@<path>": the text is in that file
+//       "3.0@2=..." only where the launch has more than 2 groups in x; "3.0?0.35=...", behind the groups where both stand,
+//       only where word 35 of argument 0 is not 0 as the launch runs, as a kernel that returns at once for a place its
+//       table leaves empty. "@<path>": the text is in that file
 //   B70_NULL_GATE=<path>   once the file exists, as many more submissions as the number in it pass and the next one
 //       stands still until the file is gone, with <path>.closed made beside it: a script stops a server in a known
 //       step, waits for that file, hands the server requests in a known order and lets it go on
@@ -126,9 +128,10 @@ void kernel(const std::string& entry, HostKernel fn);
 // or write(). Off (the default): it is only written down.
 void words(bool on);
 enum class Signal { Event, Word };
-// The n-th signal of this kind (1: the next) that a list of `card` gives from now on when it runs does not come, once:
-// what waits for it stands, and a host's bounded wait ends without it. The host's own signals always come. 0: none.
-void lose(uint32_t card, Signal kind, uint32_t n);
+// The n-th signal of this kind (1: the next) that a list of `card` gives from now on when it runs does not come, nor do those
+// behind it, `times` in all: what waits for it stands, and a host's bounded wait ends without it. The host's own signals
+// always come. 0: none.
+void lose(uint32_t card, Signal kind, uint32_t n, uint32_t times = 1);
 uint32_t to_lose(uint32_t card, Signal kind);   // how many are still to come up to that one; 0: it is lost
 // Forgets every line; names and counters stay.
 void clear();

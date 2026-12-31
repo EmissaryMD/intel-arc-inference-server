@@ -130,7 +130,6 @@ struct Context::Impl {
   l0::CmdList* lent = nullptr;   // the caller's list, which keeps its order itself; null: the list is this object's
   size_t launches = 0;
   std::unique_ptr<LaunchProfiler> profiler{};
-  bool phase_waits = true;
   // An append the driver refused: what the list holds may never be reported ended (seen on a card with no memory left),
   // so every wait from then on shares one deadline, until one completes.
   bool refused = false;
@@ -385,8 +384,7 @@ void Context::set_profiling(bool enabled) {
   if (!enabled) p_->profiler.reset();
 }
 
-void Context::set_phase_waits(bool on) { p_->phase_waits = on; }
-bool Context::phase_waits() const { return p_->phase_waits; }
+bool Context::phase_waits() const { return !p_->lent || !p_->lent->crossed(); }
 
 Context::LaunchMetrics Context::take_launch_metrics() {
   if (!p_->profiler) return {};

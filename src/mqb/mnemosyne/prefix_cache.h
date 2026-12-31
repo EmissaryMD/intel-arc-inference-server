@@ -277,7 +277,7 @@ class PrefixCache {
   DiskMeta meta_of(const Entry& e) const;
   bool map_in(Entry* e);                 // gives a stub its memory
   bool promote(Entry* e);                // a stub's memory filled from its file
-  bool bring_in(const std::vector<Entry*>& need);   // every stub of `need` promoted, `need` held meanwhile
+  bool gimme_dat(const std::vector<Entry*>& need);   // every stub of `need` promoted, `need` held meanwhile
   void to_stub(Entry* e);                // frees an entry that has a file and keeps it in the tree
   void mark_dead(Entry* e);              // an entry whose file is gone, and what hangs off it: never a hit again
   void reap_dead();

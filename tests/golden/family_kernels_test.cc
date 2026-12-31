@@ -268,8 +268,23 @@ bool probe(const std::string& name) {
   for (const std::string_view use : {"tp_",        // a card of several that share a model (KernelSet)
                                      "short_",     // a prompt's few rows on several cards
                                      "rows256_",   // muse's prompt calls of 256 rows
-                                     "wave_"})     // Qwen3.8's flash attention far into a prompt
+                                     "wave_",      // Qwen3.8's flash attention far into a prompt
+                                     // not the same bytes, a product that ends in what stands behind it (mqb/blocks/ended_product.h):
+                                     "silu_tab_", "relu2_", "sum_"})
     if (name.starts_with(use)) return built(name.substr(use.size()));
+  // ... and one shape of the rows of int8 codes times a packed 4-bit weight (kernels::linear::packed4_codes_variant)
+  if (const size_t at = name.find("_linear_rows_int8_int4_offset"); at != std::string::npos && name.starts_with("K"))
+    return built(name.substr(at + 1));
+  // ... and a delta net's walk with a head cut between its value rows (mqb/blocks/delta_product.h)
+  if (const size_t at = name.rfind("_R"); at != std::string::npos && name.starts_with("delta_product_H")) return built(name.substr(0, at));
+  // a step's products by the forms for few columns and for more rows, which a build has for some of the weights' formats: the
+  // binary itself takes every number of rows and columns
+  if (const size_t at = name.rfind('_'); name.starts_with("linear_rows_tiles_") && (name.ends_with("_R16") || name.ends_with("_N512")))
+    return built(name.substr(0, at));
+  // the first product over a chunk's experts' rows in the sort's order: the binary itself reads them in place
+  if (name.starts_with("experts_latent_prompt_") && name.ends_with("_LAID")) return built(name.substr(0, name.rfind('_')));
+  // the choice of a sparse attention's positions by longer slices, where a build has them: the binary itself takes the short ones
+  if (const size_t at = name.rfind("_S"); at != std::string::npos && name.starts_with("sparse_attention_tokens_")) return built(name.substr(0, at));
   // one launch in place of several, built at some row counts and asked at every one. The number behind `key`:
   const auto number = [&](std::string_view key) {
     const size_t at = name.rfind(key);   // "_S" stands in "_SPLIT" too
@@ -322,7 +337,7 @@ int main(int argc, char** argv) {
   const cli::Checkpoint checkpoint(snapshot_of(args));
   const model::FamilyInfo& info = family_of(args, checkpoint).info();
   // a form the model has not is no start of its
-  if (!std::ranges::contains(info.settings->cards(), args.cards) || (args.int8_pass && !std::ranges::contains(info.passes, model::PromptPass::L0Int8)) ||
+  if (!std::ranges::contains(info.settings->cards(), args.cards) || (args.int8_pass && !std::ranges::contains(info.passes, mqb::prefill::Pass::L0Int8)) ||
       (args.int8_kv && !std::ranges::contains(info.kv_forms, model::KvForm::Int8))) {
     std::printf("SKIP: %s has no such start\n", std::string(info.name).c_str());
     return 77;

@@ -3,7 +3,7 @@ add_library(b70_mistral5_tensors STATIC tensors.cc)
 target_link_libraries(b70_mistral5_tensors PUBLIC b70_mistral5_model b70_mqb_loader b70_mqb_experts)
 target_compile_options(b70_mistral5_tensors PRIVATE -freflection)
 
-# Mistral 5 Nano Preview's chat format (chat.h): its prompt encoder and the parser of an answer. Host only.
+# Mistral 5 Nano's chat format (chat.h): its prompt encoder and the parser of an answer. Host only.
 add_library(b70_mistral5_chat STATIC chat.cc chat_mistral.cc chat_output.cc)
 target_link_libraries(b70_mistral5_chat PUBLIC b70_mqb_chat)
 
@@ -17,5 +17,5 @@ target_link_libraries(b70_mistral5_cpu_expert PUBLIC b70_mqb_experts_cpu)
 add_library(b70_family_mistral5 STATIC share.cc plan.cc record.cc prompt.cc taps.cc card.cc family.cc)
 target_compile_options(b70_family_mistral5 PRIVATE -freflection)
 target_link_libraries(b70_family_mistral5 PUBLIC b70_mistral5_tensors b70_mistral5_cpu_expert b70_row_lists b70_mqb_experts b70_mqb_expert_layer
-                      b70_mqb_mnemosyne b70_mqb_prefill b70_l0)
+                      b70_mqb_mnemosyne b70_mqb_prefill b70_mqb_speculation b70_row_moves b70_l0)
 b70_target_kernel_dir(b70_family_mistral5)

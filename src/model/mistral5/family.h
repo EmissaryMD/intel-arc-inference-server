@@ -1,5 +1,5 @@
 #pragma once
-// Mistral 5 Nano Preview (mistralai/NemoChonk-Nano-95B-A7B-Preview) as the registry holds it (family.cc). The folder's
+// Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview) as the registry holds it (family.cc). The folder's
 // other files are the share: its weights as a table (tensors.h), its memory (share.h, plan.h), its lists (record.h), its
 // prompt units (prompt.h), its answers to the card engine (card.h), its drafting layer (taps.h), its settings (config.jsonc).
 #include <memory>

@@ -1,5 +1,6 @@
 #include "mqb/experts/experts.h"
 
+#include <algorithm>
 #include <print>
 #include <string>
 #include <utility>
@@ -33,9 +34,9 @@ void Experts::lend(const Tier& tier, Walks walks, const std::vector<Region>& scr
                                  settings_.lends(Memory::Prompt) ? scratch : std::vector<Region>{}, ahead_->list, segments,
                                  pool ? pool->borrowed() : 0);
   ahead_->plan_levels(lend_->at);
-  // Every layer's experts in host memory are read once, through the two buffers: a first prompt would pay the first
+  // Every layer's experts in host memory are read once, through the read ahead's places: a first prompt would pay the first
   // reads of that memory (a prompt of 4,511 ids 6.6 s, later ones about 2 s).
-  if (ahead_->stage[0]) {   // some experts lie in host memory
+  if (ahead_->stage) {   // some experts lie in host memory
     ahead_->read_all();
     ZE_CHECK(zeCommandListHostSynchronize(ahead_->list, UINT64_MAX));
   }
@@ -63,8 +64,7 @@ void Experts::lend(const Tier& tier, Walks walks, const std::vector<Region>& scr
 
 std::vector<Experts::Region> Experts::buffers() const {
   std::vector<Region> r;
-  if (ahead_->buffer > 0)
-    for (const auto& b : ahead_->stage) r.push_back({b->ptr(), b->size(), true});
+  if (ahead_->stage) r.push_back({ahead_->stage->ptr(), ahead_->stage->size(), true});
   return r;
 }
 
@@ -99,18 +99,67 @@ bool Experts::claim(uint32_t request) {
   return true;
 }
 
-void Experts::free(uint32_t request) {
+void Experts::left(uint32_t request) {
   if (request < requests_.size() && !requests_[request].lent) requests_[request].free = true;
+  open_.left(request);
+  give_scratch();
 }
 
-void Experts::take_scratch(bool ahead, uint32_t walk) {
+namespace {
+uint32_t widest(const prefill::Plan& plan) {
+  uint32_t rows = 0;
+  for (const prefill::Chunk& c : plan.chunks) rows = std::max(rows, c.rows);
+  return rows;
+}
+}  // namespace
+
+uint32_t Experts::copies_ahead(const prefill::Plan& plan, uint32_t walk) const {
+  const prefill::Walk& w = plan.walks.at(walk);
+  return copies(plan, std::span(plan.chunks).subspan(w.chunk0, w.chunks));
+}
+uint32_t Experts::copies(const prefill::Plan& plan, std::span<const prefill::Chunk> of) const {
+  if (!any_read(settings_, plan, of)) return 0;
+  if (!lend_) return ahead_->places(0);
+  const uint32_t rows = widest(plan);
+  return lend_->holds_all(rows) ? 0 : ahead_->places(lend_->left(true, rows));
+}
+
+void Experts::begin(const prefill::Plan& plan, std::span<const prefill::Run> runs) {
+  runs_ = runs;
+  plan_ = copies(plan, plan.chunks) ? &plan : nullptr;
   if (!lend_) return;
-  if (lend_->reclaim(ahead, walk)) moved();
+  if (lend_->reclaim(plan_ != nullptr, widest(plan))) moved();
   ahead_->use_level(lend_->level_);
 }
 
+std::optional<View> Experts::reads(const prefill::Chunk& chunk) {
+  if (!plan_) return {};
+  const PromptRead r = prompt_read(settings_, *plan_, chunk);
+  if (!r.ahead) return {};
+  if (r.shared) {
+    if (r.first) ahead_->reset();
+    return ahead_->view(r.first, r.last, r.pieces);
+  }
+  View v = ahead_->view(true, true);
+  v.ev = events_.get();
+  for (uint32_t i = 0; i < 2 * layers_; ++i) events_->host_reset(i);
+  return v;
+}
+
+void Experts::end(std::span<const uint32_t> rows) {
+  plan_ = nullptr;
+  open_.read(std::exchange(runs_, {}), rows);
+  give_scratch();
+}
+
+void Experts::dropped() {
+  plan_ = nullptr;
+  for (const prefill::Run& r : std::exchange(runs_, {})) open_.left(r.request);
+  give_scratch();
+}
+
 void Experts::give_scratch() {
-  if (lend_) lend_->fill();
+  if (lend_ && !open_.any()) lend_->fill();
 }
 
 void Experts::unlend_segment(uint32_t segment) {
@@ -123,19 +172,8 @@ void Experts::lend_segment(uint32_t segment) {
   if (lend_) lend_->lend_segment(segment);
 }
 
-void Experts::begin_walk() { ahead_->reset(); }
-
-View Experts::shared(bool first, bool last, bool defer) { return ahead_->view(first, last, defer); }
-
-View Experts::alone() {
-  View r = ahead_->view(true, true);
-  r.ev = events_.get();
-  for (uint32_t i = 0; i < 2 * layers_; ++i) events_->host_reset(i);
-  return r;
-}
-
 size_t Experts::bytes() const {
-  return (ahead_->stage[0] ? 2 * ahead_->buffer : 0) + (ahead_->rows ? ahead_->rows->size() : 0);
+  return (ahead_->stage ? ahead_->stage->size() : 0) + (ahead_->rows ? ahead_->rows->size() : 0);
 }
 
 }  // namespace mqb::experts

@@ -58,13 +58,7 @@
 #pragma unroll
         for (uint rb = 0; rb < RBS; ++rb) {
           sacc[rb][bb] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[rb][kk], k0, sacc[rb][bb]);
-#if QSPLIT
-          sacc[rb][bb] = intel_sub_group_bf16_bf16_matrix_mad_k16(ql[rb][kk], k0, sacc[rb][bb]);
-#endif
           sacc[rb][bb] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[rb][kk + 1], k1, sacc[rb][bb]);
-#if QSPLIT
-          sacc[rb][bb] = intel_sub_group_bf16_bf16_matrix_mad_k16(ql[rb][kk + 1], k1, sacc[rb][bb]);
-#endif
         }
       }
 #pragma unroll
@@ -119,9 +113,6 @@
 #pragma unroll
         for (uint rb = 0; rb < RBS; ++rb) {
           sacc[rb][bb] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[rb][kk], kw, sacc[rb][bb]);
-#if QSPLIT
-          sacc[rb][bb] = intel_sub_group_bf16_bf16_matrix_mad_k16(ql[rb][kk], kw, sacc[rb][bb]);
-#endif
         }
       }
 #endif

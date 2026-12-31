@@ -23,7 +23,7 @@ struct BlockWeights {
   // fp32: the mixer's norm, then the feed-forward's, the experts' own read of the streams and their sum's (NormsAt)
   Slot norms;
   Slot mix;                                              // fp32 [Mix::kRows][4]
-  Slot delta_in, delta_gates, delta_out;                 // q || 3 k || 3 v || gate; decay || beta; bf16
+  Slot delta_in, delta_gates, delta_out;                 // q || 3 k || 3 v || gate; decay || beta; bf16, or int4 but the gates
   Slot delta_small;                                      // DeltaSmall
   Slot sparse_in, sparse_out;                            // q || k || v; FP8
   Slot index_q, index_kw;                                // FP8; the key || the head weights, bf16
@@ -86,9 +86,6 @@ struct Weights {
   Slot embed;              // bf16 [vocab][hidden] in host memory, on card 0's part: every card reads it
   std::unique_ptr<DraftWeights> draft;   // null: not loaded
 };
-
-// The card a sparse attention lies on, by how many stand in front of it.
-constexpr uint32_t sparse_card(uint32_t sparse_at, uint32_t cards) { return sparse_at % cards; }
 
 // Card `at`'s lines over `w`, which stays where it is until they are loaded. `tier`: which experts lie on the card, by the
 // number of their layer among those with experts. `draft`: the drafting layer, on the last card.

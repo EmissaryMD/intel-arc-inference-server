@@ -71,6 +71,20 @@ int main() {
   CHECK(chunk[3].back[0] == 2 && chunk[3].back[1] == (RowWords::kKept | 2) && chunk[6].back[2] == 3);
   CHECK(chunk[6].pos == 2050 && chunk[6].seen == 2050 && chunk[6].mask[0] == 1 && chunk[6].request == 1 && chunk[7].request == 0);
 
+  // a prompt run's blocks of 16: they end by position, the first and the last one short
+  using mqb::blocks::BlockWords;
+  std::vector<BlockWords> blocks;
+  CHECK(mqb::blocks::run_blocks(blocks, {.row0 = 7, .rows = 40, .request = 3}, 2, 1003, 16) == (mqb::blocks::BlockSpan{0, 4}));
+  CHECK(blocks == (std::vector<BlockWords>{{7, 5, 3, 2}, {12, 16, 3, 2}, {28, 16, 3, 2}, {44, 3, 3, 2}}));
+  CHECK(mqb::blocks::run_blocks(blocks, {.row0 = 0, .rows = 1, .request = 1}, 0, 31, 16) == (mqb::blocks::BlockSpan{4, 1}));
+  CHECK(blocks.size() == 5 && blocks.back() == (BlockWords{0, 1, 1, 0}));
+  for (const uint32_t pos : {0u, 1u, 15u, 16u, 1003u})
+    for (const uint32_t rows : {1u, 15u, 16u, 17u, 2048u}) {
+      std::vector<BlockWords> of;
+      mqb::blocks::run_blocks(of, {.rows = rows}, 0, pos, 16);
+      CHECK(of.size() <= mqb::blocks::blocks_most(rows, 1, 16));
+    }
+
   // a tree: 0 - 1 - 2, 0 - 3 - 4, 4's child 5, and 6 behind the anchor
   const std::array<uint32_t, 7> ids{1, 2, 3, 4, 5, 6, 7};
   const std::array<uint8_t, 7> parent{0, 0, 1, 0, 3, 4, 0};

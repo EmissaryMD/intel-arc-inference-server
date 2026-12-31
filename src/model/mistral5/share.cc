@@ -36,6 +36,7 @@ StepSizes StepSizes::of(const Dims& s, uint32_t rows) {
   z.streams = R * d.streams * H * kBf16;
   z.mixer_in = R * H * kBf16;
   z.mixer_fp8 = z.index_in = sparse ? R * H * kBf16 : 0;
+  z.turned = s.hadamard != 0 ? R * H * kBf16 : 0;
   z.feed_in = z.experts_in = R * H * kBf16;
   z.y = R * std::max(g.outputs(), sparse ? TokenAttention::kProducts : 0) * kF32;
   z.gates = R * std::max(g.gates(), sparse ? TokenAttention::kKeyProducts : 0) * kF32;
@@ -74,6 +75,7 @@ Share::Share(l0::Context& ctx, const Dims& dims, uint32_t rows)
   const auto card = [](std::string_view) { return l0::MemKind::Device; };
   gs::allocate<l0::Mem>(ctx, state, state_sizes(s, rows), card);
   gs::allocate<l0::Mem>(ctx, step, StepSizes::of(s, rows), card);
+  taps = {ctx, s.step_taps(rows)};
   gs::zero<l0::Mem, StateSizes>(state, [&](l0::Mem& m) { now.fill(m.ptr(), 0u, m.size()); });
 }
 
@@ -120,10 +122,10 @@ std::vector<mqb::speculation::CardRows> Share::paged() const {
   using mqb::speculation::CardRows;
   std::vector<CardRows> r;
   for (size_t l = 0; l < pool.size(); ++l) {
-    const bool draft = l >= s.d.sparse_blocks();   // its next call writes the last position's again
+    const bool draft = l >= s.d.sparse_blocks();   // it reads a position's hidden row with the next id
     const TokenAttention a = draft ? Dims::kDraftLayer : Dims::kLayer;
     const auto add = [&](const std::unique_ptr<l0::Mem>& m, size_t row, uint32_t turned) {
-      if (row) r.push_back({.base = m ? m->as<uint8_t>() : nullptr, .row_bytes = row, .holds = CardRows::Holds::Alone, .rewritten = draft, .turned = turned});
+      if (row) r.push_back({.base = m ? m->as<uint8_t>() : nullptr, .row_bytes = row, .holds = CardRows::Holds::Alone, .behind = draft, .turned = turned});
     };
     // the keys lie in tiles of sixteen positions (kernels/sparse_attention/tokens.cl)
     add(pool[l].kv, a.kv_row(), 1);

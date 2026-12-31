@@ -19,7 +19,6 @@ struct Notes final : Recorder {
   void copy(void*, const void*, size_t) override { seen.push_back("copy"); }
   void signal(ze_event_handle_t) override { seen.push_back("signal"); }
   void wait(ze_event_handle_t) override { seen.push_back("wait"); }
-  void reset(ze_event_handle_t) override { seen.push_back("reset"); }
 };
 
 struct Form final : ExpertFormat {
@@ -46,7 +45,7 @@ Trace order(ExpertRows::Order planned, bool cpu, bool between) {
 int main() {
   using Order = ExpertRows::Order;
   CHECK((order(Order::Each, false, true) == Trace{"route", "between", "before up", "up", "before down", "down"}));
-  CHECK((order(Order::Planned, true, true) == Trace{"reset", "route", "signal", "between", "before up", "plan", "up", "before down",
+  CHECK((order(Order::Planned, true, true) == Trace{"route", "signal", "between", "before up", "plan", "up", "before down",
                                                     "wait", "down", "finish"}));
   for (const Order o : {Order::Each, Order::Once, Order::Planned})
     for (const bool cpu : {false, true}) {

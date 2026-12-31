@@ -3,10 +3,8 @@
 // (src/kernels/attention/rows.cl), which writes v2's partials, with v2's own fold behind it. Host arithmetic.
 //
 // V2 at one row, at any heads but Qwen3.8's 24 / 4 and a tensor-parallel card's 12 / 2, and at row counts the table lacks
-// (no binary is built there); else DPAS from the table's `dpas_from` keys of row 0 (pos + 1) on.
-//
-// A list is recorded once and runs at every position. Where a row's dpas_from is 0 or never (verify_attn_depth_free) one
-// list serves every depth; else two are recorded, and the depth picks one.
+// (no binary is built there); else DPAS from the table's `dpas_from` keys of row 0 (pos + 1) on. A list is recorded once and
+// runs at every position, with the attention of the first key.
 #include <cstdint>
 
 namespace model::q38 {
@@ -72,21 +70,6 @@ inline VerifyAttn verify_attn_kind(uint32_t M, uint32_t keys, bool kv8, uint32_t
   if (!verify_attn_built(M, kv8, q_heads, kv_heads)) return VerifyAttn::V2;
   const uint32_t from = verify_attn_row(M, kv8)->dpas_from;
   return from != kDpasNever && keys >= from ? VerifyAttn::Dpas : VerifyAttn::V2;
-}
-
-// dpas_from is 0 / 1 or never (or the row is absent): one list serves every depth.
-inline bool verify_attn_depth_free(uint32_t M, bool kv8) {
-  const VerifyAttnRow* r = verify_attn_row(M, kv8);
-  return r == nullptr || r->dpas_from <= 1 || r->dpas_from == kDpasNever;   // keys >= 1 always
-}
-
-// The engines' second list: the key count from which the
-// list at M must bind DPAS while the one recorded by the rule (at keys 1) binds v2 - a finite dpas_from > 1 at
-// Qwen3.8's heads - or kDpasNever when one list serves every depth.
-inline uint32_t verify_attn_deep_from(uint32_t M, bool kv8, uint32_t q_heads, uint32_t kv_heads) {
-  const VerifyAttnRow* r = verify_attn_row(M, kv8);
-  if (r == nullptr || verify_attn_depth_free(M, kv8)) return kDpasNever;
-  return verify_attn_kind(M, kDpasNever - 1, kv8, q_heads, kv_heads) == VerifyAttn::Dpas ? r->dpas_from : kDpasNever;
 }
 
 // the key blocks a row of a list's DPAS verify attention (its TGT and its v2 reduce's) - 8

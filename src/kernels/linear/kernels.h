@@ -423,7 +423,7 @@ inline constexpr const SmallMTuning* small_m_tuning(unsigned K, unsigned N, unsi
 }
 
 // Every one-row target list (the plain step and verify(0), one card's or a tp card's, one sequence or a several-request
-// server's slot): the shape's row where it is built at M = 1 (kSmPool, kSmTpPool), else null (linear_step_int4 / linear_step_int8) - the
+// server's slot): the shape's row where it is built at M = 1 (gemm_sm_built_m), else null (linear_step_int4 / linear_step_int8) - the
 // row lists' form, so a row's bits do not depend on the list that computes it, and a plain greedy run's text is a
 // speculative one's (linear_step_int4's out_proj / o_proj and down at one row parted a row from the 2..8-row lists' every ~10
 // positions; probe_small_m m1 has them 1.017 / 1.010 a launch against linear_step_int4).
@@ -431,7 +431,7 @@ inline constexpr const SmallMTuning* pool_plain_tuning(unsigned K, unsigned N, u
   const SmallMTuning* t = small_m_tuning(K, N, S, layout);
   return t && (t->mset == kSmPool || t->mset == kSmTpPool || t->mset == kSmVerify16Pool || t->mset == kSmRows16Pool ||
                t->mset == kSmVerify8Pool || t->mset == kSmVerify16PoolW32 || t->mset == kSmVerify16PoolW64 ||
-               t->mset == kSmTpPoolW64)
+               t->mset == kSmTpPoolW64 || t->mset == kSmWide16 || t->mset == kSmWide16W64)
              ? t
              : nullptr;
 }

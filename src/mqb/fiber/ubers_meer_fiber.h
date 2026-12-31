@@ -132,6 +132,15 @@ class UbersMeerFiber {
     }
     return cuts;
   }
+  // Layers no two cards share lie whole on one card. The `n`th of a model's own is dealt to the cards in turn; a step
+  // drafter's lies on the last.
+  static constexpr uint32_t layer_card(uint32_t n, uint32_t cards) { return n % cards; }
+  static constexpr uint32_t drafter_card(uint32_t cards) { return cards - 1; }
+  // The card that rows crossing between a pair go to.
+  static uint32_t other(uint32_t rank, uint32_t cards) {
+    if (cards != 2 || rank > 1) throw std::logic_error("rows of a pair of cards on " + std::to_string(cards) + " cards");
+    return 1 - rank;
+  }
   // Two cards: card 0's rows of a chunk of `rows`; 0: whole.
   static uint32_t cut_of(const Rule& rule, uint32_t rows) {
     const std::vector<uint32_t> cuts = cuts_of(2, rule, rows);

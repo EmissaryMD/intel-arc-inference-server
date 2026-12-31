@@ -20,9 +20,10 @@ struct StepForm {
   // The rows are several requests' (the table of rows says whose); up to `runs` of them. 0: one request's own rows.
   uint32_t runs = 0;
   bool tree = false;         // ... and the rows of each are a draft tree's (Words::tree); a request may take two runs
-  bool candidates = false;   // the greedy head: the 2-bit copy's best ids ranked by the int8 head; no logits rows
-  bool deep = false;         // the full visits' attention in key spans, for steps far into a chat
-  // A request's own rows read by the full visits as a table's rows, so that they are the bits a row step gives them.
+  bool candidates = false;   // the ids from the shorter head: the 2-bit copy's best ones ranked by the int8 head
+  bool logits = true;        // the whole rows of the int8 head are kept, and give the ids where `candidates` does not
+  bool far = false;          // the full visits read each row past ListRow::far in the other form of their attention
+  // ... by a table: of a request's own rows, this one
   const mqb::blocks::BatchRow* own_rows = nullptr;
 };
 

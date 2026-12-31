@@ -214,6 +214,9 @@ void check_auto() {
                         {model::kMuse15, Tp, Tp, Pairs, Pairs},    {model::kD1, One, One, One, One},
                         {model::kMistral5, Tp, Tp, Tp, Tp}};
   CHECK_EQ(std::size(wants), model::kAllSettings.size());
+  l0::GpuInfo b70;
+  b70.vendor_id = cli::kIntelVendor, b70.device_id = 0xE223, b70.memory_bytes = 32530000000ull;
+  const std::string no_peer = cli::check_hardware({b70, b70}, false).no_peer;
   for (const Want& w : wants) {
     const bool tp = w.model.splits.find(2), one_card = w.model.splits.find(1);
     for (const uint32_t n : {1u, 2u, 8u, 16u}) {
@@ -238,7 +241,16 @@ void check_auto() {
     // tp as given on four cards is refused, and auto where one card is visible and the model needs two
     CHECK(says([&] { cli::resolve_parallel(Tp, w.model, 4, 1); }, "tp across four cards"));
     if (!one_card)
-      CHECK(says([&] { cli::resolve_parallel(Parallel::Auto, w.model, 1, 1); }, "runs on two cards (one card visible)"));
+      CHECK(says([&] { cli::resolve_parallel(Parallel::Auto, w.model, 1, 1); }, "runs on two cards (one card visible): --parallel tp needs two"));
+    // two cards without peer access: one card where the model runs on one, what to check where it needs two
+    for (const Parallel asked : {Tp, Parallel::Replica, Parallel::Auto}) {
+      const auto resolve = [&] { cli::resolve_parallel(asked, w.model, 1, 1, no_peer); };
+      const std::string text = message(resolve);
+      if (one_card) CHECK(asked == Parallel::Auto ? text.empty() : text.ends_with(no_peer + " - run on one card with --parallel 1"));
+      else CHECK(text.contains("runs on two cards, and " + no_peer + " - check that") && text.contains("under one PCIe root complex") &&
+                 text.contains("Resizable BAR") && !text.contains("--parallel 1"));
+    }
+    if (one_card) CHECK(cli::resolve_parallel(One, w.model, 1, 1, no_peer) == One);
     for (const Parallel asked : {One, Tp, Parallel::Replica, Pairs})   // an asked mode stays
       CHECK(cli::resolve_parallel(asked, w.model, 2, 1) == asked);
   }

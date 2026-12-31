@@ -737,3 +737,23 @@ endif()
 # Half of 262,144 ids
 add_ocloc_kernel(drafter_candidate_R7_N131072_U131072_K64 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/candidate.cl
                  DEFINES R=7 N=131072 USED=131072)
+
+# A block of 16 rows at hidden 3072 with convolutions over 4 rows, in halves on two cards (kernels::drafter::kRowsBuilds): a
+# list of any requests takes its rows from one table of 64 rows and eight blocks, a request alone too. The context of a
+# window's layer is a ring of 4,096 positions, the last layer's lies by position.
+set(_by_rows M=64 NH=12 NKV=4 HD=128)
+add_ocloc_kernel(drafter_prep_H3072_M64_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/prep.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} ${_by_rows} H=3072 WG=256 EPS=1e-06f VOCAB=262144 GROUP=16 CTAPS=4
+                         INTER=6144 RING=4096 ROPE_INV=1 SEQS=8)
+add_ocloc_kernel(drafter_attn_context_Q12KV4_M64 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/attn_context.cl
+                 DEFINES ${_by_rows} RING=4096 PB=128 TGT=40 KV_PAGE=${KV_PAGE}
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+# (the reduce reads as many parts as RING / PB says)
+add_ocloc_kernel(drafter_attn_reduce_Q12KV4_M64 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/attn_rows.cl
+                 DEFINES ${DS_CTRL_DEFINES} ${DCTL_DEFINES} ${_by_rows} RING=5120 WIN=4096 PB=128 WGA=128 CAUSAL=0 HPW=1 RPW=4
+                         SEQS=8)
+add_ocloc_kernel(drafter_project_wide_H3072_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/project_wide.cl
+                 DEFINES H=3072 WG=256 EPS=1e-06f NKV=4 HD=128 RING=4096 ROPE_INV=1)
+add_ocloc_kernel(drafter_candidate_N131072_K32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/candidate.cl
+                 DEFINES N=131072 USED=131072 C=32)
+add_ocloc_kernel(drafter_tap_mean_H3072_HC1 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/drafter/tap_mean.cl DEFINES H=3072 HC=1)

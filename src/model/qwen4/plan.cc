@@ -2,14 +2,10 @@
 
 #include <algorithm>
 #include <format>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
-#include "common/enum_reflect.h"
 #include "kernels/kernels.h"
 #include "model/qwen4/layout.h"
 #include "model/qwen4/checkpoint.h"
@@ -18,8 +14,10 @@
 #include "model/qwen4/card.h"
 #include "model/qwen4/units.h"
 #include "mqb/draft_tree/rows.h"
-#include "mqb/experts/profile.h"
+#include "mqb/experts/start.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
+#include "mqb/loader/once.h"
+#include "mqb/loader/snapshot.h"
 #include "mqb/speculation/speculation_engine.h"
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/row_moves.h"
@@ -39,13 +37,12 @@ void add(DevicePlan& p, const S& sizes) {
 mqb::experts::Budget budget(const Model& m, const std::array<size_t, kQ4TpCards>& bytes, uint32_t rows) {
   return expert_budget(m.desc, m.placement, shares(m, rows), bytes);
 }
-bool lends(const Model& m, mqb::experts::Memory memory) { return q4_settings(m.desc).experts->lends(memory); }
 
 // The best ids of a list's first rows are read in the scratch of the buffers its logits lie in.
 bool best_fits(const Model& m, uint32_t rows) {
   for (uint32_t r = 0; r < m.cards; ++r) {
     const Qwen4ExpDesc c = m.cards > 1 ? q4_tp_card(m.desc, r) : m.desc;
-    const Qwen4ExpDesc& wide = m.head && r + 1 == m.cards ? m.desc : c;
+    const Qwen4ExpDesc& wide = m.head && r == mqb::fiber::UbersMeerFiber::drafter_card(m.cards) ? m.desc : c;
     if (mqb::blocks::TopLogits::variant(c.vocab, c.vocab_used).empty()) return false;
     // a request's own buffers, or the row stage that a list of more rows runs on (a stage is no narrower than they are)
     const uint32_t of = rows <= m.request_rows() ? m.request_rows() : stage_rows(rows);
@@ -62,15 +59,11 @@ uint32_t widest_chunk(const Model& m) {
 
 Options options_of(const CopyAsk& ask, const Settings& settings) {
   Options o;
-  o.host_experts = settings.experts->host;
+  o.host_experts = mqb::experts::host_mode(*settings.experts, ask.options);
   o.prompt_rows = ask.chunk_rows;
   o.weights_cache = ask.weights_cache;
   for (const CopyAsk::Option& x : ask.options) {
-    if (x.name == "host-experts") {
-      const auto v = common::enum_parse<mqb::experts::HostMode>(x.value);
-      if (!v) throw std::invalid_argument(std::format("host-experts: '{}' is none of auto, gpu, cpu", x.value));
-      o.host_experts = *v;
-    } else if (x.name == "n-gram-location") {
+    if (x.name == "n-gram-location") {
       if (x.value != "ssd" && x.value != "ram" && x.value != "auto")
         throw std::invalid_argument(std::format("n-gram-location: '{}' is none of ssd, ram, auto", x.value));
       o.rows_on_drive = x.value != "ram";   // auto: until the start has settled it (mqb/serve/host_table.h)
@@ -88,31 +81,17 @@ uint32_t Model::tap_rows() const {
 Lists table_of(const Model& m, const CopyAsk& ask, bool host) {
   return lists_of(m.desc, {.cards = m.cards, .requests = ask.requests, .head = m.head, .draft_most = ask.draft_most,
                            .trees = m.trees,
-                           .host_experts = host, .deterministic = ask.deterministic,
+                           .host_experts = host, .deterministic = ask.deterministic, .step_rows = ask.step_rows,
                            .best = [&](uint32_t rows) { return best_fits(m, rows); }, .built = mqb::blocks::KernelSet::built});
 }
 
-namespace {
-// What the checkpoints asked for say of the model, each read once: a start plans dozens of copies until one fits.
-struct Read {
-  std::map<std::pair<bool, bool>, Qwen4ExpDesc> desc;   // by int8 K/V, int8 prompt pass
-  std::shared_ptr<const Q4PleHost> ngram;
-};
-std::pair<Qwen4ExpDesc, std::shared_ptr<const Q4PleHost>> read(const std::string& dir, bool kv8, bool pf8) {
-  static std::mutex mutex;
-  static std::map<std::string, Read> all;
-  const std::lock_guard lock(mutex);
-  Read& r = all[dir];
-  auto at = r.desc.find({kv8, pf8});
-  if (at == r.desc.end()) at = r.desc.emplace(std::pair{kv8, pf8}, checkpoint_desc(dir, kv8, pf8)).first;
-  if (at->second.has_ple() && !r.ngram) r.ngram = std::make_shared<const Q4PleHost>(q4_ple_dir(dir));
-  return {at->second, r.ngram};
-}
-}  // namespace
-
 Model model_of(const CheckpointFacts& checkpoint, const CopyAsk& ask, uint32_t cards) {
   Model m;
-  std::tie(m.desc, m.ngram) = read(std::string(checkpoint.dir), ask.kv == KvForm::Int8, ask.pass == PromptPass::L0Int8);
+  const auto files = mqb::loader::Checkpoint::open(mqb::loader::resolve_snapshot(std::string(checkpoint.dir)));
+  m.desc = mqb::loader::once(files, [](const auto& files, bool kv8, bool pf8) { return checkpoint_desc(files->dir(), kv8, pf8); },
+                             ask.kv == KvForm::Int8, ask.pass == mqb::prefill::Pass::L0Int8);
+  if (m.desc.has_ple())
+    m.ngram = mqb::loader::once(files, [](const auto& files) { return std::make_shared<const Q4PleHost>(q4_ple_dir(files->dir())); });
   m.options = options_of(ask, q4_settings(m.desc));
   m.desc.seqs = ask.requests;
   m.desc.pool_pages = ask.pool_pages;
@@ -153,7 +132,7 @@ std::vector<DevicePlan> shares(const Model& m, uint32_t prompt_rows) {
   for (uint32_t r = 0; r < m.cards; ++r) {
     const Qwen4ExpDesc c = m.cards > 1 ? q4_tp_card(one, r) : one;
     const Q4Placement p = Q4Placement::one(c);
-    const bool head = m.head && r + 1 == m.cards;   // the MTP head lies whole on the last card
+    const bool head = m.head && r == mqb::fiber::UbersMeerFiber::drafter_card(m.cards);   // the MTP head lies whole on one card
     DevicePlan x;
     x.device = r;
     x.end = c.layers;
@@ -177,11 +156,8 @@ std::vector<DevicePlan> shares(const Model& m, uint32_t prompt_rows) {
     x.scratch += mqb::speculation::TappedSteps::bytes(m.step_taps());
     if (const uint32_t rows = m.lists.tree_rows())
       x.scratch += tree_states_bytes(c, rows) + size_t(rows) * sizeof(mqb::draft_tree::TreeRow);
-    for (const LandingAsk& l : ask_of(one, crossings_of(one, one.seqs, m.head, m.cards)).landings)
-      x.link += mqb::fiber::UbersMeerFiber::mailbox_bytes(
-          std::array{mqb::fiber::UbersMeerFiber::Box{"", l.rows, l.rows * l.row_bytes, l.counter_bytes, l.own_bytes}}, m.cards);
     x.model = x.weights + x.rope;
-    x.decode_state = x.state + x.scratch + x.link;
+    x.decode_state = x.state + x.scratch;
     x.prefill_scratch = prefill_state(c, m.max_len, prompt_rows);
     x.prefill_scratch += gs::bytes(pf_dev_sizes(one, m.cards, prompt_rows, head));
     x.prefill_scratch += extra_bytes(m, prompt_rows);
@@ -205,12 +181,7 @@ FamilyCard::Memory least(const Model& m, uint32_t rank) {
   if (c.dense() || c.forms.int8()) return a;
   size_t routed = 0;
   for (uint32_t l = 0; l < c.layers; ++l) routed += q4_layer_bytes(c, l).experts();
-  const size_t ring = 2 * mqb::experts::ahead_buffer(c.experts, 0, q4_expert_bytes_max(c));
-  if (routed > ring) {
-    a.weights -= routed - ring;
-    a.host = routed - ring;
-  }
-  return a;
+  return mqb::experts::least(std::move(a), routed, c.experts, q4_expert_bytes_max(c));
 }
 
 namespace {
@@ -220,48 +191,47 @@ struct Filling {
   const Model& m;
   const Qwen4ExpDesc& d = m.desc;
   const std::array<size_t, kQ4TpCards>& bytes;
-  size_t host_free;
   const bool two = m.cards > 1;
-  std::vector<uint32_t> routed;
-  std::string forced;
   Qwen4ExpDesc card = two ? q4_tp_card(d, 0) : d;
-  size_t ngram, embedding;
+  size_t embedding;
   uint32_t widest = widest_chunk(m);
   std::array<size_t, kQ4TpCards> room = bytes;
+  mqb::experts::Start start;
 
   Filling(const Model& model, const std::string& dir, const std::array<size_t, kQ4TpCards>& of, size_t host, bool tables)
-      : m(model), bytes(of), host_free(host), routed(mqb::experts::routing_profile(dir, d.layers, d.experts)),
-        ngram(m.ngram && !tables ? q4_ple_pinned_bytes(*m.ngram, m.options.rows_on_drive, q4_settings(d).ngram->cache_rows) : 0),
-        embedding(tables ? 0 : q4_embed_bytes(d)) {
-    forced = mqb::experts::placement_given();
+      : m(model), bytes(of), embedding(tables ? 0 : q4_embed_bytes(d)), start(facts(dir, host, tables)) {
     // The prompt pass's unpacked weights are held off the experts' memory where every expert still fits beside them.
     const std::array<size_t, kQ4TpCards> slabs = resident_slab_bytes(d, m.placement, shares(m, kPfC));
     for (uint32_t r = 0; r < m.cards; ++r) room[r] -= std::min(room[r], slabs[r]);
     if (!mqb::experts::all_held(at(std::min(widest, kPfCWide)))) room = bytes;
   }
-  const std::vector<uint32_t>* profile() const { return routed.empty() ? nullptr : &routed; }
-  mqb::experts::Tier tier(const mqb::experts::Budget& b, uint32_t rank) const {
-    return mqb::experts::fill(b, rank, profile(), forced);
-  }
-  size_t in_host(const mqb::experts::Budget& b) const {
-    size_t n = 0;
-    for (uint32_t r = 0; !d.dense() && r < m.cards; ++r) n += host_bytes(tier(b, r), card);
-    return n;
-  }
-  bool host_holds(const mqb::experts::Budget& b) const {
-    return mqb::experts::host_fits(ngram + embedding + in_host(b), host_free);
+  mqb::experts::StartFacts facts(const std::string& dir, size_t host, bool tables) const {
+    const size_t ngram = m.ngram && !tables ? q4_ple_pinned_bytes(*m.ngram, m.options.rows_on_drive, q4_settings(d).ngram->cache_rows) : 0;
+    mqb::experts::StartFacts f{.settings = &*q4_settings(d).experts, .dir = dir, .experts = d.experts,
+                               .beside = {{"the n-gram table", ngram}, {"the embedding", embedding}}, .host_free = host,
+                               .requests = d.seqs, .max_len = m.max_len, .pages = pool_pages(d, m.max_len),
+                               .stay = d.forms.int8()};   // the host computes int4 blocks only, and reading int8 ones over the link is too slow
+    for (uint32_t l = 0; l < d.layers; ++l) f.each.push_back(d.experts ? q4_expert_bytes(card, l) : 0);
+    // no further than one request at its longest needs, or every request at the length the first pages hold
+    f.pages_most = std::max({mqb::mnemosyne::kv_pages(m.max_len), mqb::experts::pages_first(d.seqs, m.max_len),
+                             d.seqs * mqb::mnemosyne::kv_pages(first_len(d, m.max_len))});
+    return f;
   }
   mqb::experts::Budget at(uint32_t rows) const { return budget(m, room, rows); }
+  // `plan` with each card's part of the experts on it.
+  void apply(std::vector<DevicePlan>& plan, std::span<const mqb::experts::Tier> tiers) const {
+    for (uint32_t r = 0; r < tiers.size(); ++r) {
+      std::vector<DevicePlan> one{plan[r]};
+      apply_tier(one, two ? q4_tp_card(d, r) : d, tiers[r]);
+      plan[r] = one[0];
+    }
+  }
   size_t slabs_left(uint32_t rows) const {
     std::vector<DevicePlan> p = shares(m, rows);
-    if (!d.dense()) {
-      const mqb::experts::Budget b = at(rows);
-      for (uint32_t r = 0; r < m.cards; ++r) {
-        std::vector<DevicePlan> one{p[r]};
-        apply_tier(one, two ? q4_tp_card(d, r) : d, tier(b, r));
-        p[r] = one[0];
-      }
-    }
+    const mqb::experts::Budget b = at(rows);
+    std::vector<mqb::experts::Tier> tiers;
+    for (uint32_t r = 0; !d.dense() && r < m.cards; ++r) tiers.push_back(start.tier(b, r));
+    apply(p, tiers);
     size_t n = 0;
     for (const size_t x : reserve_mixer_slabs(d, m.placement, p, bytes)) n += x;
     for (const size_t x : reserve_hc_slabs(d, m.placement, p, bytes)) n += x;
@@ -275,11 +245,13 @@ AtWidth at_width(const Model& m, const std::string& dir, const std::array<size_t
   const Filling f(m, dir, bytes, host_free, false);
   if (rows > f.widest) return {.fits = false};
   const mqb::experts::Budget b = f.at(rows);
-  AtWidth w{.fits = f.host_holds(b), .whole = mqb::experts::all_held(b),
-            .step_ms = lent_step_ms(m.desc, b, first_len(m.desc, m.max_len), rows, f.profile(),
-                                        m.options.host_experts != mqb::experts::HostMode::Gpu),
-            .held = f.slabs_left(rows)};
-  for (const mqb::experts::Budget::Card& c : b.cards) w.fits = w.fits && c.room.bytes > 0;
+  // the prompt scratch between prompts: the working rows, and on two cards what only a prompt's crossings use
+  std::vector<size_t> lent;
+  for (const mqb::experts::Budget::Card& c : b.cards)
+    lent.push_back(pf_lend_bytes(f.card, first_len(m.desc, m.max_len), rows, f.two ? &m.desc : nullptr, c.ahead));
+  // Only one card's step counts the CPU's share: a card's half expert at one row costs the CPU more than the link there.
+  AtWidth w = f.start.at_width(b, lent, m.options.host_experts != mqb::experts::HostMode::Gpu && !f.two);
+  w.held = f.slabs_left(rows);
   return w;
 }
 
@@ -287,47 +259,19 @@ Settled settle(const Model& m, const std::string& dir, const std::array<size_t, 
                bool tables) {
   const Qwen4ExpDesc& d = m.desc;
   const Filling f(m, dir, bytes, host_free, tables);
-  const bool two = f.two;
   Settled s;
   s.prompt_rows = pf_asked_rows(m.options.prompt_rows, f.widest);
   mqb::experts::Budget b = f.at(s.prompt_rows);
-  // The K/V pool may grow into the experts' memory by whole segments, no further than one request at its longest needs,
-  // or every request at the length the first pages hold, and host memory can take the experts that leave. Until the pool
-  // takes a segment, experts lie in it. Where every expert fits the cards they stay, but for the pages of one request at
-  // its longest and pages_first()'s. Int8 experts always stay.
-  if (f.forced.empty() && !d.dense() && lends(m, mqb::experts::Memory::Pool)) {
-    const mqb::experts::Segment seg = pool_seg(d, two, m.head);
-    const uint32_t base = pool_pages(d, m.max_len), cap = mqb::mnemosyne::kv_pages(m.max_len);
-    const uint32_t all = std::max({cap, mqb::experts::pages_first(d.seqs, m.max_len), d.seqs * mqb::mnemosyne::kv_pages(first_len(d, m.max_len))});
-    const uint32_t first = d.forms.int8() ? 0 : std::max(cap, mqb::experts::pages_first(d.seqs, m.max_len));
-    if (const uint32_t n = mqb::experts::loans(b, seg, base, all, first, [&](const mqb::experts::Budget& left) { return f.host_holds(left); })) {
-      s.pool_segment = seg.pages;
-      s.pool_borrow = n;
-      b = mqb::experts::with_segments(b, seg.bytes, n);
-    }
-  }
+  s.pool = f.start.grow(b, pool_seg(d, f.two, m.head));
   std::vector<DevicePlan> plan = shares(m, s.prompt_rows);
   for (DevicePlan& p : plan) p.kv += b.cards[p.device].segments;
-  if (!d.dense()) {
-    s.tier = f.tier(b, 0);
-    if (two) s.tier1 = f.tier(b, 1);
-    if (f.forced.empty() && d.forms.int8() && !(s.tier->all() && (!two || s.tier1->all())))
-      throw std::runtime_error(std::format("context {}: not every int8 routed expert fits the cards beside the rest, and "
-                                           "int8 experts are not read from host memory; use a shorter context",
-                                           m.max_len));
-    for (uint32_t r = 0; r < m.cards; ++r) {
-      std::vector<DevicePlan> one{plan[r]};
-      apply_tier(one, two ? q4_tp_card(d, r) : d, r ? *s.tier1 : *s.tier);
-      plan[r] = one[0];
-    }
-  }
+  s.tier = f.start.tiers(b);
+  f.apply(plan, s.tier);
   require_fits(plan, bytes);
   s.mixer_slabs = reserve_mixer_slabs(d, m.placement, plan, bytes);
   s.residual_slabs = reserve_hc_slabs(d, m.placement, plan, bytes);
-  s.in_host = f.in_host(b) + f.embedding;
-  mqb::experts::check_host_fits(std::array{mqb::experts::Pinned{"the n-gram table", f.ngram},
-                                           mqb::experts::Pinned{"the experts that do not fit the cards and the embedding", s.in_host}},
-                                host_free);
+  s.in_host = f.start.in_host(b) + f.embedding;
+  f.start.check_host(b);
   return s;
 }
 

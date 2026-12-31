@@ -34,10 +34,7 @@ bool same_plan(const Copy& a, const Copy& b) {
 Q4LoadedModel Copy::load(std::span<l0::Context* const> cards, std::span<const CardSeat> seats,
                                  std::span<const std::shared_ptr<const Copy>> alive) {
   Model& m = model;
-  for (uint32_t r = 0; r < m.cards; ++r) {
-    const FamilyCard::Memory a = least(m, r);
-    room[r] = a.weights + a.kv + a.state + a.scratch + seats[r].spare_bytes;
-  }
+  for (uint32_t r = 0; r < m.cards; ++r) room[r] = least(m, r).on_card() + seats[r].spare_bytes;
   const Copy* share = nullptr;
   bool planned = false;
   for (const auto& c : alive) {
@@ -49,13 +46,13 @@ Q4LoadedModel Copy::load(std::span<l0::Context* const> cards, std::span<const Ca
   const Settled& s = settled;
   LoadAsk ask{.desc = m.desc, .placement = m.placement, .max_len = first_len(m.desc, m.max_len), .head = m.head,
               .prompt_rows = s.prompt_rows, .rows_on_drive = m.options.rows_on_drive, .weights_cache = m.options.weights_cache};
-  if (s.tier) ask.tier = *s.tier;
-  if (s.tier1) ask.tier1 = *s.tier1;
+  if (!s.tier.empty()) ask.tier = s.tier[0];
+  if (s.tier.size() > 1) ask.tier1 = s.tier[1];
   Q4LoadedModel out = qwen4::load(cards, dir, ask, share ? &share->loaded : nullptr);
   out.mixer_slab_bytes = s.mixer_slabs;
   out.hc_slab_bytes = s.residual_slabs;
-  m.desc.pool_seg = s.pool_segment;
-  m.desc.pool_borrow = s.pool_borrow;
+  m.desc.pool_seg = s.pool.segment;
+  m.desc.pool_borrow = s.pool.borrow;
   out.desc = m.desc;
   return out;
 }
@@ -85,8 +82,9 @@ Copy::Copy(std::span<l0::Context* const> cards, const CheckpointFacts& checkpoin
       r.stage = std::make_unique<Q4PleStage>(*ctx[0], *loaded.ple_reader, loaded.desc, model.request_rows());
       r.ready = std::make_unique<l0::SyncEvent>(*ctx[0], all);
     }
-    prompt_rows = std::make_unique<flash_next::PromptRows>(ctx, loaded.desc, lanes_of(model), loaded.pf_rows,
-                                                           parts_of(ask.requests));
+    std::vector<Q4PleStage*> stages;
+    for (const Rows& r : rows) stages.push_back(r.stage.get());
+    prompt_rows = std::make_unique<flash_next::PromptRows>(loaded.desc, *loaded.ple_reader, std::move(stages));
   }
   // The lists that hand experts off to the CPU are built where every layer's form has one that computes it there.
   using mqb::experts::HostMode;

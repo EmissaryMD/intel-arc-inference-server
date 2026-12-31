@@ -64,7 +64,7 @@ void placed(std::span<l0::Context* const> all, const std::vector<std::vector<siz
   uint32_t card = 0;
   for (size_t c = 0; c < memory.size(); ++c)
     for (uint32_t r = 0; r < memory[c].size(); ++r, ++card) {
-      const size_t share = mqb::serve::taken(family.plan(kServed, plans[c].ask, r, uint32_t(memory[c].size())));
+      const size_t share = mqb::serve::taken(mqb::serve::share_of(family, kServed, plans[c].ask, r, uint32_t(memory[c].size())));
       CHECK(share + start.bytes()[card] + drafter(plans[c].ask, uint32_t(memory[c].size()))[r] + kReserve <= memory[c][r]);
     }
   const size_t held = all[want]->held_bytes();

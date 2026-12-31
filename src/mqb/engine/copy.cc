@@ -17,9 +17,9 @@
 namespace mqb::engine {
 
 Copy::Prompt Copy::prompt_of(const model::Settings& settings, uint32_t cards, const model::CopyAsk& ask) {
-  const bool int8 = ask.pass == model::PromptPass::L0Int8;
+  const bool int8 = ask.pass == mqb::prefill::Pass::L0Int8;
   Prompt p;
-  p.cut = mqb::prefill::cut_of(settings, cards, int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0, ask.deterministic);
+  p.cut = mqb::prefill::cut_of(settings, cards, ask.pass, ask.deterministic);
   p.split = [&settings, cards, int8](uint32_t rows, uint32_t chunks) {
     return fiber::UbersMeerFiber::of(settings, cards, rows, int8, chunks);
   };
@@ -40,6 +40,9 @@ Copy::Copy(std::span<l0::Context* const> ctx, const model::ModelFamily& family,
   std::vector<model::CardSeat> seats = seats_.add(family.crossings(ask, n));
   for (uint32_t r = 0; r < n && r < spare.size(); ++r) seats[r].spare_bytes = spare[r];
   shares_ = family.cards(ctx, checkpoint, ask, seats);
+  if (const uint32_t rows = model::most_rows(shares_[0]->lists()); rows > ask.step_rows)
+    throw std::logic_error(std::format("{}: a list of {} rows, and what stands beside the model takes {} of a step", family.info().name, rows,
+                                       ask.step_rows));
   if (family.info().writes)   // a model that does not write has no pages, and reads as many rows as asked
     for (const auto& s : shares_)
       ask.max_len = uint32_t(std::min<uint64_t>(ask.max_len, uint64_t(ask.pool_pages + s->lends().pages) * mnemosyne::kKvPage));
@@ -72,8 +75,7 @@ Copy::Copy(std::span<l0::Context* const> ctx, const model::ModelFamily& family,
                                          family.info().name, r, held, named));
   }
   prompt_ = std::make_unique<mqb::prefill::XMXCaesar>(
-      *prompt_copy_, prompt.cut, prompt.split,
-      ask.pass == model::PromptPass::L0Int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0);
+      *prompt_copy_, prompt.cut, prompt.split, ask.pass);
   batch_ = std::make_unique<BatchCards>(*conductor_, prices, ask.max_len, family.info().vocab, ask.deterministic,
                                         [this](uint32_t request) { return prompt_->head(request); });
   for (uint32_t q = 0; q < ask.requests; ++q) conductor_->reset(q);

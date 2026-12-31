@@ -20,6 +20,7 @@ inline constexpr Limits kLimits = limits_of({
     .joined = true,         // a chunk has ids, words and images of its own (Units::begin)
     .tails = true,
     .trees = true,          // beside a block drafter, where the build holds their kernels (lists_of)
+    .activation = Forms<Ending>(Ending::Within),   // the experts' kernels and gate || up's hold it
     .sums_l0 = Forms<SumForm>(SumForm::Bf16, SumForm::Int8),
     .sums_l0_int8 = Forms<SumForm>(SumForm::Bf16, SumForm::Int8),
     .splits = true,

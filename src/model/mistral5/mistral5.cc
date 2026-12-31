@@ -5,16 +5,14 @@
 #include <stdexcept>
 
 #include "common/json_reflect.h"
+#include "mqb/loader/config_check.h"
 
 namespace model::mistral5 {
 namespace {
 
 using common::json::Value;
 
-[[noreturn]] void bad(const std::string& what) {
-  throw std::runtime_error("params.json: " + what + " - the engine's Mistral 5 (model/mistral5/mistral5.h) is not written "
-                           "for it");
-}
+constexpr mqb::loader::ConfigCheck bad("the engine's Mistral 5", "model/mistral5/mistral5.h", "params.json");
 
 const Value& object(const Value& o, const char* key) {
   const Value* v = o.find(key);

@@ -2155,43 +2155,6 @@ add_ocloc_kernel(attention_prompt_window_Q24KV8_REL16_SINK_GATE_F_KV8_I8S_PAIR_F
                  DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
                          PAIR=1 KV8_SHARE=1 KV8_I8S=1 PV_ONE=1 HEAVY_FIRST=1 OUT_F32=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
-# the bf16 and int8-cache split forms as the verify lists' full-visit attention at depth, P as one bf16 operand as
-# in the prompt forms.
-foreach(v "F_PAIR|PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1" "F_KV8_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1")
-  string(REPLACE "|" ";" v "${v}")
-  list(GET v 0 tag)
-  list(REMOVE_AT v 0)
-  b70_variant(attention SET inkling NAME attention_prompt_window_Q24KV8_REL16_SINK_GATE_${tag}_VERIFY
-              SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/prompt_window.cl
-              DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 ${v}
-                           SPLIT=1 VERIFY=1 ${CTRL_DEFINES}
-                   OPTIONS -cl-intel-256-GRF-per-thread)
-  b70_variant(attention SET inkling NAME attention_prompt_window_Q24KV8_REL16_SINK_GATE_${tag}_VERIFY_PAGED
-              SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/prompt_window.cl
-              DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 ${v}
-                           SPLIT=1 VERIFY=1 ${CTRL_DEFINES} KV_PAGED=2048
-                   OPTIONS -cl-intel-256-GRF-per-thread)
-endforeach()
-# A row step's attention on DPAS (several requests' runs, any row count up to kStepRows: one build a visit kind): the
-# verify form over the row table, the window visits on their requests' rings, the full ones through the page table.
-# q and P as hi + lo halves (QSPLIT 1, PV_ONE 0): against attention_step_window's fp32 q and P the outputs' cosine is 1 - 2e-10 (one
-# bf16 q and P: 1 - 2e-7).
-foreach(v "W1024_R4096|WINDOW=1024;RING=4096;PAIR_K2D=1;PAIR_V2D=1" "F|WINDOW=0;RING=0;PAIR_K2D=1;PAIR_V2D=1;KV_PAGED=2048"
-          "F_KV8|WINDOW=0;RING=0;KV8=1;KV8_SHARE=1;KV_PAGED=2048")
-  string(REPLACE "|" ";" v "${v}")
-  list(GET v 0 tag)
-  list(REMOVE_AT v 0)
-  foreach(heads "Q24KV8|Q_HEADS=24;KV_HEADS=8" "Q12KV4|Q_HEADS=12;KV_HEADS=4")
-    string(REPLACE "|" ";" heads "${heads}")
-    list(GET heads 0 htag)
-    list(REMOVE_AT heads 0)
-    b70_variant(attention SET inkling NAME attention_prompt_window_${htag}_REL16_SINK_GATE_${tag}_PAIR_ROWS
-                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/prompt_window.cl
-                DEFINES KT=64 RPW=16 HPW=3 ${heads} EXP2=0 EAGER=0 INK_PREFILL=1 PAIR=1 PV_ONE=0 QSPLIT=1 SPLIT=1 VERIFY=1
-                        ${v} ${CTRL_DEFINES} ${INK_BROW_DEFINES}
-                OPTIONS -cl-intel-256-GRF-per-thread)
-  endforeach()
-endforeach()
 # Several requests: the full visits' bound prompt forms reading a request's pages.
 foreach(v "F_PAIR|EXP2=1;PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1;HEAVY_FIRST=1"
           "F_KV8_PAIR|EXP2=1;KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1;HEAVY_FIRST=1"
@@ -2253,7 +2216,7 @@ foreach(M RANGE 1 8)
     endforeach()
   endif()
   # Several requests on the KV page pool (`--max-num-seqs`): a request's own lists read its full visits through its
-  # page table (_PAGED); a row step's attention is the prompt flash's row form (attention_prompt_window_..._PAIR_ROWS).
+  # page table (_PAGED).
   foreach(kv "" "_KV8")
     set(kv_def)
     if(kv)
@@ -2292,6 +2255,25 @@ foreach(M RANGE 2 16)
                 DEFINES ${CTRL_DEFINES} M=${M} TGT=32 Q_HEADS=24 KV_HEADS=8 ${visit}
                         REL_BIAS=1024 REL_DIM=16 SINK_TOK=1 SINK_PITCH=64 GATE=1 ${INK_BROW_DEFINES}
                 ${grf})
+  endforeach()
+endforeach()
+# The full visits' decode attention far into a chat (the settings' far_steps), at every number of rows, of one request or
+# several, one card's heads and a card's of two: the matrix unit over q and P in two bf16 halves each, a row's blocks its own
+# position's. M: the rows of the attention_step_window_reduce behind it.
+foreach(M 8 16)
+  foreach(heads "Q24KV8|Q_HEADS=24;KV_HEADS=8" "Q12KV4|Q_HEADS=12;KV_HEADS=4")
+    string(REPLACE "|" ";" heads "${heads}")
+    list(GET heads 0 htag)
+    list(REMOVE_AT heads 0)
+    foreach(v "F" "F_KV8|KV8=1" "F_TREE|TREE=1" "F_KV8_TREE|KV8=1;TREE=1")
+      string(REPLACE "|" ";" v "${v}")
+      list(GET v 0 tag)
+      list(REMOVE_AT v 0)
+      b70_variant(attention SET inkling NAME attention_rows_halves_M${M}_${htag}_${tag}_PG2048
+                  SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_window_halves.cl
+                  DEFINES ${CTRL_DEFINES} M=${M} TGT=32 ${heads} KV_PAGED=2048 ${v} ${INK_BROW_DEFINES} BROW_FAR=5
+                  OPTIONS -cl-intel-256-GRF-per-thread)
+    endforeach()
   endforeach()
 endforeach()
 b70_variant(attention SET inkling ROLE prep NAME attention_prep_relative_Q24KV8_D128_REL16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/prep_relative.cl

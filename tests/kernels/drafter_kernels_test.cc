@@ -1,8 +1,8 @@
 // host: every drafter repository docs/17-running-models.md and README.md name, in the form the engine loads it - a packed
 // export as int4, a bf16 release as int8 - binds only binaries the build's CMake declares: with one request and with
 // several, on one card and split over two, beside the target's int8 head and, where a list takes it, its bf16 one. A
-// drafter the documents name and this test does not list fails it. Muse Glimmer 1.5's drafter names its kernels where it
-// launches them (mqb/speculation/kinds/dflash/) and has no list to hold here. No device.
+// drafter the documents name and this test does not list fails it. Muse Glimmer 1.5's and Mistral 5 Nano's drafters
+// name their kernels where they launch them (mqb/speculation/kinds/dflash/) and have no list to hold here. No device.
 //
 //   drafter_kernels_test <docs/17-running-models.md> <README.md>
 #include <cstdio>
@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
       {"incoai/Qwen4-35B-A3B-DFlash2", halves(kernels::drafter::kQwen4Moe, kernels::drafter::qwen4_moe_draft_variants())},
       {"urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound", inkling()},
       {"meta-models/Muse-Glimmer-1.5-30B-INT4-assistant", {}},
+      {"TensorFold/NemoChonk-Nano-95B-A7B-DFlash2", {}},
   };
   const std::regex repo("[A-Za-z0-9-]+/[A-Za-z0-9.-]*(DFlash2|DSpine|assistant)[A-Za-z0-9-]*");
   std::set<std::string> named;

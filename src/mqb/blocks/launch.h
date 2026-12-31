@@ -19,7 +19,7 @@ namespace mqb::blocks {
 struct Binding {
   std::string binary{};
   const char* entry = nullptr;
-  // The work-group the binary is built for. 0: its own, only where `launch` itself sets that (prefill::Context::launch).
+  // The work-group. 0: the one the binary requires.
   uint32_t lanes = 0;
   uint32_t x = 1, y = 1, z = 1;
   bool host = false;   // it reads host memory by addresses it finds in the card's (l0::Kernel::indirect_host)
@@ -30,6 +30,7 @@ template <class Kernel>
 l0::Kernel& bound(Kernel&& kernel, const Binding& b) {
   l0::Kernel& k = kernel(b.binary, b.entry);
   if (b.lanes) k.group_size(b.lanes);
+  else k.own_group_size();
   if (b.host) k.indirect_host();
   return k;
 }

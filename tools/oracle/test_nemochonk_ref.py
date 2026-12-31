@@ -19,6 +19,18 @@ def tiny(tmp_path_factory):
     return make(tmp_path_factory.mktemp("nemochonk"))
 
 
+@pytest.fixture(scope="module")
+def tiny_int4(tmp_path_factory):
+    """Its export with the gated delta in int4."""
+    torch.set_num_threads(4)
+    return make(tmp_path_factory.mktemp("nemochonk-int4"), int4=True)
+
+
+@pytest.fixture(params=["bf16 delta", "int4 delta"])
+def checkpoint(request, tiny, tiny_int4):
+    return tiny if request.param == "bf16 delta" else tiny_int4
+
+
 def ids_of(n: int, seed: int = 1) -> torch.Tensor:
     return torch.randint(0, 3000, (n,), generator=torch.Generator().manual_seed(seed))
 
@@ -38,9 +50,9 @@ def row_by_row(monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_decode_equals_prompt(tiny, dtype, row_by_row):
+def test_decode_equals_prompt(checkpoint, dtype, row_by_row):
     """A prompt in one pass, in passes cut at odd rows and one row at a time across the selection's cut: the same bits."""
-    model, ids = R.Model(tiny, dtype), ids_of(TOPK + 14)
+    model, ids = R.Model(checkpoint, dtype), ids_of(TOPK + 14)
     whole, = model.forward([(ids, model.new_chat())])
     for cuts in ((5, 6, TOPK - 1, TOPK, TOPK + 1, len(ids)), (TOPK - 6, *range(TOPK - 5, len(ids) + 1))):
         chat, out, a = model.new_chat(), [], 0
@@ -50,6 +62,66 @@ def test_decode_equals_prompt(tiny, dtype, row_by_row):
         assert chat.length == len(ids)
         got = torch.cat(out)
         assert torch.equal(got, whole), f"{dtype} {cuts[:3]}: {(got != whole).any(-1).nonzero()[:3].tolist()}"
+
+
+def test_turn():
+    """By the matrix written from its definition, twice is nothing, and a row's bits are its own."""
+    from tools.oracle.dequant import turn
+    h = torch.tensor([[(-1.0) ** bin(i & j).count("1") for j in range(128)] for i in range(128)], dtype=torch.float64) / math.sqrt(128)
+    x = torch.randn(9, 256, generator=torch.Generator().manual_seed(6))
+    want = (x.double().view(9, 2, 128) @ h).flatten(1)
+    assert float((turn(x, 128).double() - want).abs().max()) < 1e-6 * float(want.abs().max())
+    assert float((turn(turn(x, 128), 128) - x).abs().max()) < 1e-6 * float(x.abs().max())
+    half = x.to(torch.bfloat16)
+    assert torch.equal(turn(half, 128), turn(half.float(), 128).to(torch.bfloat16))   # one rounding
+    assert torch.equal(turn(half, 128), torch.cat([turn(r[None], 128) for r in half]))
+
+
+def test_int4_delta(tiny_int4):
+    """The export against a model that holds the same weights turned back and reads its rows as they are. The inputs of the FP8
+    linears are not rounded here: a value at the middle of two E4M3 ones would go another way by fp32's last bit."""
+    import json
+
+    from tools.oracle import nemochonk_facts as F
+    from tools.oracle.dequant import turn
+    p = json.loads((tiny_int4 / "params.json").read_text())
+    assert F.turned(p) == 128 and F.layout_errors(p, F.headers(tiny_int4)) == []
+
+    class Back(R.Model):
+        def int4(self, name):
+            names.append(name)
+            return turn(super().int4(name), 128)
+
+        def turned(self, x):
+            return x
+    names, ids = [], ids_of(TOPK + 20)
+    export, back = (m(tiny_int4, torch.float32, act=False) for m in (R.Model, Back))
+    R.load_all(export)   # every tensor is read
+    a, b = (m.forward([(ids, m.new_chat())])[0] for m in (export, back))
+    assert len(set(names)) == 7 * sum(kind[0] == "M" for kind, _, _ in export.c.blocks)
+    assert float(torch.cosine_similarity(a, b).median()) > 0.99999
+
+
+def test_int4_refused(tiny_int4, tmp_path):
+    """An export that turns its rows another way or does not say so, and a zero point that is not 8."""
+    import json
+
+    from tools.oracle import nemochonk_facts as F
+    p = json.loads((tiny_int4 / "params.json").read_text())
+    q = p["quantization_config"]
+    for wrong in ({k: v for k, v in q.items() if k != "input_rotation"}, {**q, "bits": 3},
+                  {**q, "input_rotation": {**q["input_rotation"], "block": 64}}):
+        with pytest.raises(ValueError, match="quantization_config"):
+            F.turned({**p, "quantization_config": wrong})
+    model = R.Model(tiny_int4)
+
+    class Other(R.Tensors):
+        def __getitem__(self, name):
+            v = super().__getitem__(name)
+            return v + 1 if name.endswith("wq.qzeros") else v
+    model.t.__class__ = Other
+    with pytest.raises(ValueError, match="layers.0.attention.wq"):
+        model.weights("layers.0.", R.Model.DELTA)
 
 
 def test_scan(monkeypatch):

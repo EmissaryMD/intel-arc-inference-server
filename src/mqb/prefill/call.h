@@ -7,10 +7,9 @@
 #include <string>
 #include <vector>
 
-namespace mqb::prefill {
+#include "mqb/prefill/pass.h"
 
-// The prompt pass a server runs: the lossless one, or the int8 one (--prefill-backend l0-int8).
-enum class Pass : uint8_t { L0, L0Int8 };
+namespace mqb::prefill {
 
 // Rows of a run the host reads once the run is read whole: the final hidden of `hidden` (rows of the run, counted
 // from its first id of the call), the head's logits of `head` at each row's `head_ids` (a row without any: the whole

@@ -61,11 +61,8 @@ class Card final : public FamilyCard, private mqb::speculation::Taps {
 
   void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot,
                     std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                 std::vector<mqb::mnemosyne::CopyPiece>& out) override;
-  void page_pieces(uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out) override;
+  std::vector<mqb::speculation::CardRows> kv_tensors() const override;
   size_t state_bytes() const override;
-  size_t kv_row_bytes() const override;
   uint64_t kv_key() const override;
   // A step's words name every row's position and request, so nothing on the card says where a request stands.
   void placed(uint32_t, uint32_t, uint32_t) override {}
@@ -79,18 +76,9 @@ class Card final : public FamilyCard, private mqb::speculation::Taps {
 
   mqb::prefill::PromptUnits& prompt_units(const PromptLists& prompt) override;
   mqb::speculation::Taps& taps() override { return *this; }
-  Memory memory() const override {
-    Memory m = dev_.held;
-    if (s_.int8_pass) m.int8.push_back(Dims::kInt8Linears);
-    return m;
-  }
+  Memory memory() const override { return held_; }
 
  private:
-  // The decode lists' scratch, one for all of them: rows of the widest list, the attention's partials of 16.
-  struct Scratch {
-    void *h, *xq, *part, *qv, *g, *attn_acc, *attn_ms, *attn_out, *logits, *argmax_part, *sw_amax, *post_a, *post_ssa,
-        *post_ssh, *post_mh, *post_mn;
-  };
   // What a request's last step left for its keep: which step it was and its place.
   struct Stepped {
     uint64_t step = 0;
@@ -127,9 +115,11 @@ class Card final : public FamilyCard, private mqb::speculation::Taps {
   Weights w_;
   std::optional<mqb::loader::Table> to_load_;   // the lines over w_, until they are loaded
 
-  std::vector<std::unique_ptr<l0::Mem>> scratch_mem_;
-  Scratch b_{};
-  std::unique_ptr<l0::Mem> ctrl_, ctrl_host_, tree_, tree_host_, best_host_;
+  Sizes size_;
+  Memory held_;   // of the pool's segments, those it has are K/V, the others weights
+  StepOf<Buffer> scratch_;
+  Scratch b_;
+  std::unique_ptr<l0::Mem> ctrl_host_, tree_host_, best_host_;
   mqb::speculation::TappedSteps taps_;   // the rows a drafter reads
   std::unique_ptr<mqb::blocks::TopLogits> best_;   // a row's best ids on this card's columns, for a sampler
   StepRows more_{};            // a 32-row list's second half
@@ -140,7 +130,6 @@ class Card final : public FamilyCard, private mqb::speculation::Taps {
   uint64_t steps_ = 0;
   std::vector<Stepped> stepped_;
   std::vector<Keeper> keepers_;
-  std::vector<std::shared_ptr<const mqb::media_tower::Placed>> media_;
   std::unique_ptr<Prompt> prompt_;
 };
 

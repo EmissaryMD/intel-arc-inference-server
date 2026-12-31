@@ -4,6 +4,7 @@
 // model gives the names of its binaries (their row length and their real ids are built in), its buffers and the list.
 //
 // `kernel(binary, entry)` gives an l0::Kernel&, `launch(kernel, x, y)` appends it to the list.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -90,7 +91,7 @@ struct BestIds {
 // A step's best ids without the whole int8 head: its 2-bit copy over the rows, each row's best 64 ids of that, those
 // columns of the head gathered (kernels/head/candidates.cl) and scored by the head's own kernel, so each score is the whole
 // head's bits, and the best of them where BestId::pick reads a row's parts. The whole head's pick whenever it is among
-// the 64. Up to 8 rows.
+// the 64. The binaries take up to 8 rows.
 struct CandidateHead {
   static constexpr uint32_t kRows = 8, kWidth = kernels::head::kHeadCandC, kColumns = kernels::head::kHeadCandNc;
   uint32_t K = 0, N = 0;                             // the head's inputs and outputs
@@ -108,10 +109,20 @@ struct CandidateHead {
   size_t scores_at() const { return scales_at() + size_t(kColumns) * 4; }
   size_t scratch_bytes() const { return scores_at() + size_t(kRows) * kColumns * 4; }
 
-  // `x`: the rows, bf16. `logits`: room for the coarse head's, fp32 [rows][N].
+  // `x`: the rows, bf16. `logits`: room for the coarse head's, fp32 [kRows][N]. More than kRows rows go in blocks of so
+  // many, one behind the other, each row as in a list of its block alone.
   template <class Kernel, class Launch>
   void record(Kernel&& kernel, Launch&& launch, const void* x, void* logits, void* scratch, void* parts,
               uint32_t rows) const {
+    const size_t part_row = BestId{.columns = N}.part_row();
+    for (uint32_t r = 0; r < rows; r += kRows)
+      block(kernel, launch, static_cast<const std::byte*>(x) + size_t(r) * K * 2, logits, scratch, bytes_on(parts, r * part_row),
+            std::min(kRows, rows - r));
+  }
+
+ private:
+  template <class Kernel, class Launch>
+  void block(Kernel& kernel, Launch& launch, const void* x, void* logits, void* scratch, void* parts, uint32_t rows) const {
     void *const ids = bytes_on(scratch, ids_at()), *const columns = bytes_on(scratch, columns_at());
     void *const column_scales = bytes_on(scratch, scales_at()), *const scores = bytes_on(scratch, scores_at());
     const auto run = [&](const std::string& binary, const char* entry, uint32_t lanes, uint32_t gx, uint32_t gy,

@@ -32,8 +32,9 @@ class Card;
 // A list of launches of the card's table (lists.h). Returns the position up to which it holds, for requests that end at
 // `reach` (UINT32_MAX: any).
 uint32_t record_step(Card& card, const ListKey& key, uint32_t reach, l0::CmdList& into);
-// A step of the drafting layer over the rows of one request or several, a row each, on the card that holds the layer. The
-// other cards of a copy take its normed rows and compute their shares of the vocabulary.
-void record_draft(Card& card, const mqb::speculation::StepList& list, l0::CmdList& into);
+// A step of the drafting layer over the rows of one request or several, a row each: the layer up to its normed rows, on the
+// card that holds it, and behind them a card's share of the vocabulary.
+enum class DraftHalf { Layer, Head };
+void record_draft(Card& card, const mqb::speculation::StepList& list, DraftHalf half, l0::CmdList& into);
 
 }  // namespace model::qwen4

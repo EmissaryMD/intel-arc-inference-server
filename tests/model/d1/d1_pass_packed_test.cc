@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     served = std::make_unique<mqb::serve::MqbServed>(
         std::span(&card, 1), family, *family.info().settings, checkpoint.facts(),
         model::settled(family.info(), {.max_len = model::d1::kPassRows, .requests = 8,
-                                       .pass = mode == "w8a8" ? model::PromptPass::L0Int8 : model::PromptPass::L0}, 1));
+                                       .pass = mode == "w8a8" ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0}, 1));
   } catch (const std::exception& e) {
     if (mode != "w8a8") throw;
     std::printf("SKIP: the W8A8 export is not here (%s)\n", e.what());

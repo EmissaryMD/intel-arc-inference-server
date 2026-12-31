@@ -26,6 +26,7 @@ Some references need another version of `transformers` and run in their own Pyth
 | Inkling 2 Mini (`inkling_ref.py`) | the commit in its requirements file | `inkling2_requirements.txt` |
 | d1-Omni-2B, d1-2B (`d1_ref.py`) | 5.19.0 | `d1_requirements.txt` |
 | Muse Glimmer 1.5 (`muse_ref.py`) | 5.27.1 | `muse_requirements.txt` |
+| Mistral 5 Nano (`nemochonk_fork_probe.py`; `nemochonk_ref.py` needs torch, numpy and safetensors alone) | the makers' code at its commit | `nemochonk_requirements.txt` |
 
 ## Running it
 
@@ -111,6 +112,7 @@ Each tool's docstring holds its full usage.
 | `inkling_ref.py` | Inkling 2 Mini: `run`, `forced`, `acceptance` |
 | `d1_ref.py`, `d1_golden.py` | d1-Omni-2B and d1-2B: one pass over a request, and the golden request set |
 | `muse_ref.py`, `muse_golden.sh` | Muse Glimmer 1.5: `run`, `facts`, `weights`, `hfcheck`, and the golden set ([below](#muse-glimmer-15-text-reference)) |
+| `nemochonk_ref.py`, `nemochonk_prompts.py`, `nemochonk_answers.py` | Mistral 5 Nano: `run`, `forced`, `texts`, `load`, its prompts, and recorded answers judged against it ([below](#mistral-5-nano-text-reference)) |
 | `d1_serve_check.py` | the decision API of a running `b70-serve` against the model's own runner |
 | `device.py` | runs the fp32 references on a GPU (`--device xpu`), after checking the GPU's fp32 precision |
 | `ref_compare.py` | compares two reference sets of the same contexts |
@@ -120,6 +122,7 @@ Each tool's docstring holds its full usage.
 | File | What it does |
 |---|---|
 | `dflash_ref.py` | the DFlash and DFlash 2 drafters in fp32 |
+| `nemochonk_mtp.py` | Mistral 5 Nano's MTP layer: its drafts, a fixture, and its candidates on recorded text |
 | `dspine_ref.py`, `inkling_dspark_ref.py` | the DSpine drafter, and Inkling's built-in drafter head |
 | `dump_taps.py` | the target model's hidden states that a drafter reads, over a prompt and its continuation |
 | `dflash_accept.py`, `mtp_accept.py` | how many drafts the target accepts on recorded text |
@@ -142,6 +145,7 @@ Each tool's docstring holds its full usage.
 | `int8_sim.py` | the int8 prompt pass's and int8 head's roundings in fp32 |
 | `kv_int8_probe.py`, `inkling_kv8_kld.py` | the effect of the int8 KV cache on the scores |
 | `lm_head_probe.py` | the effect of the int8 output head |
+| `row_error.py` | what int8 rows sent between two cards round away, against bf16 |
 | `offload_curve.py` | from routing traces: how often the experts on the card are used, and the routing profile the engine loads |
 
 ## Fixtures
@@ -235,3 +239,34 @@ judge - on the 30B's prose prompt mean KL 0.034 to 0.047, another top id in 9 to
 median of 0.9983 to 0.9986, on code mean KL 0.004 to 0.007 and no row; the residual of the twin is 2 % from the
 judge's after layer 0 and 20 % after the last. `family_judge_test` therefore holds the engine to that spread
 (`spread:` the set `qat-f32-reorder`, `baseline:` the twin) and not to a row cosine.
+
+## Mistral 5 Nano text reference
+
+`nemochonk_ref.py` computes the text model of mistralai/NemoChonk-Nano-95B-A7B-Preview from the release's own files. The
+docstring lists the arithmetic and every rounding. `--dtype bf16` rounds where the makers' GPU kernels store bf16;
+`--dtype fp32`, the judge, leaves those roundings out and keeps the E4M3 ones, which the model is trained with.
+
+What it is held to:
+
+- `nemochonk_fork_probe.py` compares each piece with the makers' code (github.com/mistral/Mistral5-NemoChonk-Preview) where
+  that runs on a CPU: the router, the norms, the squared ReLU, the gated delta's gates and order of steps, the selection's
+  scores, and the FP8 and MXFP4 weights of the real files. What exists as a GPU kernel only is restated from its text: the
+  fused read and write of the residual streams, the attention over the selected positions, the experts' product.
+- `nemochonk_answers.py` reads answers the makers' code sampled on a GPU: if both compute the same model, the mean surprise
+  of the ids equals the entropy of the reference's own distribution within its statistical error.
+- `test_nemochonk_ref.py` runs on a small checkpoint of the release's layout (`nemochonk_make_tiny.py`): a prompt in one
+  pass, in pieces and a row at a time gives the same bits, across the point where the selection starts.
+
+Where scores are equal at the selection's cut, the makers' kernels leave the choice open; the reference takes the lower
+position and prints how often that happens.
+
+```sh
+S=<snapshot of mistralai/NemoChonk-Nano-95B-A7B-Preview>
+python -m tools.oracle.nemochonk_facts --check $S       # every tensor is as params.json says
+python -m tools.oracle.nemochonk_ref load $S            # and is read
+python -m tools.oracle.nemochonk_prompts $S prompts --long <a long text>
+python -m tools.oracle.nemochonk_ref run $S --dtype fp32 --prompt prompts/code.ids --out code.golden.safetensors
+```
+
+A pass reads the experts from all over the files, so the files belong on a fast disk. `nemochonk_mtp.py` is the MTP layer (a fixture for the engine's test, and its candidates on recorded texts),
+`dflash_ref.py` the DFlash 2 drafter; `drafter_replay.py walk` turns the recorded candidates of either into ids a round.

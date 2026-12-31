@@ -1,8 +1,9 @@
 // Mistral 5's table of weights over the release's files, headers only: every tensor is a line's or skipped, on each card of
 // two and with the drafting layer and without; the two cards' parts are the whole's; a checkpoint with a tensor less is
 // refused by its name. Then a matrix of each number format as a card packs it, value for value the reference's
-// (tools/oracle/nemochonk_facts.py --served). Host only. argv: the release, the reference's file (else
-// $B70_DATA/oracle-out/nemochonk/served.safetensors). Skips (77) without the first.
+// (tools/oracle/nemochonk_facts.py --served): of the release, or of an export with the gated delta in int4 that delta's. Host
+// only. argv: the checkpoint, the reference's file (else $B70_DATA/oracle-out/nemochonk/served.safetensors, the release's).
+// Skips (77) without the first.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,6 +70,11 @@ void values(const Card& c, const ld::Slot& slot, uint32_t item, const std::vecto
         uint16_t v;
         std::memcpy(&v, bytes.data() + ((size_t(n / 16) * f->K + k) * 16 + n % 16) * 2, 2);
         have = common::bf16_to_f32(v);
+      } else if (f->way.out == ld::Form::Tiles) {   // 136 words a tile: codes around 8, then the f16 scales
+        const size_t tile = (size_t(n / 16) * (f->K / 64) + k / 64) * 136;
+        const int code = int(word(tile + k % 64 / 8 * 16 + n % 16) >> (4 * (k % 8)) & 15u) - 8;
+        const uint32_t scale = word(tile + 128 + n % 16 / 2) >> (16 * (n % 2)) & 0xFFFF;
+        have = common::bf16_to_f32(common::f32_to_bf16(float(code) * common::f16_to_f32(uint16_t(scale))));
       } else {
         const common::ExpertFpFormat fp = f->way.fp;
         const uint32_t bits = common::expert_fp_code_bits(fp), words = common::expert_fp_tile_words(fp), per = 32 / bits, at = k % 64;
@@ -99,8 +105,8 @@ int main(int argc, char** argv) {
 
   const Card one = card(d, 0, 1, false, checkpoint), a = card(d, 0, 2, true, checkpoint), b = card(d, 1, 2, true, checkpoint);
   CHECK(a.w.draft == nullptr && b.w.draft != nullptr);
-  // the sizes alone are the sizes with the files
-  CHECK_EQ(card(d, 1, 2, true, nullptr).t->bytes(ld::Place::Card), b.t->bytes(ld::Place::Card));
+  // the sizes alone are the sizes with the release's files
+  if (a.w.blocks[0].delta_in.hadamard == 0) CHECK_EQ(card(d, 1, 2, true, nullptr).t->bytes(ld::Place::Card), b.t->bytes(ld::Place::Card));
   for (uint32_t k = 0; k < d.blocks.size(); ++k) {
     const BlockWeights &w = one.w.blocks[k], &x = a.w.blocks[k], &y = b.w.blocks[k];
     // cut in two
@@ -160,14 +166,23 @@ int main(int argc, char** argv) {
   {
     const auto ref = ld::Checkpoint::open(only.string());
     const std::string expert = "layers.5.experts.7.", block = "layers.5.";   // block 3, the first with experts
+    const std::string delta = "layers.0.attention.";
+    const bool int4 = ref->files().tensors().contains(delta + "wo");
     for (const Card* c : {&a, &b}) {
+      if (int4) {
+        CHECK(c->w.blocks[0].delta_in.hadamard != 0 && c->w.blocks[0].delta_out.hadamard != 0);
+        values(*c, c->w.blocks[0].delta_in, 0, {delta + "wq", delta + "wk", delta + "wv", delta + "wo_gate"}, *ref);
+        values(*c, c->w.blocks[0].delta_gates, 0, {delta + "w_decay", delta + "w_beta"}, *ref);
+        values(*c, c->w.blocks[0].delta_out, 0, {delta + "wo"}, *ref);
+        continue;
+      }
       values(*c, c->w.blocks[3].expert_up, 7, {expert + "w1"}, *ref);
       values(*c, c->w.blocks[3].expert_down, 7, {expert + "w2"}, *ref);
       values(*c, c->w.blocks[3].shared_up, 0, {block + "shared_experts.w1"}, *ref);
       values(*c, c->w.blocks[3].shared_down, 0, {block + "shared_experts.w2"}, *ref);
       values(*c, c->w.blocks[3].router, 0, {block + "gate", block + "routed_expert_down_proj"}, *ref);
     }
-    values(a, a.w.blocks[3].sparse_in, 0, {block + "attention.wq", block + "attention.wk", block + "attention.wv"}, *ref);
+    if (!int4) values(a, a.w.blocks[3].sparse_in, 0, {block + "attention.wq", block + "attention.wk", block + "attention.wv"}, *ref);
   }
   std::filesystem::remove_all(only);
   std::puts("mistral5_tensors_test OK");

@@ -56,6 +56,10 @@ struct Walk {
     RowsLinear{matrix(w)}.record(c.kernels, launch, rows, x, y, pitch);
   }
 
+  const void* turned(const Slot& w, const void* x) const {
+    return HadamardRows::record(c.kernels, launch, rows, matrix(w), x, at(b.turned));
+  }
+
   // --- between the cards ---
   ExpertMail mail(uint32_t landing, uint32_t turn, size_t row_bytes) const {
     const CardSeat::Landing& l = c.landings.at(landing);
@@ -83,13 +87,14 @@ struct Walk {
     const auto memory = c.delta_memory(delta_at);
     const auto kept = c.delta_rows(delta_at);
     const void* const words = step_word(&StepWords::row);
-    linear(w.delta_in, at(b.mixer_in), at(b.y));
-    linear(w.delta_gates, at(b.mixer_in), at(b.gates));
+    const void* const x = turned(w.delta_in, at(b.mixer_in));   // the gates read the same rows
+    linear(w.delta_in, x, at(b.y));
+    linear(w.delta_gates, x, at(b.gates));
     g.rows(c.kernels, launch, rows, words, at(b.y), at(b.gates), w.delta_small.ptr(), memory, kept);
     g.walk(c.kernels, launch, runs, words, step_word(&StepWords::runs), nullptr, memory, kept, at(b.walked));
     g.keep(c.kernels, launch, runs, words, step_word(&StepWords::alone), nullptr, memory, kept);
     g.gate(c.kernels, launch, rows, at(b.walked), at(b.y), w.delta_small.ptr(), at(b.mixer_out));
-    linear(w.delta_out, at(b.mixer_out), at(b.part));
+    linear(w.delta_out, turned(w.delta_out, at(b.mixer_out)), at(b.part));
     return at(b.part);
   }
   // The rows' K, V and keys into the pool; `asks`: and what they ask of it.
@@ -191,6 +196,11 @@ uint32_t record_step(Share& c, uint32_t rows, uint32_t reach, const mqb::experts
     pending = {};
   };
 
+  // what the mixer of block `l` has just been given, for a drafter
+  const auto tap = [&](uint32_t l) {
+    if (const uint32_t slot = c.s.tap_slot(l); slot != UINT32_MAX) record_tap(c, rows, at(b.mixer_in), c.taps.at(0, slot), into);
+  };
+
   for (uint32_t l = 0; l < d.blocks.size(); ++l) {
     into.layer(l);
     const Block& block = d.blocks[l];
@@ -198,6 +208,7 @@ uint32_t record_step(Share& c, uint32_t rows, uint32_t reach, const mqb::experts
     const bool moe = block.feed == Feed::Experts, here = c.s.sparse_here(block);
     read_and_write({.mix = t.mix(w, Mix::ReadMixer), .norm = t.norm(w, n.mixer), .raw = at(b.mixer_in), .fp8 = here ? at(b.mixer_fp8) : nullptr},
                    moe ? Streams::Read{.mix = t.mix(w, Mix::ReadExperts), .norm = t.norm(w, n.experts), .raw = at(b.experts_in)} : Streams::Read{});
+    tap(l);
     // the mixer, its update and the feed-forward's own read behind it
     const auto mixer = [&] {
       const void* const part = block.mixer == Mixer::Delta ? t.delta(w, block.mixer_at)
@@ -212,7 +223,7 @@ uint32_t record_step(Share& c, uint32_t rows, uint32_t reach, const mqb::experts
     };
     const void* more = nullptr;
     if (moe) {
-      const bool cpu = host && rows <= mqb::experts::Host::kRows && host->has(c.s.at.rank, block.feed_at);
+      const bool cpu = host && host->has(c.s.at.rank, rows, block.feed_at);
       more = t.experts(w, c.s.experts(), form, cpu ? host->channel(c.s.at.rank, rows, block.feed_at) : mqb::experts::Host::Channel{}, mixer);
     } else {
       mixer();
@@ -223,6 +234,7 @@ uint32_t record_step(Share& c, uint32_t rows, uint32_t reach, const mqb::experts
   into.layer(uint32_t(d.blocks.size()));
   const auto* const last = static_cast<const float*>(c.w.norm.ptr());
   read_and_write({.mix = last + d.hidden, .norm = last, .raw = at(b.mixer_in)}, {});
+  tap(uint32_t(d.blocks.size()));
   if (t.crossings % 2 != 0) throw std::logic_error("mistral5: a step with an odd number of updates leaves its boxes out of turn");
   t.head(at(b.mixer_in), at(b.best), false);
 
@@ -235,6 +247,13 @@ uint32_t record_step(Share& c, uint32_t rows, uint32_t reach, const mqb::experts
     t.streams.copy(c.kernels, t.launch, runs_of(rows, c.s.requests), at(c.state.hidden), at(c.state.hidden), in(b.behind, &BehindWords::held));
   }
   return c.s.sparse_layers() == 0 || stride >= c.s.max_len ? UINT32_MAX : stride;
+}
+
+void record_tap(Share& c, uint32_t rows, const void* from, void* to, l0::CmdList& into) {
+  constexpr uint32_t kLanes = 256;
+  const uint32_t H = c.s.d.hidden, slots = uint32_t(c.s.tap_layers.size());
+  run(c.kernels, Launch{into}, Binding{"drafter_tap_mean_H" + std::to_string(H) + "_HC1", "drafter_tap_mean", kLanes, H / kLanes, rows},
+      from, to, rows, slots * H);
 }
 
 void record_keep(Share& c, uint32_t rows, l0::CmdList& into) {
@@ -259,17 +278,11 @@ void record_keep(Share& c, uint32_t rows, l0::CmdList& into) {
   t.streams.copy(c.kernels, t.launch, runs, at(c.state.hidden), at(c.state.hidden), in(c.step.keep, &KeepRows::held));
 }
 
-void record_draft(Share& c, const DraftRoom& room, uint32_t rows, uint32_t step, void* drafted, l0::CmdList& into) {
+void record_draft_layer(Share& c, const DraftRoom& room, uint32_t rows, uint32_t step, l0::CmdList& into) {
   Walk t(c, into, rows);
   StepBuffers& b = c.step;
   const Mistral5Desc& d = c.s.d;
-  const size_t bytes = size_t(rows) * d.hidden * kBf16;
   auto* const words = static_cast<DraftWords*>(room.words);
-  if (!c.s.draft_here()) {
-    into.wait_event(static_cast<ze_event_handle_t>(drafted));
-    into.copy(at(b.mixer_in), c.landings.at(Crossings::kDraft).in.back(), bytes);
-    return t.head(at(b.mixer_in), room.best, true);
-  }
   const DraftWeights& w = *c.w.draft;
   const NormsAt n = NormsAt::of(d);
   t.fuse(w, &words->id, step == 0 ? at(c.state.hidden) : room.hidden, &words->hidden, true);
@@ -284,12 +297,13 @@ void record_draft(Share& c, const DraftRoom& room, uint32_t rows, uint32_t step,
   t.streams.plain(c.kernels, t.launch, rows,
                   {.start = {at(b.streams), nullptr}, .part = at(b.part), .more = more,
                    .a = {.norm = static_cast<const float*>(w.norms.ptr()) + 2 * size_t(d.hidden), .raw = at(b.mixer_in)}});
-  if (c.s.at.cards > 1) {
-    for (void* to : c.landings.at(Crossings::kDraft).out) into.copy(to, at(b.mixer_in), bytes);
-    into.barrier_signal(static_cast<ze_event_handle_t>(drafted));
-  }
-  t.streams.copy(c.kernels, t.launch, rows, at(b.mixer_in), room.hidden, &words->held);
-  t.head(at(b.mixer_in), room.best, true);
+}
+
+void record_draft_head(Share& c, const DraftRoom& room, uint32_t rows, l0::CmdList& into) {
+  Walk t(c, into, rows);
+  void* const last = at(c.step.mixer_in);
+  if (c.s.draft_here()) t.streams.copy(c.kernels, t.launch, rows, last, room.hidden, &static_cast<DraftWords*>(room.words)->held);
+  t.head(last, room.best, true);
 }
 
 }  // namespace model::mistral5

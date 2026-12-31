@@ -594,9 +594,8 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
       }
       name(t.rings_list);
     }
-    // The next step's first row is known. Not beside a head that drafts on several cards: reads from the drive beside
-    // its crossings had a card read a chunk's flag before the chunk.
-    if (rank() == 0 && !copy_->rows.empty() && !(model().head && cards() > 1))
+    // the next step's first row is known
+    if (rank() == 0 && !copy_->rows.empty() && (!model().head || cards() <= q4_settings(desc_).ngram->ahead_drafter_cards))
       copy_->rows[k.request].stage->ahead(k.pos + k.rows, &k.next, 0);
   }
 }
@@ -629,8 +628,7 @@ void Card::placed(uint32_t r, uint32_t pos, uint32_t pending) {
   if (pos == 0) {
     c.gdn_pend = 0;
     if (rank() == 0 && !copy_->host_experts.empty()) copy_->host_experts[r]->reset();
-    if (experts_) experts_->free(r);   // nobody uses it until its next call: its buffers may hold experts
-    if (units_) units_->left(r);       // and the prompt's scratch, where no other prompt goes on
+    if (experts_) experts_->left(r);
   }
 }
 

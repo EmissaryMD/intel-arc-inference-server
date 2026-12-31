@@ -1,15 +1,18 @@
 #pragma once
 // A tower's checkpoint, read the same way for every tower: its config.json held to what the kernels are built for, the ids
 // its rows stand at in a prompt, and what names it. Its weights are a table of the loader (mqb/loader/line.h).
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "common/json.h"
+#include "mqb/loader/config_check.h"
 #include "mqb/media_tower/media.h"
 
 namespace mqb::media_tower {
@@ -30,6 +33,12 @@ class Config {
   uint32_t width(const char* key, uint32_t absent) const;   // a positive integer, the model's own
   double value(const char* key, double absent) const;
   std::optional<Config> object(const char* key) const;
+  // The kinds its layer_types names for a tower of `layers` layers (mqb/loader/config_check.h).
+  template <class K, size_t N>
+  std::vector<K> layer_kinds(uint32_t layers, const std::array<loader::LayerName<K>, N>& names) const {
+    return loader::layer_kinds(find("layer_types"), name_ + "layer_types", layers, names,
+                               [&](const std::string& what) { throw std::runtime_error(path_ + ": " + what); });
+  }
   const common::json::Value* find(const char* key) const { return at_.find(key); }
   // Refuses `key` for what is wrong with it.
   [[noreturn]] void refuse(const char* key, const std::string& what) const;

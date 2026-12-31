@@ -397,8 +397,8 @@ def expected_tokens(alphas):
     return e
 
 
-def anchors_of(n_prompt: int, n: int):
-    return list(range(n_prompt, n - KMAX + 1))
+def anchors_of(n_prompt: int, n: int, most: int = KMAX):
+    return list(range(n_prompt, n - most + 1))
 
 
 def target_probs(dump, rows, ids):
@@ -628,14 +628,19 @@ def read_target(target: str | None) -> dict:
             c = json.load(f)
     inkling = "loop_config" in (c.get("text_config") or {})
     flash_next = c.get("model_type") == "qwen4_exp"
+    mistral = os.path.isfile(os.path.join(target, "tekken.json"))   # a release in Mistral's own names
     if inkling:
         shared = ref.read_inkling_target(target)
+    elif mistral:
+        names = ["tok_embeddings.weight", "output.weight"]
+        t = ref._read(ref._weight_map(target), names)
+        shared = {"embed": t[names[0]], "lm_head": t[names[1]]}
     else:
         embed, head = ref.read_target_embed_head(target)
         shared = {"embed": embed, "lm_head": head}
     return {"dir": target, "inkling": inkling, "flash_next": flash_next, "shared": shared,
             "drafter": "incoai/Inkling-2-Mini-DFlash2" if inkling else "incoai/Qwen3.8-Flash-Next-DFlash2" if flash_next
-            else "z-lab/Qwen3.8-27B-DFlash2"}
+            else "TensorFold/NemoChonk-Nano-95B-A7B-DFlash2" if mistral else "z-lab/Qwen3.8-27B-DFlash2"}
 
 
 def cmd_run(a) -> None:
@@ -746,7 +751,8 @@ def cmd_run(a) -> None:
 
 def cmd_drafts(a) -> None:
     """The reference drafts at a dump's first anchors (positions n_prompt ..), as text: line 1 the dump's ids (prompt +
-    text), line 2 n_prompt, then per anchor its position and its 7 drafts (the drafter as shipped, the int8 head)."""
+    text), line 2 n_prompt, then per anchor its position and the drafts of its whole block (the drafter as shipped, the
+    int8 head). --hidden: the final norm's rows of the same blocks, fp32 [anchors][1 + drafts][hidden], beside `pos`."""
     _load_deps()
     torch.set_grad_enabled(False)
     t = read_target(a.target)
@@ -763,8 +769,11 @@ def cmd_drafts(a) -> None:
         if not torch.equal(x[:int(ps[-1]) + 1], dump["ids"][:int(ps[-1]) + 1]):
             raise SystemExit(f"{a.dump}: another text than {a.positions_of}")
     else:
-        ps = torch.tensor(anchors_of(n_prompt, dump["n"])[:a.anchors])
-    ids = draft_batch(d, head, x[ps].tolist(), ps, KMAX, ctx, {"a": None})["a"]
+        ps = torch.tensor(anchors_of(n_prompt, dump["n"], d.cfg.max_k)[:a.anchors])
+    ids = draft_batch(d, head, x[ps].tolist(), ps, d.cfg.max_k, ctx, {"a": None})["a"]
+    if a.hidden:
+        from safetensors.torch import save_file
+        save_file({"hidden": forward_blocks(d, x[ps].tolist(), ps, d.cfg.max_k, ctx).contiguous(), "pos": ps}, a.hidden)
     with open(a.out, "w", encoding="utf-8") as out:
         out.write(" ".join(map(str, x.tolist())) + "\n" + str(n_prompt) + "\n")
         for p, row in zip(ps.tolist(), ids.tolist()):
@@ -797,6 +806,7 @@ def main() -> None:
     q.add_argument("--anchors", type=int, default=32)
     q.add_argument("--positions-of", help="another run's F.txt of the same text: the drafts at its positions")
     q.add_argument("--out", required=True)
+    q.add_argument("--hidden", help="a safetensors file for the blocks' final hidden rows")
     s = sub.add_parser("summary")
     s.add_argument("files", nargs="+")
     s.add_argument("--md")

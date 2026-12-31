@@ -23,7 +23,6 @@
 #include "model/inkling2/chunk_units.h"
 #include "model/inkling2/crossings.h"
 #include "model/inkling2/share.h"
-#include "mqb/media_tower/media.h"
 #include "mqb/prefill/call_memory.h"
 #include "mqb/prefill/units.h"
 
@@ -31,9 +30,8 @@ namespace model::inkling2 {
 
 class Units final : public mqb::prefill::PromptUnits {
  public:
-  using Media = std::vector<std::shared_ptr<const mqb::media_tower::Placed>>;
-  // `list`: the card's prompt list. `media`: a request's image rows, or null.
-  Units(Share& share, l0::CmdList& list, const Media& media);
+  // `list`: the card's prompt list.
+  Units(Share& share, l0::CmdList& list);
 
   mqb::prefill::Room room(mqb::prefill::Pass pass) const override;
   static mqb::prefill::Room room_of(const Shape& shape);
@@ -75,10 +73,8 @@ class Units final : public mqb::prefill::PromptUnits {
   };
   // Where a chunk stands.
   struct Walk {
-    const uint32_t* ids = nullptr;
     uint32_t lane = 0;
     std::vector<Rows> prompts{};    // each part's rows of the chunk
-    std::vector<size_t> media{};    // ... and the first of its image rows in the staging
     std::vector<std::byte*> images{};   // ... and where its request's state is kept, for a part with a snapshot point
     uint32_t visit = 0, phase = 0;  // the visit's next part: 0 its attention, 1 its experts, 2 the rest
     bool gathered = false;          // the part's glue has run and its rows crossed
@@ -106,14 +102,9 @@ class Units final : public mqb::prefill::PromptUnits {
   void send(const mqb::prefill::Chunk& chunk, Walk& w, uint32_t point, Crossing x, At& at);
   std::optional<Crossing> record(const mqb::prefill::Chunk& chunk, Walk& w);
   Fiber::Crossing sum_of(const mqb::prefill::Chunk& chunk, const Walk& w, uint32_t point) const;
-  size_t stage_media(const mqb::prefill::Part& part, size_t first);
-  void inject_media(void* x, const mqb::prefill::Part& part, size_t first);
-  template <class F>
-  void media_blocks(const mqb::prefill::Part& part, F&& f) const;
 
   Share& s_;
   l0::CmdList& list_;
-  const Media& media_;
   const mqb::fiber::UbersMeerSums sums_;   // how the parts of a sum cross
   const mqb::prefill::Plan* plan_ = nullptr;   // the call's
   mutable std::vector<Walk> walks_;   // a chunk each
@@ -124,7 +115,6 @@ class Units final : public mqb::prefill::PromptUnits {
   std::vector<State> kept_;           // the last call's snapshot points whose states the images hold
   uint32_t turn_ = 0;                 // the image the next point of a lane takes
   mqb::prefill::Ends<> ends_;                  // where a request's prompt ended in the last call
-  mqb::prefill::HostStage ids_, media_stage_;
   const Into into_{list_};
 };
 

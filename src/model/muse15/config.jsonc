@@ -19,15 +19,24 @@
   },
 
   // The drafter with a checkpoint of its own: what that must say, field by field.
+  // linear_inputs: its release quantises the weights alone, unlike the model's.
   "drafters": [
     { "kind": "dflash2", "hidden": 6656, "heads": [32, 8, 128], "inter": 19968, "taps": [1, 13, 25, 37, 49], "block": 16,
-      "window": 2048, "vocab": 202048, "mask": 201818, "eps": 0.00001,
+      "linear_inputs": null, "window": 2048, "vocab": 202048, "mask": 201818, "eps": 0.00001, "automatic": true,
       // the checkpoints to download, the preferred first
       "repos": ["meta-models/Muse-Glimmer-1.5-30B-INT4-assistant"] }
   ],
 
   "experts": null,
   "ngram": null,
+  // A step's attention has one form at every position.
+  "far_steps": null,
+  // The head is read whole: the plug-in makes no short copy of it.
+  "short_head": null,
+
+  // The activations the linears of a step read. The release trained every linear and the head on int8 codes, a row's under
+  // one scale (qat_quantization_spec.json), so a step multiplies the codes with the 4-bit weights as they lie.
+  "linear_inputs": "int8",
 
   "memory": {
     // The weights' card memory with the driver's compression (true) or without.
@@ -51,7 +60,19 @@
     // first: the same bits. One card: 384 rows take 298 ms against 385, 512 rows 398 against 399.
     "direct_rows": { "1": { "rows": 448, "source": { "basis": "estimate" } },
                      "2": { "rows": 320, "source": { "basis": "estimate" } } },
-    "selection": null, "short_calls": null, "recurrent_call_rows": null, "int8_bf16_rows": null,
+    "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    "delta_blocks": null,
+    "int8_bf16_rows": null,
+
+    // The gate || up product ends in the activation (true), or a launch behind it makes it: the same bits. A prompt's ms
+    // with it and without, lower is better. l0: one card 4,096 ids 1,887 and 1,894, 32,768 ids 17,203 and 17,260; two
+    // cards no gain (4,096 ids 1,022.2 and 1,021.8, 8,192 ids 2,044.8 and 2,043.1). l0_int8: slower, one card 4,096 ids
+    // 1,143 and 1,075, 32,768 ids 11,184 and 10,670; two cards 605 and 585, 5,818 and 5,705.
+    "activation_in_product": { "1": { "l0": true, "l0_int8": false,
+                                      "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-30" } },
+                               "2": { "l0": false, "l0_int8": false,
+                                      "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-30" } } },
+    "sum_in_product": null,
 
     // The post-adds of a chunk (the cards' partial sums added, the post norm, the residual add, the next norm and its
     // activation), each card over its run of the rows.
@@ -82,13 +103,13 @@
     // the prompt's end, and a call has a grid step more than such a chunk.
     "cut": {
       "1": { "width": [{ "rows": 4096 }],
-             "rows": [{ "from": 0, "rows": 4096 }], "joined": true, "runs": 8, "block": 2048, "grid": 64, "stride": 2048,
+             "rows": [{ "from": 0, "rows": 4096 }], "joined": true, "by_position": false, "runs": 8, "block": 2048, "grid": 64, "stride": 2048,
              "l0": { "multiple": 64, "margin": 8 },
              "l0_int8": { "multiple": 64, "whole": 192, "least": 256 },
              "source": { "basis": "estimate" } },
       // even: from 1,024 rows on two halves on the products' 256-row tiles, so that two chunks are in flight.
       "2": { "width": [{ "rows": 4096 }],
-             "rows": [{ "from": 0, "rows": 4096 }], "joined": true, "even": 256, "even_from": 1024, "runs": 16,
+             "rows": [{ "from": 0, "rows": 4096 }], "joined": true, "by_position": false, "even": 256, "even_from": 1024, "runs": 16,
              "block": 2048, "grid": 64, "stride": 2048,
              "l0": { "multiple": 64, "margin": 8 },
              "l0_int8": { "multiple": 64, "whole": 384, "least": 448 },
@@ -99,9 +120,10 @@
   "choices": {
     // The numbers of requests at which the next round's draft is submitted behind a step's verify; null: at none.
     "draft_behind_verify": {
-      // One card: rounds of 2 and 8 requests are 1.4 to 1.8 % shorter; the texts' speed was not compared alone.
+      // One card: rounds of 2 and 8 requests are 1.4 to 1.8 % shorter; the texts' speed was not compared alone. A lone
+      // request's texts are written 0.9 % slower with it.
       "1": { "requests": { "least": 2, "most": 8 }, "source": { "basis": "estimate" } },
-      // Two cards: texts written 2.7 % faster at 2 requests, 2.5 % at 8, 1.3 % at 16.
+      // Two cards: texts written 2.7 % faster at 2 requests, 2.5 % at 8, 1.3 % at 16; at 1 request 1.6 % slower.
       "2": { "requests": { "least": 2, "most": 16 },
              "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-26" } }
     },
@@ -187,5 +209,6 @@
 
   // The presence penalty of a sampled request that names none, against loops, with thinking off and on; `card`: the
   // values are the model card's; false: the model card names none.
-  "sampling": { "presence": { "thinking_off": 0.5, "thinking_on": 0.5, "card": false } }
+  // release: null, the checkpoint's generation_config.json says what ends an answer and what samples one.
+  "sampling": { "release": null, "presence": { "thinking_off": 0.5, "thinking_on": 0.5, "card": false } }
 }

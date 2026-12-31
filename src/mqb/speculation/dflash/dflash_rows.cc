@@ -64,8 +64,10 @@ void fill_seqs_table(uint32_t* t, uint32_t M, uint32_t slots, std::span<const Se
   for (const SeqsBlock& b : blocks) {
     require(b.k + 1 == b.rows, "block " + std::to_string(b.z) + ": K " + std::to_string(b.k) + " in " +
                                    std::to_string(b.rows) + " rows");
-    // the DPAS attention part reads a block from the 8-row block that holds its first row (drafter/attn_dpas.cl RB)
-    require(b.row0 / kernels::drafter::kM == (b.row0 + b.rows - 1) / kernels::drafter::kM,
+    // the DPAS attention part reads a block from the 8-row block that holds its first row (drafter/attn_dpas.cl RB); a
+    // deeper block starts at one
+    require(b.rows > kernels::drafter::kM ? b.row0 % kernels::drafter::kM == 0
+                                          : b.row0 / kernels::drafter::kM == (b.row0 + b.rows - 1) / kernels::drafter::kM,
             "block " + std::to_string(b.z) + "'s rows " + std::to_string(b.row0) + " + " + std::to_string(b.rows) +
                 " cross an 8-row edge");
     uint32_t* f = t + M + 8 * b.z;

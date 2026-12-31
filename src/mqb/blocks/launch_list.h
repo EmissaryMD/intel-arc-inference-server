@@ -24,7 +24,6 @@ struct ListRecorder final : Recorder {
   void copy(void* dst, const void* src, size_t bytes) override { list.copy(dst, src, bytes); }
   void signal(ze_event_handle_t e) override { list.barrier_signal(e); }
   void wait(ze_event_handle_t e) override { list.wait_event(e); }
-  void reset(ze_event_handle_t e) override { list.reset_event(e); }
 };
 
 }  // namespace mqb::blocks

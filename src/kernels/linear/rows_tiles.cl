@@ -1,12 +1,14 @@
 // linear/rows_tiles.cl - a linear over any number of rows in one binary: out[m][n] = sum_k x[m][k] w[n][k], fp32, from bf16
-// rows and a weight in tiles of 16 outputs, whose values are exact in bf16 in every form:
+// rows and a weight in tiles of 16 outputs, whose values are exact in bf16 in forms 0 to 2:
 //   FORM 0   bf16 tiles [N / 16][K / 8][8 k][16 n]
 //   FORM 1   MXFP8 tiles [N / 16][K / 64] (experts/fp4.h, WFMT 2)
 //   FORM 2   int8 tiles [N / 16][K / 16][16 k][16 n] and a scale an output, which the sum is multiplied by (`scales`)
+//   FORM 3   int4 tiles [N / 16][K / 64] of 136 words: codes [8][16 n], eight inputs a word from the low bits up, stored as
+//            code + 8, then the group's f16 scales [16 n]; a weight is code x scale, rounded once to bf16
 //
 //   linear_rows_tiles(w, x, out, rows, K, N, scales, pitch)   grid (N / 16, ceil(rows / 8)), a work-group of 8 sub-groups
 //     a row of x is `pitch` values behind the one before, K or more
-//   linear_rows_unpack(w, to, n0, n, K)               grid (n / 16, K / 16): outputs [n0, n0 + n) as bf16 [K][n]   (FORM 0, 1)
+//   linear_rows_unpack(w, to, n0, n, K)               grid (n / 16, K / 16): outputs [n0, n0 + n) as bf16 [K][n]   (not FORM 2)
 //
 // A work-group reads one tile once for its eight rows: each sub-group an eighth of the inputs, on the matrix engine, and
 // the eight sums are added pairwise. A row's bits do not depend on its place or on the rows beside it. K: a multiple of 64.
@@ -54,6 +56,24 @@ inline int8 weights(const __global uchar* restrict tile, uint b, uint lane) {
 }
 #define TILE_T uchar
 #define TILE_WORDS(K) ((size_t)(K) * 16)
+#elif FORM == 3
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#define TILE_U32 136
+inline int8 weights(const __global uint* restrict tile, uint b, uint lane) {
+  const __global uint* t = tile + (b / 4) * TILE_U32;
+  const float scale = (float)as_half(intel_sub_group_block_read_us((const __global ushort*)(t + 128)));
+  const uint2 codes = intel_sub_group_block_read2(t + (b % 4) * 32) ^ 0x88888888u;   // two's complement
+  uint w[8];
+#pragma unroll
+  for (uint j = 0; j < 8; ++j) {
+    const uint two = codes[j / 4] >> (8 * (j % 4));
+    const float even = (float)((int)(two << 28) >> 28), odd = (float)((int)(two << 24) >> 28);
+    w[j] = (uint)rne_bf16(even * scale) | (uint)rne_bf16(odd * scale) << 16;
+  }
+  return (int8)(as_int(w[0]), as_int(w[1]), as_int(w[2]), as_int(w[3]), as_int(w[4]), as_int(w[5]), as_int(w[6]), as_int(w[7]));
+}
+#define TILE_T uint
+#define TILE_WORDS(K) ((size_t)((K) / 64) * TILE_U32)
 #else
 inline int8 weights(const __global ushort* restrict tile, uint b, uint lane) {
   const ushort8 lo = intel_sub_group_block_read_us8(tile + b * 256), hi = intel_sub_group_block_read_us8(tile + b * 256 + 128);

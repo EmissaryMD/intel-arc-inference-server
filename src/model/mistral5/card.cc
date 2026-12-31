@@ -23,7 +23,7 @@ static std::string top_binary(uint32_t vocab) {
 
 Card::Card(l0::Context& ctx, std::shared_ptr<Common> common, const CardSeat& seat)
     : common_(std::move(common)), events_(seat.events.begin(), seat.events.end()),
-      table_(mqb::blocks::row_lists(common_->model.dims.requests, common_->model.dims.trees)),
+      table_(mqb::blocks::row_lists(common_->model.dims.requests, common_->model.dims.trees, common_->model.dims.step_rows)),
       c_(ctx, common_->model.of(seat.rank), model::most_rows(table_)),
       pages_host_(ctx, l0::MemKind::Host, size_t(c_.s.requests) * c_.s.table_pages() * kU32),
       words_(ctx, at(c_.step.words), sizeof(mqb::blocks::StepWords)), keep_(ctx, at(c_.step.keep), sizeof(KeepRows)),
@@ -37,8 +37,6 @@ Card::Card(l0::Context& ctx, std::shared_ptr<Common> common, const CardSeat& sea
       c_.landings.back().*end = ends_.back();
     }
   }
-  if (s.at.cards > 1 && c_.landings.size() != Crossings::ask(s.d, c_.rows, s.requests, s.draft, s.at.cards).landings.size())
-    throw std::logic_error("mistral5: a card among several without its landings");
   if (c_.step.behind) behind_.emplace(ctx, at(c_.step.behind), sizeof(mqb::blocks::BehindWords));
 
   to_load_.emplace(table_of(c_.w, s.d, s.draft, common_->settled.tier.at(s.at.rank), {s.at.rank, s.at.cards}, common_->model.checkpoint));
@@ -50,6 +48,10 @@ Card::Card(l0::Context& ctx, std::shared_ptr<Common> common, const CardSeat& sea
   if (scratch > c_.step.expert_parts->size()) throw std::logic_error("mistral5: the experts' parts hold no best ids of a step's rows");
   top_ = std::make_unique<mqb::blocks::TopLogits>(ctx, top_binary(s.vocab()), s.vocab());
   top_->warm(c_.now, at(c_.step.logits), at(c_.step.expert_parts), scratch);
+  if (c_.taps && s.trees && (paths_ = mqb::blocks::PathMover::make(ctx))) {
+    c_.taps.moved_by(*paths_);
+    (void)paths_->tables();
+  }
 }
 
 Card::~Card() = default;
@@ -57,7 +59,7 @@ Card::~Card() = default;
 void Card::make_pool() {
   const Dims& s = c_.s;
   const Settled& to = common_->settled;
-  pool_.emplace(c_.ctx, common_->model.pool_pages, to.segment, to.borrow);
+  pool_.emplace(c_.ctx, common_->model.pool_pages, to.pool.segment, to.pool.borrow, s.tap_kept);
   const auto tensors = [&](const TokenAttention& a, bool here) {
     PoolRows& r = c_.pool.emplace_back();
     const auto make = [&](std::unique_ptr<l0::Mem>& m, size_t row) {
@@ -112,7 +114,7 @@ void Card::loaded(const void* embed) {
 
 void Card::with_host() {
   for (ListRow& l : table_)
-    if ((l.role == ListRole::Step || l.role == ListRole::Tree) && l.rows <= mqb::experts::Host::kRows) l.variants = 2;
+    if ((l.role == ListRole::Step || l.role == ListRole::Tree) && mqb::experts::host_takes(l.rows)) l.variants = 2;
 }
 
 // --- the lists -------------------------------------------------------------------------------------------------------
@@ -120,7 +122,12 @@ void Card::with_host() {
 std::vector<ListWords> Card::words(const ListKey& key) {
   const ListRow& l = table_.at(key.list);
   if (l.role == ListRole::Best) return {};   // its launches bring the ids to the host
-  if (l.role == ListRole::Keep) return {keep_.range()};
+  if (l.role == ListRole::Keep) {
+    std::vector<ListWords> w{keep_.range()};
+    if (paths_)
+      if (const mqb::blocks::RowMover::Tables t = paths_->tables(); t.bytes != 0) w.push_back({t.card, t.host, t.bytes});
+    return w;
+  }
   std::vector<ListWords> w{words_.range(), {best_.card, best_.host.ptr(), size_t(l.rows) * 16}};
   if (behind_) w.push_back(behind_->range());
   return w;
@@ -129,7 +136,10 @@ std::vector<ListWords> Card::words(const ListKey& key) {
 uint32_t Card::record(const ListKey& key, uint32_t reach, l0::CmdList& into) {
   const ListRow& l = table_.at(key.list);
   if (l.role == ListRole::Best) top_->record(into, at(c_.step.logits), l.rows, at(c_.step.expert_parts), top_host_.ptr());
-  else if (l.role == ListRole::Keep) record_keep(c_, l.rows, into);
+  else if (l.role == ListRole::Keep) {
+    record_keep(c_, l.rows, into);
+    if (paths_) paths_->record(into);
+  }
   else return record_step(c_, l.rows, reach, key.variant ? common_->host.get() : nullptr, into);
   return UINT32_MAX;
 }
@@ -186,12 +196,14 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
     if (std::exchange(kept_of_, steps_) != steps_) to = KeepRows{};
     mqb::blocks::keep_words(to.keep, s.at, k);
     to.held[s.at] = mqb::blocks::held_row(k, c_.s.requests);
+    if (paths_) paths_->keep(steps_, {.request = k.request, .row0 = k.row0}, k.rows != 0 ? k.path : std::span<const uint8_t>{});
     if (k.rows == 0 || k.had == 1) continue;   // the step kept its one row itself
     const uint32_t rows = table_[s.list].rows;
     const auto list = std::ranges::find_if(table_, [&](const ListRow& l) { return l.role == ListRole::Keep && l.rows == rows; });
     const ListKey key{.list = uint32_t(list - table_.begin())};
     if (!std::ranges::contains(run, key)) run.push_back(key);
   }
+  if (paths_) (void)paths_->stage();   // the list runs for the states whether a row moves or not
 }
 
 // --- a chat ----------------------------------------------------------------------------------------------------------
@@ -204,22 +216,15 @@ void Card::state_pieces(uint32_t request, uint32_t pos, bool, bool snapshot, std
   for (const mqb::speculation::CardRows& t : c_.state_rows()) at = c_.state_piece(t, request, at, out);
 }
 
-void Card::kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load, std::vector<CopyPiece>& out) {
-  mqb::speculation::kv_pieces(c_.s.at, c_.paged(), begin, end, pages, load, out);
+std::vector<mqb::speculation::CardRows> Card::kv_tensors() const {
+  const std::span<const mqb::speculation::CardRows> t = pool_->tensors();
+  return {t.begin(), t.end()};
 }
 
-void Card::page_pieces(uint32_t page, uint32_t rows, std::vector<CopyPiece>& out) {
-  if (rows != 0) mqb::speculation::page_pieces(c_.s.at, c_.paged(), page, rows, out);
+// "MISTRAL5", and the form of the image: the delta net's heads lie card after card, a drafter's rows behind the model's.
+uint64_t Card::kv_key() const {
+  return 0x4D495354'52000000ull | uint64_t(c_.s.at.cards) << 8 | uint64_t(c_.s.tap_kept != 0) << 1 | uint64_t(c_.s.draft);
 }
-
-size_t Card::kv_row_bytes() const {
-  size_t n = 0;
-  for (const mqb::speculation::CardRows& t : c_.paged()) n += t.row_bytes;
-  return n;
-}
-
-// "MISTRAL5", and the form of the image: the delta net's heads lie card after card.
-uint64_t Card::kv_key() const { return 0x4D495354'52000000ull | uint64_t(c_.s.at.cards) << 8 | uint64_t(c_.s.draft); }
 
 uint32_t Card::lend_pages(uint32_t pages) {
   return pool_->lend(pages, [&](uint32_t segment) { experts_->unlend_segment(segment); }, c_.now);
@@ -252,9 +257,9 @@ FamilyCard::Memory Card::memory() const {
   m.kv = pool_->bytes() + c_.pages->size();
   m.state = gs::bytes(state_sizes(c_.s, c_.rows)) + gs::bytes(StepSizes::of(c_.s, c_.rows));
   if (c_.s.draft) m.state += DraftHead::bytes(c_.s);
-  m.scratch = Prompt::bytes(c_.s);
+  m.scratch = Prompt::bytes(c_.s) + c_.taps.bytes();
   m.host = common_->settled.tier[c_.s.at.rank].host_bytes([&](uint32_t) { return mqb::blocks::LatentExperts().bytes(c_.s.experts()).both(); });
-  if (c_.s.at.rank == 0) m.later = std::tuple_size_v<decltype(Images::set)> * kImages * state_bytes();   // one memory for the cards
+  if (c_.s.at.rank == 0) m.later = state_images(state_bytes()).most();   // one memory for the cards
   return m;
 }
 

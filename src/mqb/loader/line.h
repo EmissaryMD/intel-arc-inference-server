@@ -54,6 +54,9 @@ struct Way {
   uint32_t bits = 4;                       // Gptq: 3, 4 or 8
   std::string_view dtype = "BF16";         // Plain: the tensor's type
   common::ExpertFpFormat fp = common::ExpertFpFormat::Nvfp4;   // FpTiles: which
+  // Gptq: whoever multiplies by the weight turns the rows first as the checkpoint says (Slot::hadamard): one that says
+  // nothing is refused. A way without it refuses a checkpoint that asks for it.
+  bool hadamard = false;
 };
 inline std::string_view fp_name(common::ExpertFpFormat fp) {
   return fp == common::ExpertFpFormat::Nvfp4 ? "NVFP4" : fp == common::ExpertFpFormat::Mxfp8 ? "MXFP8" : "MXFP4";
@@ -101,6 +104,7 @@ struct Slot {
   std::array<Plane, 3> plane;
   Way way{};
   uint32_t K = 0, N = 0;
+  uint32_t hadamard = 0;   // the weight is stored for rows turned in blocks of so many inputs (input_hadamard); 0: as they are
   Place place = Place::Card;
   bool filled = false;   // its bytes are there, another copy's in host memory: a load leaves them
 

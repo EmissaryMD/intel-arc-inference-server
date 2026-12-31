@@ -108,6 +108,17 @@ int main() {
   using V = std::vector<Rows>;
   using Kind = S::Kind;
 
+  // 0. The card of a layer that lies whole on one, and the other of a pair.
+  static_assert(S::drafter_card(1) == 0 && S::drafter_card(2) == 1 && S::drafter_card(4) == 3);
+  for (uint32_t cards = 1; cards <= 4; ++cards)
+    for (uint32_t n = 0; n < 9; ++n) CHECK(S::layer_card(n, cards) < cards && S::layer_card(n + cards, cards) == S::layer_card(n, cards));
+  CHECK(S::other(0, 2) == 1 && S::other(1, 2) == 0);
+  for (const uint32_t cards : {1u, 3u, 4u}) {
+    bool refused = false;
+    try { (void)S::other(0, cards); } catch (const std::logic_error&) { refused = true; }
+    CHECK(refused);
+  }
+
   // 1. The cuts on two cards.
   {
     const S::Rule halves{.min_rows = 64, .step = 8};

@@ -31,7 +31,7 @@ target_include_directories(b70_flash_next_cpu_expert PUBLIC ${CMAKE_SOURCE_DIR}/
 target_link_libraries(b70_flash_next_cpu_expert PUBLIC b70_mqb_experts_cpu)
 add_library(b70_qwen4_lists STATIC lists.cc)
 target_include_directories(b70_qwen4_lists PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70_qwen4_lists PUBLIC b70_model b70_qwen4exp_plan)
+target_link_libraries(b70_qwen4_lists PUBLIC b70_model b70_mqb_lists b70_qwen4exp_plan)
 add_library(b70_qwen4_family STATIC family.cc plan.cc copy.cc card.cc record.cc state.cc load_check.cc
             units.cc taps.cc ../flash_next/prompt_rows.cc)
 target_include_directories(b70_qwen4_family PUBLIC ${CMAKE_SOURCE_DIR}/src)

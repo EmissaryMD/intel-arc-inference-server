@@ -1,6 +1,7 @@
 // delta/product.cl - a gated delta net whose token is UPS key-value updates: S x decay, then for each update
 // S += beta (v - S k) k', then the query reads S. H heads of a [VD][KD] state each, fp32. One arithmetic for a step's rows,
-// several requests' rows, a draft tree's and a prompt's chunk: the rows are walked one after the other.
+// several requests' rows, a draft tree's and a prompt's chunk: the rows are walked one after the other. A model whose settings
+// say so walks a prompt's chunk in blocks instead (product_blocks.cl), between the same launches.
 //
 //   delta_product_rows(...)   grid (H, rows): the causal convolution of four rows, SiLU, q and k to length 1, the gates
 //   delta_product_scan(...)   grid (H, runs): the rows of each run through the state

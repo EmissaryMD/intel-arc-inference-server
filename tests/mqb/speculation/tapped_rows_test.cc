@@ -26,7 +26,7 @@ using mqb::prefill::Room;
 using mqb::speculation::TappedPrompts;
 using mqb::speculation::TappedSteps;
 using mqb::speculation::TapRows;
-constexpr uint32_t kWindow = 2048, kLen = 1u << 20;
+constexpr uint32_t kWindow = 2048, kLen = 1u << 20, kAll = UINT32_MAX;   // kAll: a layer reads the whole context
 
 struct Model {
   const char* name;
@@ -34,6 +34,7 @@ struct Model {
   std::vector<uint32_t> widths;                       // the prompt scratch's rows
   Room (*room)(uint32_t rows, uint32_t requests, uint32_t lanes);
   bool every_row = false;
+  uint32_t window = kWindow;
 };
 const std::vector<Model> kModels{
     {"Muse Glimmer 1.5", model::kMuse15, {4096}, [](uint32_t rows, uint32_t n, uint32_t) {
@@ -52,6 +53,9 @@ const std::vector<Model> kModels{
     {"Inkling 2 Mini", model::kInkling2, {4096, 16384}, [](uint32_t rows, uint32_t n, uint32_t lanes) {
        return Room{.rows = rows, .requests = n, .image = true, .image_tail = 0, .images = std::max(lanes, 2u)};
      }, true},
+    {"Mistral 5 Nano", model::kMistral5, {2048, 4096}, [](uint32_t rows, uint32_t n, uint32_t) {
+       return Room{.rows = rows, .requests = n, .image = true, .images = 4};
+     }, false, kAll},
 };
 
 // A call of `runs` requests with up to three snapshot points each.
@@ -118,12 +122,12 @@ int main() {
   std::mt19937 rng(7);
   size_t calls = 0;
   for (const Model& m : kModels)
-    for (const uint32_t cards : {1u, 2u})
+    for (const uint32_t cards : m.settings.cards())
       for (const Pass pass : {Pass::L0, Pass::L0Int8})
         for (const uint32_t rows : m.widths)
           for (uint32_t requests = 1; requests <= 8 * cards; requests *= 2) {
             const mqb::prefill::Cut cut = mqb::prefill::cut_of(m.settings, cards, pass, false);
-            const TappedPrompts::Facts f{.rows = {.slots = 5, .hidden = 64}, .window = kWindow, .cut = cut,
+            const TappedPrompts::Facts f{.rows = {.slots = 5, .hidden = 64}, .window = m.window, .cut = cut,
                                          .room = m.room(rows, requests, cut.lanes), .past = 255, .every_row = m.every_row};
             const uint32_t most = TappedPrompts::most_rows(f), memories = TappedPrompts::memories(f);
             CHECK_EQ(TappedPrompts::bytes(f), size_t(memories) * (size_t(most) + 255) * 5 * 128);

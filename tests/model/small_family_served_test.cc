@@ -5,12 +5,14 @@
 //   - prompts of many lengths, their answers with and without drafts, one after the other and all together
 //   - a stop string, an EOS, a length of 0 and of 1, a client that hangs up in its prompt and in its answer
 //   - ids the server writes itself, in the answer and before its first id
-//   - a next turn from the prefix cache, the same prompt again, a prompt that shares another's start, --prefix-split-last
+//   - a next turn from the prefix cache, the same prompt again, a prompt that shares another's start, one that goes on behind
+//     a page stored by a chat that ended there, --prefix-split-last
 //   - a turn restored from host memory beside answers: a short restore is waited for, a long one is not
 //   - a request that samples: the same ids alone and beside others, with drafts and without; over many of them each id
 //     comes as often as its whole row gives it
 //   - a failed call: the requests it took are computed again, and what they sent stands
 //   - a pool too small for every answer: the newest pauses and goes on, in its answer or in its prompt
+//   - requests on both sides of a position from which the family's rows have another form, in one step
 //   - the start's calls (MqbServed::warm) before all of it: the copy behind them is a fresh one
 //   - of three prompts read in one call beside four answers, one makes the call fail, before it touches a request or
 //     half way: it alone ends with an error
@@ -182,6 +184,20 @@ void cached(Server& s) {
   s.right(*c, p, 20);
   CHECK(a->fin.cached_tokens > p.size() && c->fin.cached_tokens > p.size() / 2);
   CHECK_EQ(b->fin.cached_tokens, mqb::mnemosyne::kKvPage);
+  // A chat ends where a stored page ends, and another goes on with the same ids; once no card holds either, a third comes from
+  // the store to a point behind that page. The rows that need the next id are its own there too (the family's kernels look).
+  std::vector<uint32_t> further = prompt_of(mqb::mnemosyne::kKvPage + 90, 13);
+  s.ask({further.begin(), further.begin() + mqb::mnemosyne::kKvPage}, 1);
+  s.run();
+  s.ask(further, 1);
+  s.run();
+  for (uint32_t i = 0; i < s.places->slots(); ++i) s.ask(prompt_of(40, 100 + i), 2);
+  s.run();
+  further.insert(further.end(), {3, 1, 2});
+  const auto third = s.ask(further, 20);
+  s.run();
+  s.right(*third, further, 20);
+  CHECK(third->fin.cached_tokens > mqb::mnemosyne::kKvPage);
   // --prefix-split-last: the prompt's last id goes in with the first step
   const std::vector<uint32_t> split = prompt_of(77, 12);
   for (uint32_t i = 0; i < 2; ++i) {
@@ -652,6 +668,27 @@ void grown_or_paused(std::span<l0::Context* const> all, uint32_t cards, bool len
   s.right(*b, q, n);
 }
 
+// Requests on both sides of the position from which a row has another form, their drafts and trees reaching over it, and one that
+// begins there: a step holds both, the cards refuse a run that stands on both sides or a near one behind a far one, and every
+// request writes the ids it writes alone.
+void near_and_far(std::span<l0::Context* const> all, uint32_t cards) {
+  constexpr uint32_t kFar = 300;
+  for (const bool trees : {false, true}) {
+    Server s(all, cards, 8, {.trees = trees, .far = kFar});
+    std::vector<std::vector<uint32_t>> p;
+    std::vector<std::shared_ptr<Asked>> a;
+    for (const uint32_t n : {500u, 230u, kFar, 180u, kFar - 1, 260u, 700u, 40u}) {
+      p.push_back(prompt_of(n, 20 + uint32_t(p.size())));
+      a.push_back(s.ask(p.back(), 150));
+    }
+    s.run();
+    for (size_t r = 0; r < p.size(); ++r) s.right(*a[r], p[r], 150);
+    const auto one = s.ask(p[1], 150);   // alone it passes the same point
+    s.run();
+    CHECK(one->out == a[1]->out);
+  }
+}
+
 // The store of a server that says where each grant's prompt starts and how far the last one was read. `full`: it has no room
 // for the rows of a request that pauses.
 struct Starts final : mqb::mnemosyne::PrefixSlots {
@@ -849,6 +886,7 @@ int main() {
     for (const uint32_t answers : {1u, 2u})
       for (const bool tight : {false, true}) newest_reads(all, cards, answers, tight);
   for (const uint32_t cards : {1u, 2u}) grown_to_the_cap(all, cards);
+  for (const uint32_t cards : {1u, 2u, 4u}) near_and_far(all, cards);
   std::printf("small_family_served_test: OK\n");
   return 0;
 }

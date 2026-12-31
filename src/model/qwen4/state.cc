@@ -43,48 +43,40 @@ void Card::state_pieces(uint32_t r, uint32_t pos, bool load, bool snapshot, std:
 
 // The pool's tensors in the image's order: every sparse layer's K and V, their scales, its index keys, then the MTP head's
 // the same way. A card's K and V are its heads' rows; an index key stands for idx_compress positions and is the same on
-// every card; the head's lie whole on the card that has it, and its next call rewrites the last.
+// every card; the head's lie whole on the card that has it (the others name them without a base), one row
+// behind: a row needs the next id.
 std::vector<mqb::speculation::CardRows> Card::kv_tensors() const {
+  using mqb::speculation::LayerRows;
   using Holds = mqb::speculation::CardRows::Holds;
-  std::vector<mqb::speculation::CardRows> out;
-  const auto add = [&](void* at, size_t row, Holds holds, uint32_t positions = 1) {
-    out.push_back({.base = static_cast<uint8_t*>(at), .row_bytes = row, .holds = holds, .positions = positions,
-                   .rewritten = holds == Holds::Alone});
-  };
+  const size_t rows = pool_->rows;
   const uint32_t block = desc_.idx_compress;
-  const auto each = [&](auto&& layer) {
-    for (uint32_t l = 0; l < desc_.layers; ++l)
-      if (desc_.is_qsa(l)) layer(l);
+  // a tensor this card has not keeps a line of memory: its rows are the other card's
+  const auto base = [&](const l0::Mem& mem, Holds holds, size_t at) {
+    return holds == Holds::Alone && !has_head() ? nullptr : mem.as<uint8_t>() + at;
   };
-  const size_t row = qwen4::kv_row_bytes(desc_), scale = kv_scale_row_bytes(desc_);
-  each([&](uint32_t l) {
-    add(pool_->k_layer(l), row, Holds::PageShare);
-    add(pool_->v_layer(l), row, Holds::PageShare);
-  });
-  if (scale)
-    each([&](uint32_t l) {
-      add(pool_->k_scale_layer(l), scale, Holds::PageShare);
-      add(pool_->v_scale_layer(l), scale, Holds::PageShare);
-    });
-  each([&](uint32_t l) { add(pool_->idx_keys_layer(l), idx_key_slot_bytes(desc_), Holds::Whole, block); });
-  if (!has_head()) return out;
-  add(pool_->mtp_k(), qwen4::kv_row_bytes(one()), Holds::Alone);
-  add(pool_->mtp_v(), qwen4::kv_row_bytes(one()), Holds::Alone);
-  if (scale) {
-    add(pool_->mtp_k_scale(), kv_scale_row_bytes(one()), Holds::Alone);
-    add(pool_->mtp_v_scale(), kv_scale_row_bytes(one()), Holds::Alone);
-  }
-  add(pool_->mtp_idx_keys.ptr(), idx_key_slot_bytes(one()), Holds::Alone, block);
-  return out;
-}
-
-void Card::kv_pieces(uint32_t begin, uint32_t end, std::span<const uint32_t> pages, bool load,
-                     std::vector<CopyPiece>& out) {
-  mqb::speculation::kv_pieces({rank(), cards()}, kv_tensors(), begin, end, pages, load, out);
-}
-
-void Card::page_pieces(uint32_t page, uint32_t rows, std::vector<CopyPiece>& out) {
-  if (rows != 0) mqb::speculation::page_pieces({rank(), cards()}, kv_tensors(), page, rows, out);
+  // a layer's K rows, then its V rows
+  const auto pair = [&](const l0::Mem& mem, size_t row, uint32_t layers, Holds holds) {
+    const auto of = [&](size_t at) -> LayerRows {
+      return {.first = {.base = base(mem, holds, at), .row_bytes = row, .offset = at, .holds = holds,
+                        .behind = holds == Holds::Alone},
+              .layers = layers, .apart = 2 * rows * row};
+    };
+    return std::vector<LayerRows>{of(0), of(rows * row)};
+  };
+  const auto keys = [&](const l0::Mem& mem, size_t row, uint32_t layers, Holds holds) {
+    return std::vector<LayerRows>{{.first = {.base = base(mem, holds, 0), .row_bytes = row, .holds = holds, .positions = block,
+                                             .behind = holds == Holds::Alone},
+                                   .layers = layers, .apart = rows / block * row}};
+  };
+  const uint32_t layers = desc_.qsa_before(desc_.layers), head = model().head ? 1 : 0;
+  const model::Qwen4ExpDesc& of_head = one();   // its rows lie whole on their card
+  return mqb::speculation::layer_tensors(
+      {pair(pool_->kv, qwen4::kv_row_bytes(desc_), layers, Holds::PageShare),
+       pair(pool_->kv_scale, kv_scale_row_bytes(desc_), layers, Holds::PageShare),
+       keys(pool_->idx_keys, idx_key_slot_bytes(desc_), layers, Holds::Whole),
+       pair(pool_->mtp_kv, qwen4::kv_row_bytes(of_head), head, Holds::Alone),
+       pair(pool_->mtp_kv_scale, kv_scale_row_bytes(of_head), head, Holds::Alone),
+       keys(pool_->mtp_idx_keys, idx_key_slot_bytes(of_head), head, Holds::Alone)});
 }
 
 void Card::saved(uint32_t, uint32_t pos, std::span<uint8_t> image) {
@@ -109,10 +101,6 @@ void Card::restored(uint32_t r, uint32_t pos, std::span<const uint8_t> image) {
 }
 
 size_t Card::state_bytes() const { return state_snapshot_bytes(one(), model().head); }
-size_t Card::kv_row_bytes() const {
-  const uint32_t block = one().idx_compress;   // keys are kept a block of positions
-  return kv_snapshot_bytes(one(), 0, block, model().head) / block;
-}
 uint64_t Card::kv_key() const {
   // the rows' form, the head's rows among them, and the cards: a run's bytes lie card after card
   return uint64_t(1) | uint64_t(one().kv8) << 1 | uint64_t(model().head) << 2 | uint64_t(cards()) << 8;
@@ -141,7 +129,7 @@ FamilyCard::Memory Card::memory() const {
   if (units_ && units_->int8_mixers()) m.int8.push_back(kInt8Mixers);
   if (p.hc_up_i8) m.int8.push_back(kInt8Residuals);
   if (kernels::experts::pf_moe_i8(one())) m.int8.push_back(kInt8Experts);
-  if (rank() == 0) m.later = copy_->images.size() * kImages * state_bytes();   // one memory for the cards
+  if (rank() == 0) m.later = state_images(state_bytes()).most();   // one memory for the cards
   return m;
 }
 

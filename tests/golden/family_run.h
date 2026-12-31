@@ -72,7 +72,7 @@ inline void same(const char* what, const Ids& a, const Ids& b) {
 struct Args {
   std::vector<std::string> files;   // what is no option, in order: the snapshot first
   uint32_t cards = 1, requests = 0, most = 0, chunk = 0;
-  bool int8_kv = false, int8_pass = false, free = false, trees = false;
+  bool int8_kv = false, int8_pass = false, free = false, by_default = false, trees = false;
   std::string draft;
   std::vector<std::pair<std::string, std::string>> options;
 
@@ -92,6 +92,7 @@ struct Args {
       else if (a == "--int8-kv") int8_kv = true;
       else if (a == "--int8-pass") int8_pass = true;
       else if (a == "--free") free = true;
+      else if (a == "--default") by_default = true;   // the lists a copy has without --deterministic, held as exactly
       else if (a == "--trees") trees = true;
       else if (a == "--draft") draft = value();
       else if (a == "--option") {
@@ -137,8 +138,8 @@ inline std::vector<model::CopyAsk::Option> options_of(const Args& a) {   // they
   return out;
 }
 
-inline model::PromptPass pass_of(const Args& a) {
-  return a.int8_pass ? model::PromptPass::L0Int8 : model::PromptPass::L0;
+inline mqb::prefill::Pass pass_of(const Args& a) {
+  return a.int8_pass ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0;
 }
 
 class Run {
@@ -163,7 +164,7 @@ class Run {
             .media = media,
             .options = options_};
     CHECK(each <= ask_.max_len);
-    ask_.deterministic = !a.free;
+    ask_.deterministic = !a.free && !a.by_default;
     drafter_.into(ask_);
 
     if (on.empty()) cards_ = mqb::serve::open_cards(a.cards);

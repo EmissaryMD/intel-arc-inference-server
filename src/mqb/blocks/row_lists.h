@@ -18,7 +18,7 @@ namespace mqb::blocks {
 inline constexpr uint32_t kListRows = 64, kRunRows = draft_tree::kMostRows;
 
 // The copy's lists; the first is the plain step.
-std::vector<model::ListRow> row_lists(uint32_t requests, bool trees);
+std::vector<model::ListRow> row_lists(uint32_t requests, bool trees, uint32_t step_rows = UINT32_MAX);
 // The runs a list of `rows` rows has launches for.
 constexpr uint32_t runs_of(uint32_t rows, uint32_t requests) { return rows < requests ? rows : requests; }
 
@@ -31,6 +31,20 @@ struct RunWords {
   uint32_t row0 = 0, rows = 0, request = 0, write = 0;
 };
 static_assert(sizeof(RunWords) == 16);
+
+// A block of a prompt run's rows that go through a delta net's state together: `run`, the place of its run in the table of runs.
+struct BlockWords {
+  uint32_t row0 = 0, rows = 0, request = 0, run = 0;
+  bool operator==(const BlockWords&) const = default;
+};
+static_assert(sizeof(BlockWords) == 16);
+// A run's part of the table of blocks: the first, and how many.
+using BlockSpan = std::array<uint32_t, 2>;
+// Appends the blocks of `run`, which stands at place `at` and whose first row has position `pos`: each ends at the next multiple
+// of `every` by position, the last one with the run. So a row's block is the same wherever a run is cut on such a multiple.
+BlockSpan run_blocks(std::vector<BlockWords>& to, const RunWords& run, uint32_t at, uint32_t pos, uint32_t every);
+// The most blocks of `rows` rows in `runs` runs: each may begin and end with a short one.
+constexpr size_t blocks_most(size_t rows, size_t runs, uint32_t every) { return rows / every + 2 * runs; }
 
 // What a step's lists read. A run of one row is kept by the step itself: it writes the request's state (`runs`) and the rows
 // its next one reads (`alone`); a longer one leaves both to the Keep list.

@@ -25,6 +25,7 @@
 #include "check.h"
 #include "mqb/chat/dialects/qwen_xml.h"
 #include "server/anthropic.h"
+#include "server/comes.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -63,15 +64,14 @@ struct Fixture {
   // GET /v1/status until it shows `running` and `waiting` (requests sent from other threads have arrived)
   void wait_status(int running, int waiting) {
     auto c = client();
-    for (int i = 0; i < 1000; ++i) {
+    const bool there = comes([&] {
       const auto r = c.Get("/v1/status");
       CHECK(r);
       const json j = json::parse(r->body);
       CHECK_EQ(j.at("start").at("model").get<std::string>(), std::string("mock"));
-      if (j.at("running") == running && j.at("waiting") == waiting) return;
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    CHECK(false);
+      return j.at("running") == running && j.at("waiting") == waiting;
+    }, std::chrono::milliseconds(5));
+    CHECK(there);
   }
 
   MockTok tok;

@@ -22,7 +22,11 @@ class Block final : public Recorder {
  public:
   Block(l0::Context& ctx, Taps& taps, Parts parts)
       : taps_(taps), p_(std::move(parts)), v_(p_.values), s_(p_.shape), w_(p_.body), t_(p_.scratch),
-        launch_(ctx, p_.of_several) {}
+        launch_(ctx, p_.of_several) {
+    if (taps.most_step_rows() > step_rows(v_))
+      throw std::logic_error("dflash: the model's step has up to " + std::to_string(taps.most_step_rows()) + " rows, and a projection holds " +
+                             std::to_string(step_rows(v_)));
+  }
 
   const Values& values() const override { return v_; }
   Heads heads() const override { return p_.heads; }
@@ -55,6 +59,10 @@ class Block final : public Recorder {
   }
   void sum(l0::CmdList& into, uint32_t rows, const blocks::StepLinear& w) {
     if (p_.sum) p_.sum->record(launch_, into, rows, t_.gout->ptr(), w.w.slices);
+  }
+  const void* rope(uint32_t layer) const { return w_.layers[layer].rope ? w_.layers[layer].rope : w_.rope; }
+  uint32_t ring_layers() const {   // those behind them read the whole context
+    return uint32_t(std::ranges::count_if(w_.layers, [](const Layer& l) { return !l.whole; }));
   }
   size_t ring_layer() const { return size_t(s_.win) * s_.NKV * s_.HD * 2; }
   const void* qk_norm(uint32_t layer, uint32_t which) const {
@@ -121,11 +129,19 @@ void Block::attention(l0::CmdList& into, const List& l, uint32_t layer) {
   const float scale = float(1.0 / std::sqrt(double(s_.HD)));
   std::vector<const void*> ctl{l.control}, k, v;   // one request's rows are read from two control blocks
   if (l.b.list.lone) ctl.push_back(l.b.dctl);
-  for (const Ring& r : l.b.rings) k.push_back(at(r.k, layer * ring_layer())), v.push_back(at(r.v, layer * ring_layer()));
+  const bool whole = w_.layers[layer].whole;
+  for (const Ring& r : l.b.rings)
+    if (!whole) k.push_back(at(r.k, layer * ring_layer())), v.push_back(at(r.v, layer * ring_layer()));
   launch_(into, l.k.prep, "drafter_prep_qkv", s_.HD, {s_.NH + 2 * s_.NKV, l.M}, l.control, t_.gout->ptr(), qk_norm(layer, 0),
-          w_.rope, t_.q->ptr(), t_.kb->ptr(), t_.vb->ptr());
-  launch_(into, l.k.part, "drafter_attn_part", l.k.part_lanes, {s_.NKV, s_.win / l.k.part_positions, l.k.part_blocks}, ctl,
-          t_.q->ptr(), k, v, scale, t_.part->ptr());
+          rope(layer), t_.q->ptr(), t_.kb->ptr(), t_.vb->ptr());
+  const void* const none = nullptr;
+  for (uint32_t z = 0; !l.k.context.empty() && z < l.b.list.blocks; ++z)
+    launch_(into, l.k.context, "drafter_attn_context", s_.HD, {s_.NKV, l.k.context_parts}, l.control, z, t_.q->ptr(),
+            whole ? none : k[z], whole ? none : v[z], whole ? l.b.rings[z].rows : nullptr, whole ? l.b.rings[z].pages : none,
+            whole ? 0u : s_.win, scale, t_.part->ptr());
+  if (l.k.context.empty())
+    launch_(into, l.k.part, "drafter_attn_part", l.k.part_lanes, {s_.NKV, s_.win / l.k.part_positions, l.k.part_blocks}, ctl,
+            t_.q->ptr(), k, v, scale, t_.part->ptr());
   launch_(into, l.k.reduce, "drafter_attn_reduce", s_.HD, {s_.NH, l.M}, ctl, t_.part->ptr(), t_.q->ptr(), t_.kb->ptr(),
           t_.vb->ptr(), scale, t_.xa->ptr());
 }
@@ -254,7 +270,7 @@ Left Block::draft(const DraftBind& b, uint32_t stage, l0::CmdList& into) {
   if (rows && !p_.projects_first) linear(into, M, w_.sel_proj, x, t_.hid->ptr());
   Left left{.any = true, .walked = walks};
   if (walks) select(into, l);
-  else left.cand = t_.cand->ptr(), left.unary = t_.unary->ptr();
+  else left.cand = t_.cand->ptr(), left.unary = t_.unary->ptr(), left.first = p_.first;
   if (p_.gives_rows && (v_.pairs || !walks)) left.hid = t_.hid->ptr(), left.slices = w_.sel_proj.slices(M);
   return left;
 }
@@ -279,7 +295,7 @@ void Block::context(l0::CmdList& into, const FollowKernels& k, const void* taps,
 }
 
 void* Block::ahead(uint32_t turn, uint32_t row) const {
-  const uint32_t stride = v_.follows.back().stride, n = 2 * s_.NKV * s_.HD;
+  const uint32_t stride = step_rows(v_), n = 2 * s_.NKV * s_.HD;
   if (row >= stride) throw std::logic_error("dflash: a step's row past its projection");
   return at(t_.ahead->ptr(), ((turn - 1) * w_.layers.size() * stride + row) * n * 4);
 }
@@ -288,7 +304,7 @@ void Block::project(const ProjectBind& b, l0::CmdList& into) {
   const uint32_t most = taps_.most_step_rows();
   if (b.row0 >= most) throw std::invalid_argument("dflash: a projection past the step's taps");
   context(into, p_.follows.front(), at(b.taps, b.row0 * taps_.rows().row_bytes()), std::min(b.rows, most - b.row0),
-          v_.follows.back().stride, ahead(b.turn, b.row0));
+          step_rows(v_), ahead(b.turn, b.row0));
 }
 
 void Block::follow(const FollowBind& b, l0::CmdList& into) {
@@ -311,12 +327,17 @@ void Block::follow(const FollowBind& b, l0::CmdList& into) {
   }
   std::vector<const void*> k, v;
   for (const Ring& r : b.rings) k.push_back(r.k), v.push_back(r.v);
-  launch_(into, f.store, "drafter_prep_context_store", s_.HD, {uint32_t(w_.layers.size()) * 2 * s_.NKV, rows},
-          b.list.lone ? b.dctl : b.table, kv, w_.qk_norm, w_.rope, k, v);
+  const uint32_t ringed = ring_layers();
+  launch_(into, f.store, "drafter_prep_context_store", s_.HD, {ringed * 2 * s_.NKV, rows}, b.list.lone ? b.dctl : b.table, kv,
+          w_.qk_norm, w_.rope, k, v);
+  for (uint32_t i = ringed; i < w_.layers.size(); ++i)
+    for (uint32_t z = 0; z < b.list.blocks; ++z)
+      launch_(into, f.context, "drafter_context_store", s_.HD, {2 * s_.NKV, rows}, b.table, z,
+              at(kv, size_t(i) * stride * 2 * s_.NKV * s_.HD * 4), qk_norm(i, 1), b.rings[z].rows, b.rings[z].pages);
 }
 
-// A prompt's rows: the same projection with every linear as a product of many rows, and each layer's K and V into the
-// ring at their positions.
+// A prompt's rows: the same projection with every linear as a product of many rows, and each layer's K and V to their
+// positions, into the ring those of the last window alone.
 void Block::prompt(const PromptBind& b, l0::CmdList& into) {
   const WideLinear::Room to = p_.wide->room(b);
   for (uint32_t off = 0, n = 0; off < b.n; off += n) {
@@ -325,10 +346,18 @@ void Block::prompt(const PromptBind& b, l0::CmdList& into) {
         p_.wide->product(launch_, into, b, w_.fc, at(b.taps, off * taps_.rows().row_bytes()), n, to.fc);
     launch_(into, p_.wide_kernels, "drafter_project_wide_norm", kernels::drafter::kWg, {1, n}, to.fc, fc.scales,
         w_.hidden_norm, to.x, fc.scaled);
+    const uint32_t old = b.n > s_.win ? std::min(n, std::max(off, b.n - s_.win) - off) : 0;   // rows no window reaches
     for (uint32_t i = 0; i < w_.layers.size(); ++i) {
+      const bool whole = w_.layers[i].whole;
+      if (!whole && old == n) continue;
       const WideLinear::Sums kv = p_.wide->product(launch_, into, b, w_.layers[i].kv, to.x, n, to.kv);
-      launch_(into, p_.wide_kernels, "drafter_project_wide_ctx_store", s_.HD, {2 * s_.NKV, n}, to.kv, kv.scales, qk_norm(i, 1), w_.rope,
-              at(b.ring.k, i * ring_layer()), at(b.ring.v, i * ring_layer()), b.pos + off, kv.scaled);
+      if (whole)
+        launch_(into, p_.wide_context, "drafter_context_store_prompt", s_.HD, {2 * s_.NKV, n}, to.kv, qk_norm(i, 1), b.ring.rows,
+                b.ring.pages, b.pos + off);
+      else
+        launch_(into, p_.wide_kernels, "drafter_project_wide_ctx_store", s_.HD, {2 * s_.NKV, n - old},
+                at(to.kv, size_t(old) * 2 * s_.NKV * s_.HD * 4), kv.scales, qk_norm(i, 1), w_.rope, at(b.ring.k, i * ring_layer()),
+                at(b.ring.v, i * ring_layer()), b.pos + off + old, kv.scaled);
     }
   }
 }

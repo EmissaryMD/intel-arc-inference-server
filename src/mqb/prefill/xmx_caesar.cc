@@ -4,11 +4,15 @@
 #include <array>
 #include <bit>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "mqb/prefill/host_rows.h"
+#include "mqb/prefill/inputs.h"
 
 namespace mqb::prefill {
 
@@ -58,29 +62,60 @@ struct XMXCaesar::State {
   Pass pass;
   Room room{};
   Facts facts{};
+  std::unique_ptr<Inputs> inputs{};   // null: a copy without a card (Copy::contexts)
+  std::unique_ptr<HostRows> host{};   // null: the model reads no rows the host brings
   Plan plan{};
   Fiber::WalkStop stop{};          // the walk's own; a test's for the next call
   Fiber::WalkStop next_stop{};
   std::vector<uint32_t> heads{};   // the requests whose prompt ended in a call and whose head nobody has asked for
   bool pending = false;            // lists that did not end are waited for again before the next call
   bool undropped = false;          // ... and what the units staged for that call is let go behind them
-  // The walks' orders. A walk is known by its chunks' units at each of the Cuts, each list of units kept once.
+  // The walks' orders. A walk is known by the places of the read ahead and by its
+  // chunks' units at each of the Cuts, each list of units kept once.
+  using Forms = std::array<std::vector<std::vector<Unit>>, kCuts>;
   std::map<std::vector<Unit>, uint32_t> lists{};
   std::map<std::vector<uint32_t>, Order> orders{};
-  const Order& ordered(std::span<Chunk> chunks) {
-    std::array<std::vector<std::vector<Unit>>, kCuts> forms;
-    std::vector<uint32_t> key;
+  std::vector<Order> taken{};      // the plan's, by walk
+  Forms forms_of(std::span<Chunk> chunks) {
+    Forms forms;
     for (uint32_t f = 0; f < kCuts; ++f)
       for (Chunk& ch : chunks) {
         ch.cuts = Cuts(f);
-        std::vector<Unit>& units = forms[f].emplace_back(copy.units(0).units(ch));
+        forms[f].push_back(copy.units(0).units(ch));
+      }
+    return forms;
+  }
+  const Order& known(Forms forms, uint32_t places) {
+    std::vector<uint32_t> key{places};
+    for (std::vector<std::vector<Unit>>& chunks : forms)
+      for (std::vector<Unit>& units : chunks) {
         std::ranges::transform(units, units.begin(), rounded);
         key.push_back(lists.try_emplace(units, uint32_t(lists.size())).first->second);
       }
     const auto [at, fresh] = orders.try_emplace(std::move(key));
-    if (fresh) at->second = order(forms, cut.lanes);
-    for (Chunk& ch : chunks) ch.cuts = at->second.cuts;
+    if (fresh) at->second = order(forms, cut.lanes, copy.cards(), places);
     return at->second;
+  }
+  // Units that a card computes alone take longer the deeper the chunk stands, and their order takes a search: it is looked for
+  // once for a typical walk, of which there are a few, and taken where this walk's own units are faster in it.
+  Order ordered(uint32_t walk) {
+    const std::span<Chunk> chunks = std::span(plan.chunks).subspan(plan.walks[walk].chunk0, plan.walks[walk].chunks);
+    uint32_t places = 0;   // of the card with the fewest of those that copy experts ahead
+    for (uint32_t r = 0; r < copy.cards(); ++r)
+      if (const uint32_t n = copy.units(r).copies_ahead(plan, walk); n != 0) places = places ? std::min(places, n) : n;
+    Forms forms = forms_of(chunks);
+    bool one = false;
+    for (const std::vector<Unit>& units : forms[0])
+      one = one || std::ranges::any_of(units, [](const Unit& u) { return u.alone != Unit::kEvery; });
+    Order o;
+    if (one) {
+      Typical near = typical(chunks, room.rows, split);
+      o = order_like(forms, cut.lanes, copy.cards(), places, known(forms_of(near.chunks), places));
+    } else {
+      o = known(std::move(forms), places);
+    }
+    for (Chunk& ch : chunks) ch.cuts = o.cuts;
+    return o;
   }
   // Behind an error: the lists go on and are waited for. True: they have ended.
   bool let_go() {
@@ -98,12 +133,19 @@ XMXCaesar::XMXCaesar(Copy& copy, Cut cut, Split split, Pass pass)
       throw std::logic_error("xmx: the cards' prompt units differ in what a chunk holds");
   if (s_->cut.joined && s_->room.image && s_->room.images < s_->cut.lanes)
     throw std::logic_error("xmx: joined chunks need an image of the state for every chunk in flight");
+  if (const std::span<l0::Context* const> on = copy.contexts(); !on.empty())
+    s_->inputs = std::make_unique<Inputs>(*on[0], std::max(s_->cut.lanes, 1u), copy.embedding().hidden, s_->room.file_value_bytes);
+  if (HostSource* const rows = copy.units(0).host_rows()) {
+    if (copy.contexts().empty()) throw std::logic_error("xmx: the host brings rows of a prompt and the copy names no card");
+    s_->host = std::make_unique<HostRows>(copy.contexts(), *rows, std::max(s_->cut.lanes, 1u), s_->room.rows, s_->room.requests);
+  }
   s_->facts = prefill::facts(s_->cut, s_->room);
 }
 XMXCaesar::~XMXCaesar() = default;
 
 const Facts& XMXCaesar::facts() const { return s_->facts; }
 const Plan& XMXCaesar::last_plan() const { return s_->plan; }
+std::span<const Order> XMXCaesar::last_orders() const { return s_->taken; }
 void XMXCaesar::stop_next(const Fiber::WalkStop& stop) { s_->next_stop = stop; }
 
 std::string XMXCaesar::refused(std::span<const uint32_t> prompt, const media_tower::Placed* media) const {
@@ -111,7 +153,7 @@ std::string XMXCaesar::refused(std::span<const uint32_t> prompt, const media_tow
 }
 
 std::shared_ptr<void> XMXCaesar::expect(std::span<const uint32_t> prompt, uint32_t from) {
-  return s_->copy.units(0).expect(prompt, from, s_->facts.most_rows);
+  return s_->host ? s_->host->expect(prompt, from, s_->facts.most_rows) : nullptr;
 }
 
 Read XMXCaesar::read(const Call& call) {
@@ -142,21 +184,26 @@ Read XMXCaesar::read(const Call& call) {
   for (size_t k = 0; k < K; ++k) c.reserve(at[k].request, std::max(at[k].pos + at[k].n, at[k].reach));
   for (const Run& r : call.runs) std::erase(s.heads, r.request);
   s.plan = plan(ask, s.cut, s.split);
-  std::vector<const Order*> orders;   // by walk
-  for (const Walk& w : s.plan.walks) orders.push_back(&s.ordered(std::span(s.plan.chunks).subspan(w.chunk0, w.chunks)));
+  s.taken.clear();
+  for (uint32_t w = 0; w < s.plan.walks.size(); ++w) s.taken.push_back(s.ordered(w));
   const Plan& p = s.plan;
 
   // The requests are lost. What the units staged is let go once no list runs over it any more: now, or before the
-  // next call where the lists did not end within the bound.
+  // next call where the lists did not end within the bound. The host's reads end now: the ids they are named by are the
+  // caller's.
   const auto lose = [&] {
+    if (s.host) s.host->drop();
     if (s.pending) s.undropped = true;
     for (uint32_t r = 0; !s.pending && r < cards; ++r) c.units(r).dropped();
     for (const Run& r : call.runs) c.lose(r.request);
   };
   uint32_t begun = 0;
+  if (s.inputs) s.inputs->begin(s.plan, call.runs);
+  if (s.host) s.host->begin(s.plan, call.runs);
   try {
     for (; begun < cards; ++begun) c.units(begun).begin(p, call.runs);
   } catch (...) {   // a call the first card refuses leaves the requests as they were
+    if (s.host) s.host->drop();
     for (uint32_t r = 0; r <= begun; ++r) c.units(r).dropped();
     if (begun > 0)
       for (const Run& r : call.runs) c.lose(r.request);
@@ -189,7 +236,7 @@ Read XMXCaesar::read(const Call& call) {
   // A chunk has ended on every card: the host's step, then its snapshot points.
   const auto land = [&](const Chunk& ch) {
     if (!ch.lands) return;
-    for (uint32_t r = 0; r < cards; ++r) c.units(r).landed(ch);
+    if (s.host) s.host->landed(ch);
     if (call.stored)
       for (const Part& t : ch.parts)
         if (t.snap) {
@@ -208,16 +255,20 @@ Read XMXCaesar::read(const Call& call) {
       std::function<void(uint32_t, uint32_t, At&)> tail;
       if (c.units(0).tails(p, w)) tail = [&](uint32_t card, uint32_t h, At& a) { c.units(card).tail(chunks[h], a); };
       const uint32_t ran = x.walk(
-          wk.chunks, orders[w]->steps,
+          wk.chunks, s.taken[w].steps,
           [&](uint32_t card, uint32_t h, uint32_t unit, At& a) {
-            if (unit == 0)   // what it writes over of a request's state: no save reads it any more
+            if (unit == 0) {   // what it writes over of a request's state: no save reads it any more
               if (const PromptUnits::Image im = c.units(card).image(chunks[h]); im.base) c.image_free(card, im.base, im.bytes);
+              if (s.host && card == 0) s.host->chunk(chunks[h]);
+              if (s.inputs && card == 0)
+                s.inputs->chunk(s.plan.chunks[wk.chunk0 + h], wk.chunk0 + h, [&](uint32_t request) { return c.media(request); });
+            }
             const bool more = c.units(card).unit(chunks[h], unit, a);
             if (!more && !tail) behind_units(card, chunks[h]);   // before the chunk's end: its saves read what they leave
             return more;
           },
           [&](uint32_t h) {
-            for (uint32_t r = 0; r < cards; ++r) c.units(r).recorded(chunks[h]);
+            if (s.host) s.host->recorded(chunks[h]);
             if (s.cut.joined) {
               const auto wait_end = [&](uint32_t chunk) {
                 for (uint32_t r = 0; r < cards; ++r)
@@ -248,6 +299,7 @@ Read XMXCaesar::read(const Call& call) {
       if (!s.cut.joined)
         for (uint32_t h = 0; h < ran; ++h) land(chunks[h]);
       c.points_over();
+      if (s.host) s.host->ended(wk.chunk0 + ran);
       for (uint32_t r = 0; r < cards; ++r) c.units(r).walked(p, w, ran);
       ran_chunks += ran;
       if (ran < wk.chunks && !stopped) cut_short = true;   // a test's stop inside the walk
@@ -269,6 +321,7 @@ Read XMXCaesar::read(const Call& call) {
   for (uint32_t i = 0; i < ran_chunks; ++i)
     for (const Part& t : p.chunks[i].parts) out.rows[t.run] += t.rows;
   try {
+    if (s.host) s.host->end(out.rows);
     s.pending = true;   // what the cards append to their prompt lists behind the walk
     for (uint32_t r = 0; r < cards; ++r) c.units(r).end(p, out.rows);
     if (!lists.ended()) c.fail("the prompt pass's last lists did not finish within the call's bound");

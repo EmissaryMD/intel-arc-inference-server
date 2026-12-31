@@ -71,7 +71,7 @@ int main() {
     const std::string dir = mqb::loader::resolve_snapshot(mistral);
     const cli::Checkpoint c(dir);
     const model::CheckpointFacts f = c.facts();
-    CHECK(f.model_type == "mistral" && f.architecture.empty() && f.name == "mistral");
+    CHECK(f.model_type == "params" && f.architecture.empty() && f.name == "mistral");
     CHECK(f.hidden == 16 && f.layers == 3 && f.vocab == 7);
     CHECK(mqb::loader::tokenizer_file(dir).ends_with("/tekken.json"));
     CHECK_EQ(mqb::loader::Checkpoint::open(dir)->files().tensors().size(), size_t(1));
@@ -104,7 +104,7 @@ int main() {
 
   // what ends an answer and what samples one
   {
-    const mqb::chat::Sampling stated{.release = mqb::chat::Release{.end_id = 2, .temperature = 0.5, .min_p = 0.005}};
+    const mqb::chat::Sampling stated{.release = mqb::chat::Release{.end_id = 2, .temperature = 0.5, .min_p = 0.005}, .presence = {}};
     const auto config = mqb::serve::generation_config(mistral + "/", stated);
     CHECK(config.source == "the model's settings");
     CHECK(server::generation_eos_ids(config.values) == std::vector<uint32_t>{2});

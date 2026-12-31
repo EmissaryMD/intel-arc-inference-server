@@ -13,6 +13,7 @@
 #include "l0/cmdlist.h"
 #include "model/inkling2/share.h"
 #include "mqb/mnemosyne/mqb_copier.h"
+#include "mqb/speculation/chat_pieces.h"
 
 namespace model::inkling2 {
 
@@ -25,11 +26,7 @@ size_t state_bytes(const Share& share);
 void snapshot_visit(const Share& share, l0::CmdList& list, uint32_t request, uint32_t pos, uint32_t visit,
                     std::byte* image);
 
-// Positions [begin, end) of every full visit's keys and values; `pages`: the request's from `begin`'s page on.
-void kv_pieces(const Share& share, uint32_t begin, uint32_t end, std::span<const uint32_t> pages,
-               bool load, std::vector<mqb::mnemosyne::CopyPiece>& out);
-// Rows [0, rows) of one page of the pool in every full visit's keys and values.
-void page_pieces(const Share& share, uint32_t page, uint32_t rows, std::vector<mqb::mnemosyne::CopyPiece>& out);
-size_t kv_row_bytes(const Share& share);
+// The pool's rows of every full visit's keys, then values, then their scales.
+std::vector<mqb::speculation::CardRows> kv_tensors(const Share& share);
 
 }  // namespace model::inkling2

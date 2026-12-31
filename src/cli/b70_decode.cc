@@ -49,7 +49,7 @@
 #include "model/registry.h"
 #include "mqb/serve/family_copy.h"
 #include "mqb/serve/family_drafter.h"
-#include "mqb/prefill/prefill_backend.h"
+#include "mqb/prefill/pass.h"
 
 namespace {
 
@@ -161,8 +161,8 @@ int run_reader(const model::ModelFamily& family, const cli::Checkpoint& checkpoi
   if (f.spec.given || !f.kv_cache.empty()) throw std::runtime_error(name + " drafts nothing and keeps no K/V cache: drop --spec and --kv-cache");
   cli::ReaderBenchArgs a;
   a.reserve = size_t(mqb::serve::kDefaultReserveGb * 1e9);
-  a.ask.pass = f.prefill_backend.value == mqb::prefill::PrefillBackend::L0Int8 ? model::PromptPass::L0Int8 : model::PromptPass::L0;
-  if (!std::ranges::contains(info.passes, a.ask.pass)) throw std::runtime_error(name + " has no such prompt pass");
+  a.ask.pass = f.prefill_backend.value;
+  if (!std::ranges::contains(info.passes, a.ask.pass)) throw std::runtime_error(name + (a.ask.pass == mqb::prefill::Pass::L0Int8 ? " does not run with --prefill-backend l0-int8; use l0, the default" : " runs with --prefill-backend l0-int8 only"));
   a.ask.chunk_rows = mqb::serve::chunk_rows(info, a.ask.pass, f.prefill_chunk);
   a.lengths = prefill_lengths(f.prefill_length);
   if (a.lengths.empty()) a.lengths = {200, 1024, 4096};
@@ -170,7 +170,7 @@ int run_reader(const model::ModelFamily& family, const cli::Checkpoint& checkpoi
   const char* const profile = std::getenv("B70_PREFILL_PROFILE");
   a.launches = profile != nullptr && std::string_view(profile) == "2";
   cli::check_parallel(f.parallel, *info.settings);
-  (void)cli::hardware_gate(cli::Parallel::One);
+  (void)cli::hardware_gate();
   cli::set_card_memory(*info.settings, cli::Parallel::One);
   return cli::run_reader_bench(family, checkpoint, a);
 }
@@ -192,9 +192,9 @@ int run_family(const std::string& path, const Flags& f) {
   cli::FamilyDecodeArgs a;
   a.reserve = size_t(mqb::serve::kDefaultReserveGb * 1e9);
   a.max_len = cli::parse_max_len(f.max_len.value);
-  const bool int8_pass = f.prefill_backend.value == mqb::prefill::PrefillBackend::L0Int8;
-  a.ask.pass = int8_pass ? model::PromptPass::L0Int8 : model::PromptPass::L0;
-  if (!std::ranges::contains(info.passes, a.ask.pass)) throw std::runtime_error(name + " has no such prompt pass");
+  const bool int8_pass = f.prefill_backend.value == mqb::prefill::Pass::L0Int8;
+  a.ask.pass = int8_pass ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0;
+  if (!std::ranges::contains(info.passes, a.ask.pass)) throw std::runtime_error(name + (a.ask.pass == mqb::prefill::Pass::L0Int8 ? " does not run with --prefill-backend l0-int8; use l0, the default" : " runs with --prefill-backend l0-int8 only"));
   a.ask.kv = mqb::serve::kv_form(info, a.ask.pass, f.kv_cache);
   a.ask.deterministic = false;
   a.ask.chunk_rows = mqb::serve::chunk_rows(info, a.ask.pass, f.prefill_chunk);
@@ -232,7 +232,7 @@ int run_family(const std::string& path, const Flags& f) {
   if (f.profile) a.bench_ids = cli::bench_ids(f.depth.value, cli::kBenchPrompt, info.vocab), a.profile_steps = f.steps.value;
 
   cli::check_parallel(f.parallel, *info.settings);
-  const cli::Hardware hw = cli::hardware_gate(f.parallel);
+  const cli::Hardware hw = cli::hardware_gate();
   const cli::Parallel mode = cli::resolve_parallel(f.parallel, *info.settings, hw.cards, a.ask.requests, hw.no_peer);
   a.cards = cli::split_of(mode);
   cli::set_card_memory(*info.settings, mode);

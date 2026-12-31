@@ -9,6 +9,7 @@
 
 #include "common/expert_fp.h"
 #include "mqb/blocks/expert_layer.h"
+#include "mqb/blocks/kernel_set.h"
 
 namespace mqb::blocks {
 
@@ -41,12 +42,20 @@ class LatentExperts final : public ExpertFormat {
     }
     std::unreachable();
   }
-  // The first product reads a chunk's rows in place.
-  void rows(const ExpertChunk&, Recorder&) const override {}
+  // The first product reads a chunk's rows in place; where the build has its form for rows that follow each other, a launch lays
+  // them in the sort's order first, in the room of the second product's sums, for a chunk of ExpertChunk::laid_from rows or
+  // more. The bits are the same.
+  static std::string laid(const ExpertWidths& w) { return binary(w, true) + "_LAID"; }
+  static bool in_order(const ExpertChunk& c) { return c.laid_from != 0 && c.rows >= c.laid_from && KernelSet::built(laid(c.widths)); }
+  void rows(const ExpertChunk& c, Recorder& to) const override {
+    if (in_order(c))
+      to.run({laid(c.widths), "experts_latent_prompt_lay", 128, 1, c.listed}, args(c.table.items, c.table.rows, c.in, c.out));
+  }
   bool products(const ExpertChunk& c, Recorder& to) const override {
     const std::string v = binary(c.widths, true);
-    to.run({v, "experts_latent_prompt_up", 128, c.widths.inter / 128, c.listed, 1, true},
-           args(c.table.items, c.table.rows, c.in, c.weights.first(), c.inner));
+    const bool lies = in_order(c);
+    to.run({lies ? laid(c.widths) : v, "experts_latent_prompt_up", 128, c.widths.inter / 128, c.listed, 1, true},
+           args(c.table.items, c.table.rows, lies ? c.out : c.in, c.weights.first(), c.inner));
     to.run({v, "experts_latent_prompt_down", 128, c.widths.hidden / 128, c.listed, 1, true},
            args(c.table.items, c.inner, c.weights.first(), c.out));
     return false;

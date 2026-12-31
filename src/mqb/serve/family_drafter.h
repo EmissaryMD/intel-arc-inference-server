@@ -43,9 +43,8 @@ struct FamilyDrafter {
     std::vector<speculation::Taps*> taps;
     prefill::Room room;
     for (uint32_t r = 0; r < cards; ++r) taps.push_back(own.emplace_back(family.beside(checkpoint, ask, r, cards, room)).get());
-    const prefill::Pass pass = ask.pass == model::PromptPass::L0Int8 ? prefill::Pass::L0Int8 : prefill::Pass::L0;
     const speculation::Load load =
-        drafter_load(path, most, ask.draft_trees, prefill::cut_of(*family.info().settings, cards, pass, ask.deterministic), room);
+        drafter_load(path, most, ask.draft_trees, prefill::cut_of(*family.info().settings, cards, ask.pass, ask.deterministic), room);
     std::string why;
     if (!speculation::own_head(kind->number()) && !kind->fits(taps, load, &why))
       throw std::runtime_error(std::string(kind->name()) + ": " + why);
@@ -57,13 +56,16 @@ struct FamilyDrafter {
     ask.drafter = kind->number();
     ask.draft_most = most;
     ask.draft_trees = trees;
-    ask.taps = {.layers = wants.layers, .window = wants.window};
+    ask.taps = {.layers = wants.layers, .window = wants.window, .row_bytes = wants.row_bytes};
+    ask.rows_beside = [kind = kind, path = path, most = most](uint32_t cards, uint32_t requests) {
+      return kind->step_rows({.path = path, .most = most}, cards, requests);
+    };
   }
 };
 
 // `spec`: auto, off, mtp (the model's own head) or dflash (a drafter with a checkpoint of its own); `draft_model`: that
 // checkpoint, empty: the first of the model's that has been downloaded; `spec_max`: --spec-max, none: the kind's own. auto
-// takes a downloaded drafter, else the head, else none.
+// takes a downloaded drafter that the settings let it take (BlockDrafter::automatic), else the head, else none.
 inline FamilyDrafter family_drafter(const model::FamilyInfo& info, const std::string& spec, const std::string& draft_model,
                                     std::optional<uint32_t> spec_max) {
   if (spec_max && *spec_max == 0)
@@ -119,6 +121,7 @@ inline FamilyDrafter family_drafter(const model::FamilyInfo& info, const std::st
     }
     for (const model::BlockDrafter& entry : info.settings->drafters) {   // each with its repos, the preferred first
       const uint32_t kind = uint32_t(entry.kind);
+      if (spec == "auto" && !entry.automatic) continue;
       if (!speculation::kind_of(kind) || !std::ranges::contains(info.drafters, kind)) continue;
       for (const std::string_view name : entry.repos) {
         const std::string repo(name);

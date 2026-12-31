@@ -1,9 +1,11 @@
 // The linear layer's block (mqb/blocks/linear.h) on the stand-in driver: no card, no model, no compiled kernel.
 //   - a prompt's product over random shapes, and Qwen3.8's linears in both passes, launch for launch what the prompt
 //     pass's own walks append (mqb/prefill/gemm_l0.h, linear_l0.h, int8.h): binary, entry, grid, every argument
+//   - d1's linears in both passes, launch for launch the calls written out here; Muse's gate || up with its activation inside
 //   - what those walks do not have: scales in the product, a 64-column tile, rows whose buffers end behind them, a
 //     linear in one launch over all its columns
 //   - a step's linear for each weight form and row count: binary, work-group and grid as written here
+//   - the binary that takes any number of rows, by the weight's form, and the rows turned in front of a weight stored for them
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -13,10 +15,12 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -39,6 +43,7 @@
 #include "model/qwen38/linear_l0.h"
 
 namespace {
+using mqb::blocks::Gate;
 using mqb::blocks::Matrix;
 using mqb::blocks::Sums;
 using mqb::prefill::Context;
@@ -133,17 +138,19 @@ struct Prompt {
     l0::Mem a(ctx, l0::MemKind::Device, 1 << 20), b(ctx, l0::MemKind::Device, 1 << 20), c(ctx, l0::MemKind::Device, 1 << 20);
     for (uint32_t i = 0; i < 400; ++i) {
       const uint32_t K = 32 * (1 + pick(300)), N = 256 * (1 + pick(16)), pitch = N + 256 * pick(3);
-      const Sums out = std::array{Sums::F32, Sums::Bf16, Sums::Silu}[pick(3)];
-      const uint32_t rows = out == Sums::Bf16 ? 1025 + pick(3000) : 1 + pick(pick(2) ? 1100 : 4096);
+      const uint32_t kind = pick(3);
+      const bool gated = kind == 2;   // gate || up behind its SiLU
+      const Sums out = kind == 0 ? Sums::F32 : Sums::Bf16;
+      const uint32_t rows = kind == 1 ? 1025 + pick(3000) : 1 + pick(pick(2) ? 1100 : 4096);
       const bool columns_first = pick(2);
-      mqb::blocks::DenseProduct p{.K = K, .out = out, .silu_table = silu};
+      mqb::blocks::DenseProduct p{.K = K, .out = out, .gate = gated ? std::optional(Gate{.table = silu}) : std::nullopt};
       p.order = columns_first ? mqb::blocks::DenseProduct::Order::Columns : mqb::blocks::DenseProduct::Order::Rows;
       const mqb::prefill::GemmBatch g{rows, K, N, 1, K, N, pitch, 0, 0, 0};
       same(launches([&] {
              p.record(now.kernel(), now.launch(), rows, mqb::blocks::round_up(rows, 256), a.ptr(), b.ptr(), N, c.ptr(), pitch);
            }),
            launches([&] {
-             if (out == Sums::Silu)
+             if (gated)
                mqb::prefill::gemm_l0_silu(cx, kc, g, a.as<uint16_t>(), b.as<uint16_t>(), c.as<uint16_t>(), pitch, columns_first);
              else
                mqb::prefill::gemm_l0(cx, kc, g, a.as<uint16_t>(), b.as<uint16_t>(), c.as<float>(), false, columns_first,
@@ -168,9 +175,9 @@ struct Prompt {
         for (const Sums out : {Sums::F32, Sums::Bf16}) {
           if (out == Sums::Bf16 && (gate_up || rows <= kernels::linear::kPfSmallMaxRows)) continue;
           const bool wide = mqb::blocks::round_up(rows, 256) > 2048;
-          mqb::blocks::PromptLinear p{.w = m, .slab = s.slab_buffer().ptr(), .unpacked = slabs ? slabs->ptr() : nullptr};
-          p.product.out = gate_up ? Sums::Silu : out;
-          p.product.silu_table = silu;
+          mqb::blocks::PromptLinear p{.w = m, .direct_most = kernels::linear::kPfQ4MaxRows, .slab = s.slab_buffer().ptr(), .unpacked = slabs ? slabs->ptr() : nullptr};
+          p.product.out = gate_up ? Sums::Bf16 : out;
+          if (gate_up) p.product.gate = Gate{.table = silu};
           if (wide) p.product.order = mqb::blocks::DenseProduct::Order::Columns;
           void* const to = gate_up ? s.x.ptr() : s.partials.ptr();
           same(launches([&] {
@@ -195,23 +202,22 @@ struct Prompt {
       if (resident) launches([&] { q.make_resident(cx, kc, mqb::blocks::matrix(w)); });
       const l0::Mem* const slabs = q.resident(w.mem.ptr());
       for (const uint32_t rows : {5u, 100u, 256u, 700u, 1024u, 1300u, 2048u, 3000u, 4096u})
-        for (const Sums out : {Sums::F32, Sums::Bf16, Sums::Residual, Sums::Silu, Sums::SiluF32}) {
-          const bool silu_out = out == Sums::Silu || out == Sums::SiluF32;
-          if (silu_out != gate_up) continue;
+        for (const Sums out : {Sums::F32, Sums::Bf16, Sums::Residual}) {
+          if (gate_up && out == Sums::Residual) continue;
           const uint32_t M = mqb::blocks::round_up(rows, 256);
           // the residual's kernel stores the rows that are there; the walk takes its work-groups from the padded rows
           const uint32_t stored = out == Sums::Residual ? (rows % 256 == 0 ? rows : 0) : M;
           if (stored == 0) continue;
           for (const bool f32 : {false, true}) {
-            if (f32 && silu_out) continue;
-            void* const to = out == Sums::Residual ? s.resid.ptr()
-                             : out == Sums::Silu   ? s.x.ptr()
-                             : out == Sums::SiluF32 ? static_cast<void*>(q.f32_rows())
-                                                    : s.partials.ptr();
+            if (f32 && gate_up) continue;
+            void* const to = out == Sums::Residual           ? s.resid.ptr()
+                             : !gate_up                      ? s.partials.ptr()
+                             : out == Sums::F32              ? static_cast<void*>(q.f32_rows())
+                                                             : s.x.ptr();
             const mqb::blocks::PromptInt8 p{.weight = {m, q.sign_bits(Kq).ptr(), scales->second.ptr()},
                                        .scales = scales->first.ptr(),
                                        .out = out,
-                                       .silu_table = silu_out ? silu : nullptr,
+                                       .gate = gate_up ? std::optional(Gate{.table = silu}) : std::nullopt,
                                        .columns = std::min(N, q.max_k() / Kq * kernels::linear::kPfSlabWidth),
                                        .slab = q.w8_slab().ptr(),
                                        .unpacked = slabs ? slabs->ptr() : nullptr};
@@ -224,7 +230,7 @@ struct Prompt {
                  launches([&] {
                    if (gate_up)
                      mqb::prefill::linear_i8_silu(cx, kc, s.linear_rows(), q, mqb::blocks::matrix(w), x, rows, s.x.as<uint16_t>(), N / 2, false,
-                                        out == Sums::SiluF32 ? q.f32_rows() : nullptr);
+                                        out == Sums::F32 ? q.f32_rows() : nullptr);
                    else
                      mqb::prefill::linear_i8(cx, kc, s.linear_rows(), q, mqb::blocks::matrix(w), x, rows, nullptr, out == Sums::Residual ? s.resid.as<uint16_t>() : nullptr,
                                    out == Sums::Bf16, false, xf);
@@ -232,6 +238,52 @@ struct Prompt {
                  "int8, " + std::to_string(K) + " x " + std::to_string(N) + ", " + std::to_string(rows) + " rows");
           }
         }
+    }
+  }
+
+  // d1's linears, each in one launch over all its columns: the short tiles up to 2^20 outputs, and in the int8 pass groups
+  // of 8 row blocks where the columns are more than one wave.
+  void one_launch(uint32_t K, uint32_t N, bool gated) {
+    using mqb::prefill::arg_val;
+    using mqb::prefill::PtrArg;
+    l0::Mem a(ctx, l0::MemKind::Device, 1 << 20), b(ctx, l0::MemKind::Device, 1 << 20), c(ctx, l0::MemKind::Device, 1 << 20);
+    const uint32_t ld = mqb::blocks::round_up(N, 256), Kq = mqb::blocks::rotated(K), pitch = gated ? N / 2 : ld;
+    const uint32_t most = std::min(kernels::linear::kPfSmallMaxRows, (1u << 20) / ld);
+    const std::optional<Gate> gate = gated ? std::optional(Gate{.table = silu}) : std::nullopt;
+    for (const uint32_t rows : {1u, 64u, 100u, 128u, 200u, 256u, 315u, 512u, 768u, 1024u, 1500u, 4096u, 8192u}) {
+      const uint32_t M = mqb::blocks::round_up(rows, 256);
+      const std::string what = "in one launch, " + std::to_string(K) + " x " + std::to_string(N) + ", " + std::to_string(rows) + " rows";
+      const mqb::prefill::GemmBatch g{rows, K, ld, 1, K, ld, gated ? 0 : ld, 0, 0, 0};
+      same(launches([&] {
+             mqb::blocks::DenseProduct{.K = K, .out = gated ? Sums::Bf16 : Sums::F32, .small_most = most, .gate = gate}.record(
+                 now.kernel(), now.launch(), rows, M, a.ptr(), b.ptr(), ld, c.ptr(), pitch);
+           }),
+           launches([&] {
+             if (gated)
+               mqb::prefill::gemm_l0_silu(cx, kc, g, a.as<uint16_t>(), b.as<uint16_t>(), c.as<uint16_t>(), pitch, false, most);
+             else
+               mqb::prefill::gemm_l0(cx, kc, g, a.as<uint16_t>(), b.as<uint16_t>(), c.as<float>(), false, false, false, most);
+           }),
+           what);
+      const bool wide = ld / 256 > 8;
+      const uint32_t tile = wide ? 128 : kernels::linear::pf_gemm_i8_wg_m(Kq, ld, M);
+      const std::string sums = gated ? "linear_prompt_int8_SILU" : "linear_prompt_int8_B16";
+      const std::string binary = wide          ? kernels::linear::pf_gemm_i8_m128_rg8_variant(sums)
+                                 : tile == 128 ? kernels::linear::pf_gemm_i8_m128_variant(sums)
+                                               : sums;
+      const mqb::blocks::Int8Product p{.K = Kq, .N = ld, .out = Sums::Bf16, .gate = gate, .row_groups = wide};
+      CHECK_EQ(p.tile(M), tile);
+      same(launches([&] { p.record(now.kernel(), now.launch(), M, a.ptr(), b.ptr(), c.ptr(), 4096, a.ptr(), ld, c.ptr(), pitch); }),
+           launches([&] {
+             // an argument is the address of its value: each lives until the launch has read it
+             const PtrArg rows_at(a.ptr()), scales_at(b.ptr()), words_at(c.ptr()), table(silu);
+             const uint32_t half = Kq / 2, words_pitch = 4096;
+             std::vector<mqb::prefill::KernelArg> args{rows_at, scales_at, words_at, rows_at, words_at, arg_val(M), arg_val(Kq), arg_val(ld),
+                                                       arg_val(half), arg_val(words_pitch), arg_val(pitch)};
+             if (gated) args.push_back(table);
+             cx.launch(kc(binary, "linear_prompt_int8"), M / tile, ld / 256, 1, std::span<const mqb::prefill::KernelArg>(args));
+           }),
+           "int8, " + what);
     }
   }
 
@@ -277,6 +329,29 @@ struct Prompt {
     mqb::blocks::DenseProduct g{.K = 4096, .out = Sums::Bf16, .order = mqb::blocks::DenseProduct::Order::RowGroups};
     check({{"linear_prompt_bf16_T0_B16_RG8", "linear_prompt_bf16", 2, 32}},
           [&] { g.record(k, l, 300, 512, m.ptr(), m.ptr(), 8192, m.ptr(), 8192); }, "row groups");
+    // gate, then up, the activation read from an fp32 table: the plain product's launch, half the output's pitch and the
+    // table behind its arguments; few rows take the same tile
+    const Gate halves{.table = m.as<uint8_t>() + 4096, .f32 = true, .lie = Gate::Lie::Halves};
+    g.gate = halves;
+    check({{"silu_tab_linear_prompt_bf16_T0_B16_RG8", "linear_prompt_bf16", 2, 32}},
+          [&] { g.record(k, l, 300, 512, m.ptr(), m.ptr(), 8192, m.ptr(), 4096); }, "row groups, the activation inside");
+    check({{"silu_tab_linear_prompt_bf16_T0_B16_RG8", "linear_prompt_bf16", 1, 32}},
+          [&] { g.record(k, l, 17, 512, m.ptr(), m.ptr(), 8192, m.ptr(), 4096); }, "few rows, the activation inside");
+    mqb::blocks::PromptPacked4 codes{.w = {Matrix::Form::Packed4, 6656, 39936, m.ptr(), m.ptr()},
+                                     .build = {"linear_prompt_int8_int4_offset_RG8", "linear_prompt_int8_int4_offset", 512},
+                                     .rows_a_group = 128, .columns = 256};
+    codes.w.offsets = m.ptr();
+    const auto int8_rows = [&] { codes.record_int8(k, l, 300, m.ptr(), m.ptr(), m.ptr(), m.ptr()); };
+    check({{"linear_prompt_int8_int4_offset_RG8", "linear_prompt_int8_int4_offset", 3, 156}}, int8_rows, "over the codes");
+    const std::vector<std::string> plain = launches(int8_rows);
+    codes.gate = halves;
+    check({{"silu_tab_linear_prompt_int8_int4_offset_RG8", "linear_prompt_int8_int4_offset", 3, 156}}, int8_rows,
+          "over the codes, the activation inside");
+    const std::vector<std::string> inside = launches(int8_rows);
+    CHECK(plain.size() == 1 && inside.size() == 1);
+    CHECK(plain[0].contains(" 9=009c0000 10=009c0000"));      // N and the pitch, 39,936
+    CHECK(inside[0].contains(" 9=009c0000 10=004e0000 11="));   // ... 19,968, and the table
+    CHECK(inside[0].substr(inside[0].find(" 11=")).contains("+4096"));
     // rotated columns made at load, all in one launch, the rows that are there
     const mqb::blocks::Int8Product i8{.K = 5120, .N = 4672};
     check({{"linear_prompt_int8", "linear_prompt_int8", 3, 19}},
@@ -293,7 +368,6 @@ struct Step {
 };
 
 void steps(l0::Context& ctx) {
-  using Rule = mqb::blocks::StepLinear::Rule;
   constexpr auto kInt4 = Matrix::Form::Int4, kInt8 = Matrix::Form::Int8, kBf16 = Matrix::Form::Bf16;
   constexpr auto kPacked4 = Matrix::Form::Packed4, kDense = Matrix::Form::Dense;
   l0::Mem m(ctx, l0::MemKind::Device, 1 << 20);
@@ -315,18 +389,18 @@ void steps(l0::Context& ctx) {
       {{.w = w(kInt4, 2560, 8192)}, 4, "linear_rows_M4_K2560_N8192_S1_L0_ko_mg_b2d", 256, 256, 1},
       {{.w = w(kInt4, 2560, 8192)}, 16, "linear_rows_M16_K2560_N8192_S1_L0_mg_g256", 64, 128, 1},
       {{.w = w(kInt4, 2048, 6144, 1, 4)}, 8, "linear_rows_M8_K2048_N6144_S1_L4_g256", 64, 96, 1},
-      // one row: the row lists' kernel by the rule, the one-row kernel where the weight is not built for it
-      {{.w = w(kInt4, 2048, 2048, 4), .rule = Rule::Rows}, 1, "linear_rows_M1_K2048_N2048_S1_L0_wg_mg_b2d", 256, 64, 1},
+      // one row: the row lists' kernel, the one-row kernel where the weight is not built for it or where it is asked for
+      {{.w = w(kInt4, 2048, 2048, 4)}, 1, "linear_rows_M1_K2048_N2048_S1_L0_wg_mg_b2d", 256, 64, 1},
       {{.w = w(kInt4, 2560, 16384)}, 1, "linear_step_int4_M1_K2560_N16384_S1_L0", 64, 256, 1},
-      {{.w = w(kInt4, 17408, 5120, 4), .rule = Rule::OneRow}, 1, "linear_step_int4_M1_K17408_N5120_S4_L0", 64, 80, 4},
+      {{.w = w(kInt4, 17408, 5120, 4), .one_row = true}, 1, "linear_step_int4_M1_K17408_N5120_S4_L0", 64, 80, 4},
       // int8, a scale an output
       {{.w = w(kInt8, 5120, 248320)}, 2, "linear_rows_int8_M2_K5120_N248320_wg", 256, 7760, 1},
       {{.w = w(kInt8, 5120, 248320)}, 32, "linear_rows_int8_M32_K5120_N248320_wg_g256", 256, 7760, 1},
       {{.w = w(kInt8, 2304, 200064)}, 1, "linear_rows_int8_M1_K2304_N200064", 64, 3126, 1},
       {{.w = w(kInt8, 2304, 1024)}, 1, "linear_step_int8_M1_K2304_N1024", 64, 16, 1},
       {{.w = w(kInt8, 2304, 1024)}, 3, "linear_rows_int8_M3_K2304_N1024", 64, 16, 1},
-      {{.w = w(kInt8, 2304, 64), .rule = Rule::OneRow, .input_split = 16}, 1, "linear_step_int8_M1_K2304_N64_KS", 1024, 1, 1},
-      {{.w = w(kInt8, 2304, 64), .rule = Rule::OneRow, .input_split = 16}, 8, "linear_step_int8_M8_K2304_N64", 1024, 1, 1},
+      {{.w = w(kInt8, 2304, 64), .one_row = true, .input_split = 16}, 1, "linear_step_int8_M1_K2304_N64_KS", 1024, 1, 1},
+      {{.w = w(kInt8, 2304, 64), .one_row = true, .input_split = 16}, 8, "linear_step_int8_M8_K2304_N64", 1024, 1, 1},
       // bf16: few outputs split K, rows in groups, the outputs somebody reads, rows in several launches
       {{.w = w(kBf16, 5120, 248320)}, 1, "linear_step_bf16_M1_K5120_N248320", 64, 3880, 1},
       {{.w = w(kBf16, 5120, 128)}, 1, "linear_step_bf16_M1_K5120_N128_C16_S16", 256, 8, 1},
@@ -336,14 +410,14 @@ void steps(l0::Context& ctx) {
       {{.w = w(kBf16, 5120, 128), .at_once = 32}, 64, "linear_step_bf16_M32_K5120_N128_C16_S16", 256, 8, 1, 2},
       {{.w = w(kBf16, 2304, 3072), .tiling = {16, 16}}, 8, "linear_step_bf16_M8_K2304_N3072_C16_S16", 256, 192, 1},
       // packed 4-bit groups: any row count, 32 a launch, in pairs of column tiles past 16 where that is asked for
-      {{.w = w(kPacked4, 6656, 3072)}, 5, fq4 + "_M8", 64, 192, 1},
-      {{.w = w(kPacked4, 6656, 3072), .pairs = true}, 16, fq4, 64, 192, 1},
-      {{.w = w(kPacked4, 6656, 3072)}, 17, fq4 + "_KS4_M32", 64, 192, 1},
-      {{.w = w(kPacked4, 6656, 3072), .pairs = true}, 48, fq4 + "_KS4_M32_C2", 64, 96, 1, 2},
-      {{.w = w(kPacked4, 6656, 3056), .pairs = true}, 32, fq4 + "_KS4_M32", 64, 191, 1},
-      {{.w = w(kPacked4, 9984, 6656), .three = true}, 8, fq4 + "_KS3_M8", 48, 416, 1},
-      {{.w = w(kPacked4, 9984, 6656), .three = true}, 16, fq4 + "_KS3_M16", 48, 416, 1},
-      {{.w = w(kPacked4, 9984, 6656), .three = true, .pairs = true}, 32, fq4 + "_KS3_M32", 48, 416, 1},
+      {{.w = w(kPacked4, 6656, 3072)}, 5, fq4 + "_M8", 0, 192, 1},
+      {{.w = w(kPacked4, 6656, 3072), .pairs = true}, 16, fq4, 0, 192, 1},
+      {{.w = w(kPacked4, 6656, 3072)}, 17, fq4 + "_KS4_M32", 0, 192, 1},
+      {{.w = w(kPacked4, 6656, 3072), .pairs = true}, 48, fq4 + "_KS4_M32_C2", 0, 96, 1, 2},
+      {{.w = w(kPacked4, 6656, 3056), .pairs = true}, 32, fq4 + "_KS4_M32", 0, 191, 1},
+      {{.w = w(kPacked4, 9984, 6656), .three = true}, 8, fq4 + "_KS3_M8", 0, 416, 1},
+      {{.w = w(kPacked4, 9984, 6656), .three = true}, 16, fq4 + "_KS3_M16", 0, 416, 1},
+      {{.w = w(kPacked4, 9984, 6656), .three = true, .pairs = true}, 32, fq4 + "_KS3_M32", 0, 416, 1},
       // dense bf16: 16 rows a launch
       {{.w = w(kDense, 6656, 256)}, 40, kernels::linear::kDenseRowsVariant, 64, 16, 1, 3},
   };
@@ -375,20 +449,84 @@ void steps(l0::Context& ctx) {
   CHECK(has(cut[0], "+512 5="));
   CHECK(has(cut[1], "+" + std::to_string(32 * 6656 * 2) + " 1="));
   CHECK(has(cut[1], "+" + std::to_string(512 + 32 * 1024 * 4) + " 5="));
+
+  // int8 codes over a packed weight: 16 rows a launch, 16 outputs a work-group, which has the size the binary requires; the
+  // binary of the weight's shape where the build holds one
+  Matrix codes = w(kPacked4, 6656, 3072);
+  codes.offsets = m.ptr();
+  using mqb::blocks::Rows;
+  const Rows rows{.form = Rows::Form::Int8, .data = m.ptr(), .scales = m.ptr(), .sums = m.ptr()};
+  const std::string any = "linear_rows_int8_int4_offset_M16", own = "K6656_N3072_" + any;
+  std::filesystem::remove(kernels::path(own));
+  for (const std::string& binary : {any, own}) {
+    if (binary == own) std::ofstream(kernels::path(own)) << own;
+    launches([&] { b.bound.clear(), mqb::blocks::StepLinear{.w = codes}.record(b.kernel(), b.launch(), 20, rows, m.ptr()); });
+    CHECK(ze_null::stream(0).contains(" gs=" + std::to_string(ze_null::kGroup) + ",1,1 n=192,1,1 "));
+    CHECK_EQ(b.bound.size(), size_t(2));
+    for (const Bench::Bound& l : b.bound) CHECK(l.binary == binary && l.x == 192 && l.y == 1);
+  }
+  codes.N = 2048;
+  launches([&] { b.bound.clear(), mqb::blocks::StepLinear{.w = codes}.record(b.kernel(), b.launch(), 1, rows, m.ptr()); });
+  CHECK(b.bound.size() == 1 && b.bound[0].binary == any && b.bound[0].x == 128);
+}
+
+// The one binary for any number of rows, by the weight's form; and the rows in front of a weight that is stored for turned ones.
+void rows_linear(l0::Context& ctx) {
+  using mqb::blocks::HadamardRows, mqb::blocks::RowsLinear;
+  Bench now{ctx};
+  l0::Mem w(ctx, l0::MemKind::Device, 4096), x(ctx, l0::MemKind::Device, 4096), y(ctx, l0::MemKind::Device, 4096), to(ctx, l0::MemKind::Device, 4096);
+  const auto bound = [&](const std::function<void()>& fn) {
+    launches([&] { now.bound.clear(), fn(); });
+    return now.bound;
+  };
+  for (const auto& [form, layout, binary] : {std::tuple{Matrix::Form::Bf16, 0u, "linear_rows_tiles_bf16"}, std::tuple{Matrix::Form::Fp8, 0u, "linear_rows_tiles_fp8"},
+                                             std::tuple{Matrix::Form::Int4, 1u, "linear_rows_tiles_int4"}})
+    for (const uint32_t rows : {1u, 8u, 9u, 16u, 31u, 64u}) {
+      Matrix m{.form = form, .K = 768, .N = 3072, .data = w.ptr(), .layout = layout};
+      const auto product = bound([&] { RowsLinear{m}.record(now.kernel(), now.launch(), rows, x.ptr(), y.ptr()); });
+      CHECK(product.size() == 1 && product[0].entry == "linear_rows_tiles" && product[0].binary.contains(binary));
+      const uint32_t each = product[0].binary.ends_with("_R16") ? 16 : 8;   // the rows a work-group takes
+      CHECK(each == 8 || rows > 8);
+      CHECK(product[0].x == 3072 / 16 && product[0].y == (rows + each - 1) / each);
+      const auto columns = bound([&] { RowsLinear{m}.unpack(now.kernel(), now.launch(), y.ptr(), 1024, 1024); });
+      CHECK(columns.size() == 1 && columns[0].entry == "linear_rows_unpack" && columns[0].x == 64 && columns[0].y == 48);
+      const void* read = nullptr;
+      CHECK(launches([&] { read = HadamardRows::record(now.kernel(), now.launch(), rows, m, x.ptr(), to.ptr()); }).empty());
+      CHECK(read == x.ptr());
+      m.hadamard = 128;
+      const auto turned = bound([&] { read = HadamardRows::record(now.kernel(), now.launch(), rows, m, x.ptr(), to.ptr()); });
+      CHECK(read == to.ptr() && turned.size() == 1 && turned[0].entry == "experts_rotate_int3_x" && turned[0].x == 6 && turned[0].y == rows);
+      CHECK(turned[0].binary.contains("experts_rotate_int3_x_D768"));
+    }
+  for (const Matrix& m : {Matrix{.form = Matrix::Form::Int4, .K = 768, .N = 3072}, Matrix{.form = Matrix::Form::Packed4, .K = 768, .N = 3072}}) {
+    bool refused = false;
+    try {
+      (void)RowsLinear{m}.binary();
+    } catch (const std::logic_error&) {
+      refused = true;
+    }
+    CHECK(refused);
+  }
 }
 }  // namespace
 
 int main() {
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens: a machine's card lock is not asked for
+  unsetenv("B70_EXTRA_KERNELS");      // binaries for one shape are among what is tested
   ze_null::cards(1);
   ze_null::make_binaries();
   l0::Context ctx(0);
   steps(ctx);
+  rows_linear(ctx);
   Prompt p(ctx);
   p.products();
   for (const mqb::blocks::GemvShape& s : {model::qwen38().shape(mqb::blocks::LinearId::GateUp), model::qwen38().shape(mqb::blocks::LinearId::Down),
                                     model::qwen38().shape(mqb::blocks::LinearId::QkvZ), model::qwen38().shape(mqb::blocks::LinearId::OProj)})
     p.linear(s.K, s.N, s.layout, s.N == model::qwen38().shape(mqb::blocks::LinearId::GateUp).N);
+  p.one_launch(2048, 6144, false);    // the convolution's inputs
+  p.one_launch(2048, 3264, false);    // q || k || v || gate
+  p.one_launch(2048, 15360, true);    // gate || up
+  p.one_launch(7680, 2048, false);    // down
   p.others();
   std::printf("blocks_linear_test OK\n");
   return 0;

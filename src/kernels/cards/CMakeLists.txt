@@ -343,3 +343,8 @@ if(DFLASH_BUILT)
     b70_variant(cards SET dflash ROLE merge_cross 2304 ${R} NAME cards_step_M1_K2304_G9_S1_X_R${R}_sum)
   endforeach()
 endif()
+
+# Any rows of any width through two boxes in turn
+add_ocloc_kernel(cards_rows_sum SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/cards/rows_sum.cl
+                 DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cards/crossing.h ${CMAKE_CURRENT_SOURCE_DIR}/cards/wire.h
+                         ${CMAKE_CURRENT_SOURCE_DIR}/cards/mail.h)

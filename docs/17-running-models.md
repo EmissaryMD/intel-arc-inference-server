@@ -11,7 +11,7 @@ requests. How the engine works is in [04-architecture.md](04-architecture.md); m
 - [Speculative decoding](#speculative-decoding) and [reproducible output](#reproducible-output)
 - The models: [Qwen4-35B-A3B](#qwen4-35b-a3b), [Qwen3.8-Flash-Next](#qwen38-flash-next),
   [Qwen3.8-27B](#qwen38-27b), [Inkling 2 Mini](#inkling-2-mini), [d1-Omni-2B and d1-2B](#d1-omni-2b),
-  [Muse Glimmer 1.5](#muse-glimmer-15)
+  [Muse Glimmer 1.5](#muse-glimmer-15), [Mistral 5 Nano](#mistral-5-nano)
 
 `b70-decode`, the command-line decoder and benchmark, is in [18-development.md](18-development.md), environment
 variables in [environment-variables.md](environment-variables.md).
@@ -49,7 +49,7 @@ variables in [environment-variables.md](environment-variables.md).
 | `--api-keys FILE` | off | named keys, one a line with its sha256 and optional `max_concurrent=N` and `tokens_per_minute=N`, read again when the file changes. Every request must send one of them, `/metrics` too; a key past a limit gets 429. The name shows on the request log, the metrics and the traces. Not with `--api-key`. Without the flag, `B70_API_KEYS_FILE`; see [Per-user API keys](#per-user-api-keys) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
 | `--session-lookup` | off | draft repeats from earlier recordings (`--session-record`) and from tracked files, unless `--spec` is `off`. The server builds and refreshes the store while idle. `b70-lookup <model> add-tree DIR` names a directory of files and `drop-tree DIR` drops it, `status` (the default) shows the store, `rebuild` builds it at once and `forget` deletes the recordings, the named directories and the store (with the server stopped); the tool is built from source with the engine |
-| `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way. Qwen4-35B-A3B takes `gpu` only: the CPU computes no experts of its form |
+| `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next, Mistral 5 Nano and Qwen4-35B-A3B: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way. Qwen4-35B-A3B takes `gpu` only: the CPU computes no experts of its form |
 | `--weights-cache DIR` | off | every chat model: keep the repacked weights in `DIR`, so a later load of the same checkpoint on as many cards reads them instead of repacking every layer. Qwen3.8-Flash-Next takes 52.5 GB there, and its load on a PCIe 3.0 NVMe 42 s instead of 70 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes 400 MB/s). Each checkpoint and number of cards has its own entry, and an engine version with another layout replaces it ([13-loader.md](13-loader.md#how-a-load-runs)) |
 | `--vision off\|on\|P` | `off` | image input: the model's vision tower, on the card with the most memory left (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini and Muse Glimmer 1.5 have their own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
 | `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). Muse Glimmer 1.5 scales to at most 4,096 tokens of 28 x 28 pixels, fewer under a smaller value (N / 784). The tower's scratch on its card grows with it |
@@ -65,7 +65,7 @@ A flag that belongs to another model is answered at startup, before a card opens
 server says so in one line and starts: `--host-experts` and `--n-gram-location` on a model without experts in host memory or
 an n-gram table print "--n-gram-location has no effect on <model> (it has no n-gram table)". Where its promise cannot be kept
 the start is refused with the reason: the flags for writing text and for images on d1-Omni-2B and d1-2B, `--vision-min-pixels`
-outside the Qwen family, `--kv-cache` on Muse Glimmer 1.5.
+outside the Qwen family, `--kv-cache` on Muse Glimmer 1.5, `--kv-cache int8` on Mistral 5 Nano.
 
 `--prefill-chunk` trades memory for prompt speed: a wider chunk reads the weights fewer times, and its scratch takes
 memory from the context or from the experts held on the card. `auto` takes the width in the model's settings for the
@@ -126,6 +126,7 @@ request as with several, whatever `--max-len`, `--prefill-backend` or `--kv-cach
 | Qwen3.8-27B | `1` | `tp` | `tp` on one pair | `replica-tp` |
 | Inkling 2 Mini | `1` | `tp` | `tp` on one pair | `replica-tp` from 3 requests |
 | Muse Glimmer 1.5 | `1` | `tp` | `tp` on one pair | `replica-tp` |
+| Mistral 5 Nano | refused | `tp` | `tp` on one pair | `tp` on one pair |
 | d1-Omni-2B, d1-2B | `1` | `1` | `1` | `1` |
 
 It takes one card, and the `parallel:` line at startup says why, when the two cards cannot reach each other's memory. To
@@ -149,6 +150,7 @@ runs on the first pair. `--parallel tp` over four cards is refused.
 | Qwen3.8-27B | 8 | 16 | 16 | 32 |
 | Inkling 2 Mini | 8 | 16 | 16 | 32 |
 | Muse Glimmer 1.5 | 8 | 16 | 16 | 32 |
+| Mistral 5 Nano | - | 16 | - | - |
 
 - **One shared pool.** The requests share a pool of KV cache pages (2,048 tokens each). Any one may grow to the whole
   pool, up to `--max-len`, while the others are short or idle. Startup prints the pool: `kv pool: 66 pages of 2048 (135168
@@ -158,7 +160,7 @@ runs on the first pair. `--parallel tp` over four cards is refused.
 - **Idle conversations.** A finished conversation keeps its pages until another request needs them. The one idle longest
   gives them back first, and its next turn comes back from the prefix cache in host memory, or from
   `--prefix-cache-disk` when newer conversations needed that memory.
-- **A full pool.** On Qwen3.8-Flash-Next and Qwen4-35B-A3B the pool first grows into the memory that holds routed
+- **A full pool.** On Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano the pool first grows into the memory that holds routed
   experts, which are then read from host memory until the pages go back: one request can use the model's whole context
   where the cards and host memory hold it. On Muse Glimmer 1.5 with `--prefill-backend l0` it
   grows into the memory that holds bf16 copies of weights, and prompts are read a little slower until the pages go back.
@@ -634,9 +636,9 @@ correct guess is a token almost for free, and a wrong one is discarded, so the m
 
 | `--spec` | what drafts | drafts a step |
 |---|---|---|
-| `auto` (the default) | the model's DFlash 2 drafter when it is in the Hugging Face cache, else its own head | as below |
-| `mtp` | the model's own head: the MTP head of the Qwen models, the DSpark drafter of Inkling 2 Mini | up to 3; DSpark up to 7 |
-| `dflash` | a separate draft model: DFlash 2, or DSpine for Qwen3.8-27B | up to 7; DSpine and Muse Glimmer 1.5 up to 15 |
+| `auto` (the default) | the model's DFlash 2 drafter when it is in the Hugging Face cache, else its own head; on Mistral 5 Nano always its own | as below |
+| `mtp` | the model's own head: the MTP head of the Qwen models, the drafting layer of Mistral 5 Nano, the DSpark drafter of Inkling 2 Mini | up to 3; DSpark up to 7 |
+| `dflash` | a separate draft model: DFlash 2, or DSpine for Qwen3.8-27B | up to 7; DSpine, Muse Glimmer 1.5 and Mistral 5 Nano up to 15 |
 | `off` | nothing | |
 
 Each round the engine decides for all requests together who gets how many drafts, from how likely each draft is to be
@@ -650,6 +652,7 @@ startup line `spec:` names the drafter.
 | Qwen3.8-27B | `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` | 1.2 GB |
 | Inkling 2 Mini | `urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound` | 0.4 GB |
 | Muse Glimmer 1.5 | `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` | 1.75 GB |
+| Mistral 5 Nano | its own layer, in the checkpoint | - |
 
 The bf16 releases these were made from (`incoai/Qwen4-35B-A3B-DFlash2`, `incoai/Qwen3.8-Flash-Next-DFlash2`,
 `z-lab/Qwen3.8-27B-DFlash2`) load too, as int8. On two cards Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B draft
@@ -682,19 +685,19 @@ or after a prefix cache hit on an earlier prompt. Greedy requests repeat as they
 
 ## Which models, and what each supports
 
-| | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Qwen3.8-27B | Inkling 2 Mini | Muse Glimmer 1.5 | d1-Omni-2B, d1-2B |
-|---|---|---|---|---|---|---|
-| cards | 1, 2 or 4 | 2 or 4 | 1, 2 or 4 | 1, 2 or 4 | 1, 2 or 4 | 1 |
-| `tp` | yes | yes | yes | yes | yes | no |
-| `replica` | yes | no | yes | yes | yes | no |
-| `--spec mtp` | MTP head | MTP head | MTP head | DSpark | none | none |
-| `--spec dflash` | DFlash 2 | DFlash 2 | DFlash 2, DSpine | DFlash 2 | DFlash 2 | none |
-| `--kv-cache int8` | yes | yes | yes | yes | no: its own 4-bit cache | no KV cache |
-| `--prefill-backend l0-int8` | yes | yes | yes | yes | yes | d1-Omni-2B |
-| images | yes | yes | yes | yes | yes | no |
-| structured output | yes | yes | yes | yes | yes | own answer types |
-| trained context | 1,048,576 | 262,144 | 262,144 | 1,048,576 | 1,048,576 | 65,536 |
-| KV cache per position, bf16 | 20.18 KiB | 24.21 KiB | 64 KiB | 32 KiB | 4.06 KiB (4-bit) | - |
+| | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Qwen3.8-27B | Inkling 2 Mini | Muse Glimmer 1.5 | Mistral 5 Nano | d1-Omni-2B, d1-2B |
+|---|---|---|---|---|---|---|---|
+| cards | 1, 2 or 4 | 2 or 4 | 1, 2 or 4 | 1, 2 or 4 | 1, 2 or 4 | 2 | 1 |
+| `tp` | yes | yes | yes | yes | yes | yes | no |
+| `replica` | yes | no | yes | yes | yes | no | no |
+| `--spec mtp` | MTP head | MTP head | MTP head | DSpark | none | MTP layer | none |
+| `--spec dflash` | DFlash 2 | DFlash 2 | DFlash 2, DSpine | DFlash 2 | DFlash 2 | DFlash 2 | none |
+| `--kv-cache int8` | yes | yes | yes | yes | no: its own 4-bit cache | no: its own FP8 cache | no KV cache |
+| `--prefill-backend l0-int8` | yes | yes | yes | yes | yes | no | d1-Omni-2B |
+| images | yes | yes | yes | yes | yes | no | no |
+| structured output | yes | yes | yes | yes | yes | yes | own answer types |
+| trained context | 1,048,576 | 262,144 | 262,144 | 1,048,576 | 1,048,576 | 1,048,576 | 65,536 |
+| KV cache per position, bf16 | 20.18 KiB | 24.21 KiB | 64 KiB | 32 KiB | 4.06 KiB (4-bit) | 5.04 KiB (FP8) | - |
 
 A checkpoint of another model is refused at startup by name.
 
@@ -803,6 +806,8 @@ routing profile. `--host-experts` picks how the experts in host memory are serve
 - `auto` (the default) computes them on the CPU or reads them over PCIe into the card, whichever a measurement at
   startup and during serving shows to be faster;
 - `gpu` always reads them over PCIe; `cpu` always computes them on the CPU.
+
+The cards' memory that the context has not used yet holds copies of them, and while every expert has one, neither path runs.
 
 Qwen4-35B-A3B's are always read over PCIe, and `--host-experts cpu` is refused there before a card opens.
 
@@ -1185,3 +1190,47 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
   content.
 - **Refused flags:** `--max-num-seqs` above 8 on one card, 16 on two or 32 on four, `--spec mtp` / `lookup`,
   `--kv-cache` and `--vision-min-pixels` are refused by name.
+
+## Mistral 5 Nano
+
+Mistral's 95B hybrid mixture-of-experts model, with a context of up to 1,048,576 tokens, tool calls and its own drafter. The
+checkpoint is our export of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, 60 GB, with the projections of its delta net in int4 (group
+64) and everything else as released.
+
+```sh
+hf download urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound
+
+# two cards, up to 1,048,576 tokens
+b70-serve urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound
+# 16 requests
+b70-serve urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound --max-num-seqs 16
+```
+
+What it does not do:
+
+- It runs on two cards (`tp`) and on no other number: one card is refused, and with four cards the server uses one pair.
+- It takes up to 16 requests at once.
+- It has the bf16 prompt pass alone (`--prefill-backend l0`, the default). `l0-int8` is refused:
+  `Mistral 5 Nano does not run with --prefill-backend l0-int8; use l0, the default`
+- It keeps its K/V cache in FP8, the form it was trained with. `--kv-cache int8` is refused:
+  `Mistral 5 Nano has no int8 K/V cache; drop --kv-cache int8`
+- It reads no images, though the checkpoint has an image tower: image parts are refused, and so is `--vision on`
+
+What to know:
+
+- **Context and memory.** A position takes 6.2 KiB of the [shared pool](#several-requests-at-once), 5.0 KiB with `--spec off`.
+  Any request may grow to the trained 1,048,576 tokens. With 16 requests the pool holds up to 1,900,544 tokens. What the pool
+  needs beyond the free memory it takes from the routed experts, which are then read from host memory or computed by the CPU
+  (`--host-experts`), so keep 8 GB of RAM free for them beside the [prefix cache](#host-memory).
+- **Speculative decoding.** `--spec auto` and `--spec mtp` draft up to three ids with the model's own MTP layer, which is in the
+  checkpoint. `--spec dflash` takes the DFlash 2 drafter `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`, up to 15 ids; the MTP layer
+  is the faster one. The answers carry the same ids with drafts and without.
+- **Tool calls** come back in OpenAI's and Anthropic's form, several in one answer too, and
+  [structured output](#structured-output) holds an answer to a schema.
+- **Reasoning.** The model opens its reasoning itself, which comes back as `reasoning_content`. `reasoning_effort` is `low`
+  (the default), `high` or `max`. With `enable_thinking` false the server closes the reasoning the model opens.
+- **Sampling.** A request that names nothing is sampled at temperature 1 with `min_p` 0.005, as the release says.
+- **The release itself** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63 GB) runs with the same flags; it leaves 1.5 GB less of
+  each card for the context and the experts.
+
+[benchmarks.md](benchmarks.md) lists its speeds.
