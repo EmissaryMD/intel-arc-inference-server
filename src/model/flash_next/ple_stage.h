@@ -111,6 +111,8 @@ class Q4PleStage {
   void set_ring(size_t slot, const uint32_t* ids, size_t n) {
     for (size_t at = slot; at < kRing; at += kPleRing) std::copy_n(ids, n, ring_.begin() + at);
   }
+  // The history of another request's, which stands at the same position.
+  void take_ring(const Q4PleStage& from) { ring_ = from.ring_; }
   // The last stage()'s ids of row m (u64 [16]) - the check against the card's ids_out.
   const uint64_t* staged_ids(uint32_t m) const { return &last_[size_t(m) * kHeads]; }
   Q4PleReader& reader() const { return rd_; }

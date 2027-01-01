@@ -1,46 +1,51 @@
 #pragma once
-// MQBCopier: every copy of a chat's state and KV rows between the cards and host memory, both ways, for any number of
+// MQBCopier: every copy of a chat's state and KV rows between the cards and the prefix cache, both ways, for any number of
 // cards and slots. A model's adapter says where a slot's things lie, as pieces; the copier owns the lists the copies
 // run on, their order, the waits, and what has ended or failed.
 //
-// - A restore (host memory to the cards) runs beside the cards' steps. The slot it fills gets no other call until
-//   restored(slot) says the copies have ended, or restore_wait(slot) has waited for them; what a model must do then
-//   (a history it keeps in host memory) is the `after` the restore was given, called once, on the thread that asks.
-// - A save (the cards to host memory) runs beside the steps too. A slot's state is rewritten by its next call, so that
-//   call asks state_wait(slot) first; rows are kept as they are by the page pool (MQBMnemosyne::reading) until
-//   saved() says every save has ended, or save_wait() has waited.
-// - Inside a prompt pass's hook (hook_open .. hook_close) the saves of rows go to one list for the time of the hook:
-//   the pass's own, where it gives one (they then run in the pass's order and the pass waits for them), else the
-//   copier's list for hooks, beside the next chunks.
+// The prefix cache is ordinary memory of the process, which a short machine may take away for a while. A card never touches
+// it: its copies end in a ring, a small amount of memory the cards and the process both reach, and threads of the copier's
+// own carry the bytes between the ring and the cache. They alone wait for the cache's memory. So a copy has two halves, and
+// who asks after it asks after the half that concerns it:
+//
+// - A save (the cards to the cache). What the cards still read of it is over once its bytes lie in the ring: that is what a
+//   slot's next call waits for (state_wait), what the page pool hands pages out by (reads_ended) and what a pass's staging
+//   waits for (staging). It takes a copy engine's time, whatever the machine's memory does. The save itself has ended when
+//   the bytes lie in the cache (ended, save_wait).
+// - A slot's state is written over by its next call, so all of a state goes into the ring at once, or, where the ring has no
+//   room for it now, the save is left out: a prefix cache may lack an entry. Rows stay as they are on the cards while the
+//   page pool keeps them (MQBMnemosyne::reading), so a save of rows waits for room in the ring, part by part. Where their
+//   pages are needed first, what has not started is left out (reads_wait).
+// - A restore (the cache to the cards). The threads fill the ring's parts and start each part's copy to its cards as soon as
+//   it is filled. The slot gets no other call until restored(slot) says that all of it has ended, or restore_wait(slot) has
+//   waited for it; what a model must do then (a history it keeps in host memory) is the `after` the restore was given,
+//   called once, on the thread that asks. The ring keeps parts for restores alone: a hit never waits for the saves.
 // - A state's image that a pass copies on a card first (a staging, a shadow, a slot's image of a point inside the
 //   pass) is memory the pass writes again. The pass gets it from staging() each time it is about to write it, and
-//   the copier gives it out once the last save has read it; so its copies to host memory run beside the next chunks
-//   and no pass keeps a list or an event for them. A state saved in a hook as it lies on the card has ended when the
-//   hook closes.
+//   the copier gives it out once the last save has read it; so its copies run beside the next chunks and no pass keeps a
+//   list or an event for them.
 // - Strided rows past the reach of the driver's 2D copy in their allocation (kCopyRowsReach) go through a small
 //   allocation on their card, in slices, on the card's list for rows whatever they belong to: one after the other
 //   there, with no wait. That holds for every model.
-// - A copy that failed throws from the call that appended it or from the wait that met it. The slot's session is then
-//   unknown: nothing of it is stored, and its request reads its prompt again (PrefixSlots).
+// - A copy that failed throws from the call that asks after it. The slot's session is then unknown: nothing of it is
+//   stored, and its request reads its prompt again (PrefixSlots).
 // - A caller that reads a save's image or steps a restored slot right after the call (a tool, a test) leaves
-//   save_beside and restore_beside off: the calls then return with their copies ended, in a hook too. The server
-//   turns them on.
+//   save_beside and restore_beside off: the calls then return with their copies ended. The server turns them on.
 //
-// The prompt's head image (PlaceEngine::load_head) is no card buffer and does not pass through here.
-//
-// Threads: any thread may call; a call holds the copier until it returns (a card's thread asks state_wait before its
-// step while the scheduler's thread asks saved). An engine of several cards has one copier for all of them; each card
-// of --parallel replica has its engine's own.
-#include <algorithm>
+// Threads: any thread may call; a call holds the copier until it returns or waits. The copier's own threads sleep while
+// nothing is on its way. An engine of several cards has one copier for all of them; each card of --parallel replica has its
+// engine's own.
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
-#include <stdexcept>
-#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -101,11 +106,6 @@ struct CopyList {
   virtual void zero(void* dst, size_t bytes) = 0;
   virtual bool done() = 0;   // every copy appended so far has ended; throws where one failed
   virtual void wait() = 0;   // ... waited for
-  // ... waited for at most `timeout_ns`: false when they still run
-  virtual bool wait(uint64_t /*timeout_ns*/) {
-    wait();
-    return true;
-  }
   // A mark: the point of the list where the last copy appended between mark_open() and mark_close() ends. reached()
   // says that everything up to it has ended and wait_mark() waits for that, whatever was appended behind it. 0 is a
   // mark already reached (nothing was appended); kWhole stands for the list's end as it is when it is asked, which a
@@ -120,504 +120,208 @@ struct CopyList {
   virtual size_t slice_bytes() { return 0; }
 };
 
-// A prompt pass's own list as a CopyList: anything with copy(dst, src, bytes) and
-// copy_2d(dst, dst_pitch, src, src_pitch, width, rows). The pass executes it and waits for it.
-template <class L>
-struct PassList final : CopyList {
-  explicit PassList(L& list) : list_(list) {}
-  void copy(void* dst, const void* src, size_t bytes) override { list_.copy(dst, src, bytes); }
-  void copy_rows(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows) override {
-    list_.copy_2d(dst, dst_pitch, src, src_pitch, width, rows);
-  }
-  void zero(void*, size_t) override {}   // a save writes no zeros
-  bool done() override { return true; }
-  void wait() override {}
-  using CopyList::wait;
-
- private:
-  L& list_;
-};
+// The part of `p` whose bytes lie in [begin, end) of the image, its offsets counted from `begin`: at most three pieces (a row
+// cut at either end, the whole rows between).
+void cut(const CopyPiece& p, size_t begin, size_t end, std::vector<CopyPiece>& out);
 
 class MQBCopier {
  public:
-  // The copier's own lists on a card: restores, the saves of states, the saves of rows, and inside a prompt pass's
-  // hook the saves of rows and those of a state or an image. A wait for one kind does not wait for the others.
-  enum class Kind : uint8_t { Restore, State, Rows, Hook, HookState };
-  static constexpr size_t kKinds = 5;
+  // The copier's own lists on a card: restores, the saves of states, the saves of rows. A wait for one kind does not wait
+  // for the others.
+  enum class Kind : uint8_t { Restore, State, Rows };
+  static constexpr size_t kKinds = 3;
   using Lists = std::function<std::unique_ptr<CopyList>(uint32_t card, Kind kind)>;
+  // `bytes` of memory the cards and the process both reach.
+  using Memory = std::function<std::shared_ptr<uint8_t>(size_t bytes)>;
+  // The ring: its memory comes in allocations of `buffer` bytes and is given out in parts of `part` bytes, `hits` for
+  // restores and `saves` for saves, at least two states. One allocation is small, so that a card whose driver has moved it
+  // out has it back at once; a part is what one thread carries in less than a millisecond, so the first copies to the cards
+  // start at once and a short restore keeps all threads busy. The parts for restores are few: while they go round within the
+  // processor's cache, a byte costs the machine's memory one read, as where a card reads it there itself.
+  struct Sizes {
+    size_t buffer = size_t(32) << 20, part = size_t(2) << 20;
+    size_t hits = size_t(32) << 20, saves = size_t(640) << 20;
+    uint32_t threads = 0;   // 0: four a card, at most a third of the processors
+  };
 
-  MQBCopier(uint32_t cards, uint32_t slots, Lists lists)
-      : cards_(cards), lists_(std::move(lists)), own_(size_t(cards) * kKinds), slots_(slots), hooks_(cards) {}
+  MQBCopier(uint32_t cards, uint32_t slots, Lists lists, Memory memory);
+  ~MQBCopier();
   MQBCopier(const MQBCopier&) = delete("engines hold a pointer to it");
   MQBCopier& operator=(const MQBCopier&) = delete("engines hold a pointer to it");
 
   uint32_t cards() const { return cards_; }
+  // Before the first copy: other sizes than the default; and the ring and the threads made now, for states of `state_bytes`
+  // (else the first copy makes them).
+  void sizes(const Sizes& sizes);
+  void start(size_t state_bytes);
+  // What start(state_bytes) takes of the host's memory.
+  static size_t ring_bytes(const Sizes& sizes, size_t state_bytes);
   // Whether save, and whether restore, return with their copies still running (the server's way); off, they wait.
-  void save_beside(bool on) {
-    const std::lock_guard lock(mu_);
-    save_beside_ = on;
-  }
-  bool save_beside() const {
-    const std::lock_guard lock(mu_);
-    return save_beside_;
-  }
-  void restore_beside(bool on) {
-    const std::lock_guard lock(mu_);
-    restore_beside_ = on;
-  }
+  void save_beside(bool on);
+  bool save_beside() const;
+  void restore_beside(bool on);
 
   // ---- restore ----------------------------------------------------------------------------------------------------
   // `host` holds the image the pieces name; it stays as it is until the restore has ended. Several calls for a slot
   // add up to one restore (a state, then runs of rows); `after` runs when all of it has ended, inside the call that
-  // finds it so: it calls nothing of the copier. A slot's restore has ended when its own copies have: each call
-  // leaves a mark on the lists it used, so another slot's copies behind them are not waited for.
-  void restore(uint32_t slot, std::span<const CopyPiece> pieces, const void* host, std::function<void()> after = {}) {
-    check(pieces);
-    const std::lock_guard lock(mu_);
-    Slot& s = at(slot);
-    s.filling = true;
-    s.mark.resize(cards_, 0);
-    if (after) s.after.push_back(std::move(after));
-    const auto* h = static_cast<const uint8_t*>(host);
-    std::vector<uint8_t> open(cards_, 0);
-    const auto close = [&] {   // the copy a list held back for its mark is appended here, on a failure too
-      for (uint32_t c = 0; c < cards_; ++c)
-        if (std::exchange(open[c], 0)) s.mark[c] = own(c, Kind::Restore).mark_close();
-    };
-    try {
-      for (const CopyPiece& p : pieces) {
-        CopyList& l = own(p.card, Kind::Restore);
-        if (!std::exchange(open[p.card], 1)) l.mark_open();
-        if (p.zero) {
-          if (!p.plain()) throw std::logic_error("MQBCopier: a piece of zeros with a stride");
-          l.zero(p.dev, p.count * p.row_bytes);
-        } else if (p.plain()) {
-          l.copy(p.dev, h + p.at, p.count * p.row_bytes);
-        } else if (!far(p)) {
-          l.copy_rows(p.dev, p.dev_step(), h + p.at, p.host_step(), p.row_bytes, p.count);
-        } else {   // the strided copy ends in the card's slices, plain copies take them on: behind the rows' saves
-          s.far = true;
-          for_slices(p, [&](CopyList& rows, size_t i, size_t n, uint8_t* via) {
-            rows.copy_rows(via, p.row_bytes, h + p.at + i * p.host_step(), p.host_step(), p.row_bytes, n);
-            from_slices(rows, p, i, n, via, /*to_card=*/true);
-          });
-        }
-      }
-      close();
-      if (!restore_beside_) {
-        restore_ended(s, true);
-        finish(s);
-      }
-    } catch (...) {
-      try {
-        close();
-      } catch (const std::exception&) {   // the first error is the one that is thrown on
-      }
-      failed(slot);
-      throw;
-    }
-  }
+  // finds it so: it calls nothing of the copier. The pieces of one call do not overlap on a card, so its parts end in any
+  // order; the calls of one restore do not overlap either.
+  void restore(uint32_t slot, std::span<const CopyPiece> pieces, const void* host, std::function<void()> after = {});
+  // ... `bytes` that no card needs (a prompt's head image), to `to`, which stays there until the restore has ended.
+  void restore_host(uint32_t slot, void* to, const void* host, size_t bytes);
   // True once the slot's restore has ended (or none runs): its `after`s have run. Throws where a copy failed.
-  bool restored(uint32_t slot) {
-    const std::lock_guard lock(mu_);
-    Slot& s = at(slot);
-    if (!s.filling) return true;
-    try {
-      if (!restore_ended(s, false)) return false;
-    } catch (...) {
-      failed(slot);
-      throw;
-    }
-    finish(s);
-    return true;
-  }
-  void restore_wait(uint32_t slot) {
-    const std::lock_guard lock(mu_);
-    Slot& s = at(slot);
-    if (!s.filling) return;
-    try {
-      restore_ended(s, true);
-    } catch (...) {
-      failed(slot);
-      throw;
-    }
-    finish(s);
-  }
-  bool restoring(uint32_t slot) const {
-    const std::lock_guard lock(mu_);
-    return slot < slots_.size() && slots_[slot].filling;
-  }
+  bool restored(uint32_t slot);
+  void restore_wait(uint32_t slot);
+  bool restoring(uint32_t slot) const;
+  // The slot's restore is given up: no `after` of it runs, and no card writes the slot any more when the call returns. A
+  // thread may still read the cache for it: dropped_over() says when none does, of all restores given up.
+  void restore_drop(uint32_t slot);
+  bool dropped_over() const;
 
   // ---- save -------------------------------------------------------------------------------------------------------
-  // A prompt pass's hook on `card` starts: until hook_close(card) the card's saves of rows go to `pass` (the pass's
-  // own list, which it executes and waits for) or, without one, to the copier's list for hooks; they read positions
-  // that are final and run beside the pass's next chunks. A save of a state or an image in the hook that reads a
-  // staging (staging()) runs beside them too: the copier holds the staging back until it has been read. One that
-  // reads anything else - a state as it lies on the card - has ended when hook_close returns.
-  void hook_open(uint32_t card, CopyList* pass = nullptr) {
-    const std::lock_guard lock(mu_);
-    hooks_.at(card) = {true, pass};
-  }
-  void hook_close(uint32_t card) {
-    const std::lock_guard lock(mu_);
-    hooks_.at(card) = {};
-    if (std::ranges::any_of(reads_, [&](const Read& r) { return r.card == card && !r.staged; }))
-      ending([&] { drain(card, Kind::HookState); });
-  }
-  // The memory a prompt pass is about to write a state's image into (a staging on a card, a shadow, a slot's image of
-  // a point inside the pass): `base` again, once no save still reads any of its `bytes`. A pass writes such memory
-  // only through this call, so an image is never written while its last copy to host memory runs.
-  uint8_t* staging(void* base, size_t bytes) {
-    const std::lock_guard lock(mu_);
-    auto* const b = static_cast<uint8_t*>(base);
-    if (std::ranges::none_of(stagings_, [&](const auto& x) { return x.first <= b && b + bytes <= x.first + x.second; }))
-      stagings_.emplace_back(b, bytes);
-    for (bool again = true; again;) {
-      again = false;
-      for (const Read& r : reads_)
-        if (r.dev < b + bytes && b < r.dev + r.bytes) {
-          drain(r.card, r.kind);   // erases it
-          again = true;
-          break;
-        }
-    }
-    return b;
-  }
-  bool in_hook(uint32_t card) const {
-    const std::lock_guard lock(mu_);
-    return hooks_.at(card).open;
-  }
-  // The saves of earlier hooks on the copier's own lists have ended; with a bound (0: asked, not waited for), false
-  // when they still run.
-  void hook_wait() {
-    const std::lock_guard lock(mu_);
-    ending([&] {
-      for (uint32_t c = 0; c < cards_; ++c)
-        for (const Kind k : {Kind::Hook, Kind::HookState}) drain(c, k);
-    });
-  }
-  bool hook_wait(uint64_t timeout_ns) {
-    const std::lock_guard lock(mu_);
-    for (uint32_t c = 0; c < cards_; ++c)
-      for (const Kind k : {Kind::Hook, Kind::HookState})
-        if (CopyList* l = have(c, k); l && !l->wait(timeout_ns)) return false;
-    return true;
-  }
+  // The pieces go to the image at `host`, which nothing else writes or gives back until the save has ended. `state`: the
+  // slot's state, which its next call writes over (state_wait); else rows, which the page pool keeps, but for pieces that
+  // say otherwise (CopyPiece::rewritten) or read a staging: those go into the ring at once as a state does. Without
+  // save_beside the save has ended when the call returns. `after` runs once, on the thread that carried the save's last
+  // bytes into the cache, before the save counts as ended: it writes words of the image no card has, and nothing else. A
+  // save left out or failed never runs it.
+  void save(uint32_t slot, bool state, std::span<const CopyPiece> pieces, void* host, std::function<void()> after = {});
+  // A save of the slot's image of a point inside a prompt pass (memory the pass got from staging()): no step writes over
+  // it, so no call of the slot waits for it, but for the pieces that say so (CopyPiece::rewritten).
+  void save_image(uint32_t slot, std::span<const CopyPiece> pieces, void* host, std::function<void()> after = {});
+  // ... of bytes no card has (a prompt's head image).
+  void save_host(uint32_t slot, std::vector<uint8_t> from, void* host);
+  // Whether the ring has room for a state of `bytes` now.
+  bool room(size_t bytes);
 
-  // A prompt pass's copy of pieces into a staging of its own (card memory, or host memory the card sees), on a list
-  // the pass owns and waits for: the image a later save reads. Nothing of it is the copier's to wait for.
-  static void stage(CopyList& pass, std::span<const CopyPiece> pieces, void* staging) {
-    auto* h = static_cast<uint8_t*>(staging);
-    for (const CopyPiece& p : pieces) {
-      if (p.zero) continue;
-      if (p.plain()) pass.copy(h + p.at, p.dev, p.count * p.row_bytes);
-      else if (!far(p)) pass.copy_rows(h + p.at, p.host_step(), p.dev, p.dev_step(), p.row_bytes, p.count);
-      else   // a row a copy: the pass's list has no slices
-        for (size_t r = 0; r < p.count; ++r)
-          pass.copy(h + p.at + r * p.host_step(), p.dev + r * p.dev_step(), p.row_bytes);
-    }
-  }
+  // Before a call that writes over the slot's state: no card reads it any more for a save.
+  void state_wait(uint32_t slot);
+  // The memory a prompt pass is about to write a state's image into: `base` again, once no card reads any of its `bytes` for
+  // a save. A pass writes such memory only through this call.
+  uint8_t* staging(void* base, size_t bytes);
+  // The number up to which no save's rows are read on the cards any more, and the wait for all of them: what has not
+  // started by then is left out.
+  uint64_t reads_ended();
+  // ... and whether they read one behind number `after` up to `upto`, or are still to.
+  bool reads(uint64_t after, uint64_t upto);
+  void reads_wait();
 
-  // The pieces go to the image at `host`, which nothing else writes until the save has ended. `state`: the slot's
-  // state, which its next call rewrites (state_wait); else rows, which the page pool keeps. Without save_beside the
-  // save has ended when the call returns, inside a prompt pass's hook too (but for rows given to a pass's own list,
-  // which end with the pass); with it the caller asks saved() or save_wait() before it reads the image or gives its
-  // memory back. `after` runs once, when the save's copies on the copier's own lists have ended, inside the call that
-  // finds it so: at the latest the one that says every save has ended or the slot's next state_wait. It may write the
-  // image (words no card has) and calls nothing of the copier. A failed copy leaves no save known to be whole: the
-  // `after`s still to come never run.
-  void save(uint32_t slot, bool state, std::span<const CopyPiece> pieces, void* host, std::function<void()> after = {}) {
-    put(slot, state ? What::State : What::Rows, pieces, host, std::move(after));
-  }
-  // A save of the slot's image of a point inside a prompt pass (memory the pass got from staging()): no step rewrites
-  // it, so no call of the slot waits for it, but for the pieces that say so (CopyPiece::rewritten). The pass itself
-  // writes neither before staging() has waited for the save.
-  void save_image(uint32_t slot, std::span<const CopyPiece> pieces, void* host, std::function<void()> after = {}) {
-    put(slot, What::Image, pieces, host, std::move(after));
-  }
-  // Before a call that rewrites the slot's state: the saves of it, and of rows it may rewrite, have ended.
-  void state_wait(uint32_t slot) {
-    const std::lock_guard lock(mu_);
-    Slot& s = at(slot);
-    if (!s.state) return;
-    ending([&] {
-      for (uint32_t c = 0; c < cards_; ++c)
-        if (CopyList* l = have(c, Kind::State)) l->wait();
-    });
-    for (Slot& x : slots_) x.state = false;
-  }
-  // Whether every save on the copier's own lists has ended, a hook's too; save_wait waits for them.
-  bool saved() {
-    const std::lock_guard lock(mu_);
-    return all_saved();
-  }
-  void save_wait() {
-    const std::lock_guard lock(mu_);
-    drain_saves();
-  }
-  // The number of the last save, and whether the saves behind number `after` up to `upto` have ended, whatever others do.
-  uint64_t saves() const {
-    const std::lock_guard lock(mu_);
-    return saves_;
-  }
-  bool saved(uint64_t after, uint64_t upto) {
-    const std::lock_guard lock(mu_);
-    if (after < failed_) return all_saved();
-    ending([] {});
-    return std::ranges::none_of(saved_, [&](const Saved& v) { return v.number > after && v.number <= upto; });
-  }
-  bool saving(uint32_t slot) const {
-    const std::lock_guard lock(mu_);
-    return slot < slots_.size() && (slots_[slot].state || slots_[slot].rows);
-  }
+  // The saves by number, in the order of their calls: the last one's, and what became of those behind number `after` up to
+  // `upto`. Throws where one of them failed. Whole is said only of saves the copier knows to have ended so: asked after
+  // thousands of others were left out or failed, it says Left of older ones, whatever became of them.
+  enum class Saves : uint8_t { Run, Whole, Left };
+  uint64_t saves() const;
+  Saves ended(uint64_t after, uint64_t upto);
+  bool saved();       // every save has ended
+  void save_wait();   // ... waited for; throws where one failed since the last such call
+  bool saving(uint32_t slot) const;
+  // How long no part of a save has moved while some are on their way, in seconds (0: none is).
+  double still() const;
+
+  // Throws where two pieces of one call overlap on a card (restore and save ask it in builds with assertions).
+  static void check_apart(std::span<const CopyPiece> pieces);
 
  private:
+  using Clock = std::chrono::steady_clock;
+  // Bytes [from, from + bytes) of an image, which an operation carries as its own bytes [at, at + bytes).
+  struct Run {
+    size_t from = 0, at = 0, bytes = 0;
+  };
+  // A save or a restore on its way: its bytes [0, bytes) go part by part. They are those of the image its pieces name, close
+  // together: a short chat's state fills little of its image, and the rest takes no room in the ring.
+  struct Op {
+    bool save = false;
+    uint64_t number = 0;           // a save's
+    uint32_t slot = 0;
+    bool state = false;            // a save the slot's next call waits for
+    Kind kind = Kind::Restore;     // the list of its copies on each card
+    std::vector<CopyPiece> pieces;   // `at` in the operation's bytes
+    std::vector<Run> runs;           // where those lie in the image, in order
+    uint8_t* host = nullptr;         // the image
+    std::vector<uint8_t> own;      // save_host's bytes
+    uint8_t* to = nullptr;         // restore_host's
+    size_t bytes = 0, next = 0;    // those below `next` are on their way
+    uint32_t on_cards = 0, on_host = 0;   // its parts there
+    uint32_t appending = 0;        // ... of a restore's on_host, those a thread puts on the cards' lists now
+    bool left = false;             // no further part starts
+    std::exception_ptr error;
+    std::function<void()> after;
+    bool started() const { return next >= bytes; }
+    bool over() const { return started() && on_cards == 0 && on_host == 0; }
+  };
+  // Bytes [begin, begin + bytes) of an operation, and where they lie in the ring (null: they need none).
+  struct Part {
+    Op* op = nullptr;
+    uint8_t* ring = nullptr;
+    size_t begin = 0, bytes = 0;
+    std::vector<CopyPiece> pieces{};                     // cut to it
+    std::vector<std::pair<uint32_t, uint64_t>> marks{};  // the lists that carry its copies, and its last one's mark there
+  };
   struct Slot {
     bool filling = false;   // a restore runs
-    bool state = false;     // a save of its state may still run, on the copier's own lists
-    bool rows = false;      // ... of its rows
-    bool far = false;       // its restore has copies on the rows' lists (through the slices)
-    std::vector<uint64_t> mark;   // [card] its restore's last copy on the card's restore list (0: none there)
+    uint32_t fills = 0;     // ... its calls that have not ended
+    std::exception_ptr error;
     std::vector<std::function<void()>> after;
   };
+
+  enum class What : uint8_t { State, Rows, Image };
+  static void pack(Op& op);                  // its pieces, given as they lie in the image, into its own bytes
+  void put(uint32_t slot, What what, std::span<const CopyPiece> pieces, void* host, std::vector<uint8_t> own,
+           std::function<void()> after);
+  void fill(std::unique_ptr<Op> op, std::span<const CopyPiece> zeros, std::unique_lock<std::mutex>& lock);
+  void begin();                              // the ring and the threads
+  size_t parts_of(size_t bytes) const { return (bytes + sizes_.part - 1) / sizes_.part; }
+  Slot& at(uint32_t slot);
+  // A list and the lock its calls take. Taken with mu_ held or without, and mu_ never while one of these is.
+  struct Own {
+    std::mutex mu;
+    std::unique_ptr<CopyList> list;   // made at its first use
+  };
+  uint32_t list_of(const Op& op, const CopyPiece& p) const;   // where in own_
+  void help();                               // a thread's
+  void advance();                            // what the cards have ended, and the saves that find room now
+  bool next(Part& part);                     // work for a thread
+  void carry(const Part& part) const;        // ... done, without the lock
+  void carried(Part part, std::unique_lock<std::mutex>& lock);
+  bool start_part(Op& op);                   // a save's next one: its copies to the ring
+  std::exception_ptr append(Part& part);     // the part's copies between the ring and the cards, with mu_ or without
+  void fly(Part part);                       // ... and it is on its way
+  void to_cards(Part part, std::unique_lock<std::mutex>& lock);   // ... a restore's
+  void flies(Part part, std::exception_ptr error);
+  void landed(Part part);                    // the cards are through with it
+  void land(const std::function<bool(const Part&)>& which);   // ... waited for
+  void leave_out(Op& op);
+  void leaves(uint64_t number);              // a save's number, left out
+  void over(Op& op);                         // the last of it has ended: it goes
+  void moved() { moved_ = Clock::now(); }
+  void filled(Slot& s);                      // its restore has ended: its `after`s, or its error thrown
+  bool any_save() const;
+
   mutable std::mutex mu_;
+  std::condition_variable work_, done_;
   bool save_beside_ = false, restore_beside_ = false;
   uint32_t cards_;
   Lists lists_;
-  std::vector<std::unique_ptr<CopyList>> own_;   // [card x kind], made at their first use
+  Memory memory_;
+  Sizes sizes_;
+  std::vector<Own> own_;                         // [card x kind]
   std::vector<Slot> slots_;
-  struct Hook {
-    bool open = false;
-    CopyList* pass = nullptr;
-  };
-  std::vector<Hook> hooks_;   // by card
-  // What a save of a state or an image that may still run reads, and on which list; `staged`: memory a pass writes
-  // only through staging().
-  struct Read {
-    const uint8_t* dev;
-    size_t bytes;
-    uint32_t card;
-    Kind kind;
-    bool staged;
-  };
-  std::vector<Read> reads_;
+  std::vector<std::shared_ptr<uint8_t>> ring_;
+  std::vector<uint8_t*> hit_parts_, save_parts_;   // the free ones
+  size_t for_state_ = 0;                           // the parts rows leave to a state
+  std::deque<std::unique_ptr<Op>> ops_;            // in the order of their calls
+  std::deque<Part> flying_;                        // on the cards' lists, in the order they were appended
+  std::deque<Part> landed_;                        // saves' parts whose bytes lie in the ring
   std::vector<std::pair<const uint8_t*, size_t>> stagings_;
-  // The list's copies have ended, waited for: nothing reads through it any more.
-  void drain(uint32_t card, Kind k) {
-    if (CopyList* l = have(card, k)) l->wait();
-    std::erase_if(reads_, [&](const Read& r) { return r.card == card && r.kind == k; });
-  }
-
-  bool all_saved() {
-    bool ended = true;
-    ending([&] {
-      for (uint32_t c = 0; c < cards_ && ended; ++c)
-        for (const Kind k : {Kind::State, Kind::Rows, Kind::Hook, Kind::HookState})
-          if (CopyList* l = have(c, k); ended && l && !l->done()) ended = false;
-    });
-    if (!ended) return false;
-    for (Slot& x : slots_) x.state = x.rows = false;
-    reads_.clear();
-    return true;
-  }
-  void drain_saves() {
-    ending([&] {
-      for (uint32_t c = 0; c < cards_; ++c)
-        for (const Kind k : {Kind::State, Kind::Rows, Kind::Hook, Kind::HookState}) drain(c, k);
-    });
-    for (Slot& x : slots_) x.state = x.rows = false;
-  }
-  struct Saved {
-    uint64_t number = 0;
-    std::vector<uint64_t> mark;   // [card x kind] the save's last copy on that list (0: none there)
-    std::function<void()> after;   // may be empty
-  };
-  std::vector<Saved> saved_;   // the saves not known to have ended, in their order
-  uint64_t saves_ = 0;         // started so far
-  uint64_t failed_ = 0;        // the last one when a copy failed: up to there the lists themselves are asked
-  // `find` waits for saves' lists or asks them; then every save whose own copies have ended gets its `after`.
-  template <class F>
-  void ending(F&& find) {
-    try {
-      find();
-      for (size_t i = 0; i < saved_.size();) {
-        bool ended = true;
-        for (size_t l = 0; l < own_.size() && ended; ++l)
-          ended = saved_[i].mark[l] == 0 || own_[l]->reached(saved_[i].mark[l]);
-        if (!ended) {
-          ++i;
-          continue;
-        }
-        const std::function<void()> run = std::move(saved_[i].after);
-        saved_.erase(saved_.begin() + ptrdiff_t(i));
-        if (run) run();
-      }
-    } catch (...) {
-      saved_.clear();
-      failed_ = saves_;
-      throw;
-    }
-  }
-
-  Slot& at(uint32_t slot) {   // an engine's slots are added while it runs
-    if (slot >= slots_.size()) slots_.resize(slot + 1);
-    return slots_[slot];
-  }
-  CopyList* have(uint32_t card, Kind k) { return own_.at(size_t(card) * kKinds + size_t(k)).get(); }
-  CopyList& own(uint32_t card, Kind k) {
-    std::unique_ptr<CopyList>& l = own_.at(size_t(card) * kKinds + size_t(k));
-    if (!l) l = lists_(card, k);
-    return *l;
-  }
-  // the lists a slot's restore runs on
-  template <class F>
-  void for_restore(const Slot& s, F&& f) {
-    for (uint32_t c = 0; c < cards_; ++c) {
-      if (CopyList* l = have(c, Kind::Restore)) f(*l);
-      if (CopyList* l = s.far ? have(c, Kind::Rows) : nullptr) f(*l);
-    }
-  }
-  // Whether the slot's own restore copies have ended, waiting for them with `wait`: each card's restore list up to
-  // the slot's mark there, and the rows' lists whole where its far rows went through the slices.
-  bool restore_ended(const Slot& s, bool wait) {
-    bool ended = true;
-    for (uint32_t c = 0; c < cards_; ++c) {
-      CopyList* const l = have(c, Kind::Restore);
-      if (l && c < s.mark.size() && s.mark[c] != 0) {
-        if (wait) l->wait_mark(s.mark[c]);
-        else ended = l->reached(s.mark[c]) && ended;
-      }
-      if (CopyList* const rows = s.far ? have(c, Kind::Rows) : nullptr) {
-        if (wait) rows->wait();
-        else ended = rows->done() && ended;
-      }
-    }
-    return ended;
-  }
-  enum class What : uint8_t { State, Rows, Image };
-  void put(uint32_t slot, What of, std::span<const CopyPiece> pieces, void* host, std::function<void()> after) {
-    check(pieces);
-    const std::lock_guard lock(mu_);
-    Slot& s = at(slot);
-    auto* h = static_cast<uint8_t*>(host);
-    std::vector<uint8_t> open(own_.size(), 0);
-    const auto close = [&] {   // the copy a list held back for its mark is appended here, on a failure too
-      Saved v{++saves_, std::vector<uint64_t>(own_.size(), 0), std::move(after)};
-      for (size_t i = 0; i < own_.size(); ++i)
-        if (std::exchange(open[i], 0)) v.mark[i] = own_[i]->mark_close();
-      saved_.push_back(std::move(v));
-    };
-    const auto marked = [&](uint32_t card, Kind k) {   // the save's last copy on that list carries its mark
-      if (!std::exchange(open[size_t(card) * kKinds + size_t(k)], 1)) own(card, k).mark_open();
-    };
-    try {
-      for (const CopyPiece& p : pieces) {
-        const What what = p.rewritten ? What::State : of;
-        if (p.zero) {   // never read on a card: zeros in the image, so that it is the same whatever lay there
-          for (size_t r = 0; r < p.count; ++r) std::memset(h + p.at + r * p.host_step(), 0, p.row_bytes);
-          continue;
-        }
-        if (far(p)) {   // plain copies into the card's slices, the strided copy starts there: on the rows' list
-          s.rows = true;
-          marked(p.card, Kind::Rows);
-          for_slices(p, [&](CopyList& rows, size_t i, size_t n, uint8_t* via) {
-            from_slices(rows, p, i, n, via, /*to_card=*/false);
-            rows.copy_rows(h + p.at + i * p.host_step(), p.host_step(), via, p.row_bytes, p.row_bytes, n);
-          });
-          continue;
-        }
-        const Hook& hook = hooks_.at(p.card);
-        Kind kind = what == What::State ? Kind::State : Kind::Rows;
-        if (hook.open) kind = what == What::Rows ? Kind::Hook : Kind::HookState;
-        // a pass's own list carries the rows, in the pass's order
-        const bool on_pass = hook.pass && what == What::Rows;
-        CopyList& l = on_pass ? *hook.pass : own(p.card, kind);
-        if (!on_pass) marked(p.card, kind);
-        if (what != What::Image && !hook.open) (what == What::State ? s.state : s.rows) = true;
-        // what reads a staging is noted whatever it is (rows a pass copied aside too), and so is every state or image
-        // saved in a hook; a pass's own list is the pass's to wait for
-        const bool staged = std::ranges::any_of(stagings_, [&](const auto& x) {
-          return x.first <= p.dev && p.dev + p.dev_bytes() <= x.first + x.second;
-        });
-        if (&l == own_.at(size_t(p.card) * kKinds + size_t(kind)).get() &&
-            (staged || p.rewritten || of == What::Image || kind == Kind::HookState))
-          reads_.push_back({p.dev, p.dev_bytes(), p.card, kind, staged});
-        if (p.plain()) l.copy(h + p.at, p.dev, p.count * p.row_bytes);
-        else l.copy_rows(h + p.at, p.host_step(), p.dev, p.dev_step(), p.row_bytes, p.count);
-      }
-    } catch (...) {
-      after = {};   // a copy is missing: nothing is to be done behind it
-      try {
-        close();
-      } catch (const std::exception&) {   // the first error is the one that is thrown on
-      }
-      throw;
-    }
-    close();
-    if (!save_beside_) drain_saves();
-  }
-  void finish(Slot& s) {
-    s.filling = s.far = false;
-    s.mark.clear();
-    for (const auto& f : std::exchange(s.after, {})) f();
-  }
-  // The slot's restore is given up: its copies are waited for (they may still write), its `after`s never run.
-  void failed(uint32_t slot) {
-    Slot& s = at(slot);
-    s.after.clear();
-    for_restore(s, [](CopyList& l) {
-      try {
-        l.wait();
-      } catch (const std::exception&) {   // the first error is the one that is thrown on
-      }
-    });
-    s.filling = s.far = false;
-    s.mark.clear();
-  }
-  // A card's slices are its rows' list's: every piece that needs them runs there, in order behind what the list
-  // holds, so nothing is waited for. each(the rows' list, the first row, the rows, the slices) a slice.
-  template <class F>
-  void for_slices(const CopyPiece& p, F&& each) {
-    CopyList& rows = own(p.card, Kind::Rows);
-    uint8_t* const via = rows.slices();
-    const size_t most = via ? rows.slice_bytes() / p.row_bytes : 0;
-    if (most == 0)
-      throw std::logic_error("MQBCopier: rows past the strided copy's reach on card " + std::to_string(p.card) +
-                             ", which has no allocation for their slices");
-    for (size_t i = 0; i < p.count; i += most) each(rows, i, std::min(most, p.count - i), via);
-  }
-  // Rows i .. i + n - 1 of `p` between the card and the slices: one copy where they lie together on the card, else
-  // one a row.
-  static void from_slices(CopyList& l, const CopyPiece& p, size_t i, size_t n, uint8_t* via, bool to_card) {
-    const size_t step = p.dev_step(), copies = step == p.row_bytes ? 1 : n, bytes = n * p.row_bytes / copies;
-    for (size_t r = 0; r < copies; ++r) {
-      uint8_t* const dev = p.dev + (i + r) * step;
-      uint8_t* const at = via + r * p.row_bytes;
-      if (to_card) l.copy(dev, at, bytes);
-      else l.copy(at, dev, bytes);
-    }
-  }
-  // The pieces of one call do not overlap on a card, so a fill and a copy of one restore may run in either order. Two
-  // strided pieces may interleave (the halves of a row on two cards do, in the image): their rows are not compared.
-  static void check([[maybe_unused]] std::span<const CopyPiece> pieces) {
-#ifndef NDEBUG
-    check_apart(pieces);
-#endif
-  }
-
- public:
-  // Throws where two pieces of one call overlap on a card (restore and save ask it in builds with assertions).
-  static void check_apart(std::span<const CopyPiece> pieces) {
-    std::vector<const CopyPiece*> by(pieces.size());
-    for (size_t i = 0; i < pieces.size(); ++i) by[i] = &pieces[i];
-    std::ranges::sort(by, [](const CopyPiece* a, const CopyPiece* b) {
-      return a->card != b->card ? a->card < b->card : a->dev < b->dev;
-    });
-    for (size_t i = 1; i < by.size(); ++i)
-      if (by[i - 1]->card == by[i]->card && by[i - 1]->dev + by[i - 1]->dev_bytes() > by[i]->dev &&
-          !(by[i - 1]->count > 1 && by[i]->count > 1))
-        throw std::logic_error("MQBCopier: two pieces of one call overlap on card " + std::to_string(by[i]->card));
-  }
+  uint64_t saves_ = 0;                             // started so far
+  std::deque<uint64_t> left_;                      // the numbers of the last saves left out
+  std::deque<std::pair<uint64_t, std::exception_ptr>> failed_;
+  uint64_t let_go_ = 0;                            // the highest number either of the two no longer holds
+  std::exception_ptr error_;                       // the first since save_wait() was last asked
+  Clock::time_point moved_{};
+  std::vector<std::thread> threads_;
+  uint32_t carrying_ = 0;                          // threads that carry a save's part
+  bool looking_ = false, stop_ = false;            // looking_: one thread asks the cards' lists meanwhile
 };
 
 }  // namespace mqb::mnemosyne

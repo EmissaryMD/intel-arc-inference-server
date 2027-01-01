@@ -63,6 +63,7 @@
     "draft_behind_verify": { "1": { "requests": null, "source": { "basis": "estimate" } } },
     "plain_share": { "1": { "share": 0.65, "source": { "basis": "estimate" } } },
     "prompt_share": { "1": { "share": 0.6, "source": { "basis": "estimate" } } },
+    "shared_prompt": { "1": { "rows": null, "first_keeps": false, "source": { "basis": "estimate" } } },
     "draft_trees": false
   },
 

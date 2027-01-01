@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 // Where a prefill cuts a prompt into chunks - header-only and
 // dependency-free so every engine's planner cuts a prompt with the SAME function one card does. The chunk boundaries
@@ -42,13 +43,22 @@ inline uint32_t system_end_point(uint32_t system, uint32_t block, uint32_t grid)
   return system / step * step;
 }
 // The snapshot point a prompt pass from `restart` to `end` takes at `at` (system_end_point), 0: none. A new chat with
-// the same system prompt and tools then restores there (mqb::mnemosyne::PrefixCache::used says whether it is worth taking:
-// an earlier chat had them). It costs this pass one more call and a snapshot, about 55 ms on the card-expert MoE, once, and
+// the same system prompt and tools then restores there (whether the first chat takes it or the second is the settings'
+// choices.shared_prompt). It costs this pass one more call and a snapshot, about 55 ms on the card-expert MoE, once, and
 // saves every later chat the ids up to it, about 0.1 ms each: it needs a quarter of a block (512 ids) of the system
 // prompt still to read, what one later chat pays back. Without a grid it also needs a block after it: a short
 // pass takes other arithmetic there (the settings' prompt.int8_bf16_rows), and the cut must not leave one.
 inline uint32_t system_point(uint32_t at, uint32_t restart, uint64_t end, uint32_t block, uint32_t grid) {
   return at >= uint64_t(restart) + block / 4 && end >= uint64_t(at) + (grid > 1 ? 1 : block) ? at : 0;
+}
+// Whether the prompt read from `from` to `pos`, with its rows cut at `points` up to `end`, may have one more point at `to` behind
+// `pos`: a drafter's memory holds the `window` rows before a point, taken as they are read, and of those before `to` each is
+// taken already or still to come.
+inline bool takes_point(uint32_t to, uint32_t from, uint32_t pos, std::span<const uint32_t> points, uint32_t end, uint32_t window) {
+  const auto after = std::ranges::upper_bound(points, pos);
+  // the rows read since the point before were taken for the next one
+  const uint32_t next = after == points.end() ? end : *after, before = after == points.begin() ? from : std::max(from, *(after - 1));
+  return pos == before || next <= to || next - before <= window || to - pos >= window;
 }
 // Whether a hooked prefill's chunk that ends at `at`, inside a call that ends at `end`, ends at a snapshot point: a
 // block end or the call's grid point.

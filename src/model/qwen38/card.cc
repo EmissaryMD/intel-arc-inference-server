@@ -473,6 +473,7 @@ void Card::placed(uint32_t request, uint32_t pos, uint32_t pending) {
 void Card::restored(uint32_t request, uint32_t, std::span<const uint8_t>) {
   s_.requests.at(request).words->step.gdn_pend = 0;
 }
+void Card::taken(uint32_t request, uint32_t) { s_.requests.at(request).words->step.gdn_pend = 0; }
 
 void Card::media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) {
   RequestAt& q = s_.requests.at(request);

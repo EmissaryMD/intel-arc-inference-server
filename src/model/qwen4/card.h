@@ -94,6 +94,7 @@ class Card final : public FamilyCard {
   std::vector<mqb::speculation::CardRows> kv_tensors() const override;
   void saved(uint32_t request, uint32_t pos, std::span<uint8_t> image) override;
   void restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image) override;
+  void taken(uint32_t request, uint32_t from) override;
   size_t state_bytes() const override;
   uint64_t kv_key() const override;
   void placed(uint32_t request, uint32_t pos, uint32_t pending) override;
@@ -103,7 +104,7 @@ class Card final : public FamilyCard {
   uint32_t lend_pages(uint32_t pages) override;
   void take_back(uint32_t pages) override;
   bool wants_idle() const override { return experts_ && experts_->waits(); }
-  void idle() override { experts_->settle(); }
+  void idle(bool rests) override { experts_->settle(rests); }
 
   bool prompt_grouped() const override;
   mqb::prefill::PromptUnits& prompt_units(const PromptLists& prompt) override;

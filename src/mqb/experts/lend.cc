@@ -120,11 +120,11 @@ Lend::Lend(l0::Context& c, const Part& part, const Tier& tier, Walks walks, cons
     }
   }
 }
-void Lend::append_batch() {
+void Lend::append_batch(size_t batch) {
   const uint32_t slot = (head_ + inflight_) % 2;
   ev->host_reset(slot);
   size_t bytes = 0;
-  for (; next_ < copies.size() && bytes < kBatchBytes; ++next_) {
+  for (; next_ < copies.size() && bytes < batch; ++next_) {
     const Copy& c = copies[next_];
     if (c.cls >= 4 - level_) continue;   // in place: the table's level holds it
     ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
@@ -140,9 +140,8 @@ void Lend::set_level(uint32_t level) {
 }
 void Lend::write_table() {
   cur_ = at[level_];
-  if (filling_)   // the landed batches' copies (those the level does not hold already)
-    for (size_t i = 0; i < pub_; ++i)
-      if (copies[i].cls < 4 - level_) cur_[copies[i].row] = reinterpret_cast<uint64_t>(copies[i].dst);
+  for (size_t i = 0; i < pub_; ++i)   // the landed batches' copies (those the level does not hold already)
+    if (copies[i].cls < 4 - level_) cur_[copies[i].row] = reinterpret_cast<uint64_t>(copies[i].dst);
   for (const Group& g : reqs_)
     if (g.lent)
       for (const auto& [i, v] : g.rows) cur_[i] = v;
@@ -260,7 +259,7 @@ void Lend::reclaim_request(uint32_t g) {
 }
 void Lend::fill() {
   if (copies.empty() || filling_ || level_ == 4) return;
-  next_ = pub_ = 0;
+  next_ = pub_;
   head_ = inflight_ = 0;
   filling_ = true;
 }
@@ -269,26 +268,25 @@ void Lend::fill_now() {
   for (const Copy& c : copies)
     if (c.cls < 4 - level_) ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
   ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
+  pub_ = 0;
   set_level(4);
 }
-bool Lend::ready() const {
-  return (filling_ && (inflight_ == 0 || ev->signalled(head_))) || (ret_ && ret_->due());
-}
-bool Lend::lend() {
-  const bool landed = ret_ && land(ret_->poll());   // the segments whose copies have all landed: their rows in
+bool Lend::lend(size_t batch) {
+  const bool landed = ret_ && land(ret_->poll(batch));   // the segments whose copies have all landed: their rows in
   const size_t was = pub_;
   if (filling_ && inflight_ == 0) {   // a fill's first batches
-    append_batch();
-    if (next_ < copies.size()) append_batch();
+    append_batch(batch);
+    if (next_ < copies.size()) append_batch(batch);
   }
   while (filling_ && inflight_ > 0 && ev->signalled(head_)) {   // each landed batch: its rows in, the next on the list
     pub_ = end_[head_];
     head_ = (head_ + 1) % 2;
     --inflight_;
-    if (next_ < copies.size()) append_batch();
+    if (next_ < copies.size()) append_batch(batch);
   }
   if (filling_ && inflight_ == 0) {
     filling_ = false;
+    pub_ = 0;   // the level holds every copy
     set_level(4);
     return true;
   }
@@ -308,27 +306,30 @@ bool Lend::holds_all(uint32_t walk) const {
       if (const size_t row = size_t(i) * 2 * E_ + e; at[left][row] == host_[row] && !tier_->resident(i, e)) return false;
   return true;
 }
+// How many of the copies, from the first on, lie where a walk that leaves the table at `level` does not write.
+size_t Lend::untouched(uint32_t level) const {
+  return size_t(std::ranges::find_if(copies, [&](const Copy& c) { return c.cls < 4 - level; }) - copies.begin());
+}
 uint32_t Lend::left(bool staged, uint32_t walk) const {
-  // the most a prefill of this kind leaves lent
+  // the most a prefill of this kind leaves lent: what the table's level holds, or what the fill's copies make it up to
   const uint32_t cap = most_left(staged, walk);
-  if (filling_ && cap > level_) {
-    // the copies are placed by class, highest first: the ones level `cap` holds are in place once the fill passed them
-    size_t need = 0;
-    while (need < copies.size() && copies[need].cls >= 4 - cap) ++need;
-    if (need > 0 && next_ >= need) return cap;
-  }
-  return std::min(level_, cap);
+  if (cap <= level_) return cap;
+  const size_t need = untouched(cap), there = filling_ ? next_ : pub_;
+  return need > 0 && there >= need ? cap : level_;
 }
 bool Lend::reclaim(bool staged, uint32_t walk) {
-  const uint32_t level = left(staged, walk);
-  bool landed = false;   // the table holds a fill's landed batches past its level
-  if (filling_) {   // the batches in flight land first: the table holds the fill's first level and its landed batches
+  const uint32_t level = left(staged, walk), was = level_;
+  const size_t rows = pub_;   // the landed copies the table points at
+  if (filling_) {   // the batches in flight land first
     ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
-    landed = pub_ > 0;
+    pub_ = next_;
     filling_ = false;
     inflight_ = 0;
   }
-  if (level == level_ && !landed) return false;
+  // what landed past the level stays where this prompt does not write
+  const size_t kept = std::min(pub_, untouched(most_left(staged, walk)));
+  pub_ = kept > untouched(level) ? kept : 0;
+  if (level == was && rows == pub_) return false;
   set_level(level);
   return true;
 }

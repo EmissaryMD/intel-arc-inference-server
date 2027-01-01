@@ -12,7 +12,7 @@ enum class Holds : uint8_t { Rows, Weights };
 // One allocation. Device memory is not host-accessible; Host memory is
 // host-resident and device-visible; Shared migrates (used for the control block).
 // Host memory is the driver's own: no change of the process's pages takes it from a card in the middle of a copy. Short
-// of memory the machine may swap it out, and the driver stops a card meanwhile (common/host_memory.h).
+// of memory the machine may move it out, and a card that needs it waits until it is back (common/host_memory.h).
 // Reserved is an address range with nothing mapped (zeVirtualMemReserve, the size rounded up to the device's page for
 // it): mqb::mnemosyne::ElasticKv maps the card's physical memory into it and out of it, and unmaps it all before the range
 // is freed.

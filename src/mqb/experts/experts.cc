@@ -71,15 +71,15 @@ std::vector<Experts::Region> Experts::buffers() const {
 
 bool Experts::waits() const {
   if (!lend_) return false;
-  if (lend_->ready()) return true;
+  if (lend_->unfinished()) return true;
   for (const Request& r : requests_)
     if (r.free) return true;
   return false;
 }
 
-void Experts::settle() {
+void Experts::settle(bool rests) {
   if (!lend_) return;
-  bool now = lend_->lend();
+  bool now = lend_->lend(rests ? kRestBatchBytes : kBatchBytes);
   for (Request& r : requests_)
     if (r.free) {
       lend_->lend_request(r.group);

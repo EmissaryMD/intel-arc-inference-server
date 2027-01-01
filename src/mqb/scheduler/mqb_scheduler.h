@@ -29,6 +29,11 @@
 // request pauses, whether it writes or still reads its prompt (a lone answer first sends an older prompt away, once).
 // "length" is said of a request that reached its own.
 //
+// Requests with the same start: while one of them is read, the others stay in the queue, without a place or pages, and take nobody's
+// turn. The reading prompt's call ends at the last point they share, and each goes on behind it there, on its pages and
+// its state (SlotCacheIface::go_on). That point is stored too, for those who find no place then. A prompt others wait for
+// has the rank of the oldest of them. Each copy reads such a start once.
+//
 // Threading: submit() and cancel() may be called from any thread. Engine calls and callbacks run on the thread calling
 // tick() (the start() loop in the server, the test's own thread in tests) or, with several copies, on the thread of the
 // request's copy while its step runs; never two at once for one request, and with no scheduler lock held.
@@ -54,9 +59,12 @@ namespace mqb::scheduler {
 
 // The longest an idle server holds a waiting request for others still being rendered (MQBScheduler::holds).
 inline constexpr double kGatherS = 0.25;
-// The longest one unbroken wait of a request for the copies to host memory that read the place it would take: copies of
-// other chats' ends may follow each other without a gap.
-inline constexpr double kPlaceWaitS = 0.5;
+// The longest a copy without a request goes on with what its parts put off, from its last request's end: far more than it
+// takes, so that a server whose card stands goes to sleep.
+inline constexpr double kRestS = 5;
+// The longest an answer that needs a page sits rounds out for copies to the store of which nothing moves: then its page is
+// taken from them. A request that waits for a place has longer (mnemosyne::kStillS).
+inline constexpr double kPageStillS = 0.05;
 // The longest a request the pool had no pages for is not asked again while no place, page or chat changes.
 inline constexpr double kAskAgainS = 0.1;
 // The longest a step waits for the restores of the requests granted before it. A short one ends within it, and its request's

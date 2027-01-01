@@ -134,8 +134,15 @@ std::span<const uint32_t> spoiled();
 uint32_t steps_handed_off();
 // The experts' calls that took the rows of several chunks (Options::experts_together), every card's together.
 uint32_t experts_calls_together();
+// What comes while a prompt call runs: `f` is called as one begins and as one ends (`ends`), with its first run's request, where
+// that run's rows begin and how many they are. Empty: nothing.
+void in_prompt_calls(std::function<void(bool ends, uint32_t request, uint32_t pos, uint32_t rows)> f);
 // Whether a copy of it has pages to lend (at first it has).
 void lends_pages(bool on);
+// Work its first card puts off while the cards work, beside the experts' copies: `n` pieces, one taken each time the card is
+// asked (FamilyCard::idle); negative: each time fails. put_off(): how many are left.
+void puts_off(int64_t n);
+int64_t put_off();
 
 // The model's words for a history, computed over the whole of it.
 class SmallText {

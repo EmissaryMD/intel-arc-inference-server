@@ -11,7 +11,10 @@
 // arrives during a fill waits for two batches, not for the whole copy (~1 GB, ~0.1 s on the link), and the link never
 // idles between decode steps while a fill runs. Its first two go on the list at the first decode step, not at the
 // prompt's end: the copies of the prompt's snapshot, which that step waits for, are on the same copy engine and would
-// run behind them. The same bytes either way: bitwise.
+// run behind them. A prompt stops a fill. Its landed copies lie in the order of the regions, so those in regions the prompt
+// leaves alone are a run from the first on: they stay lent, and the next fill goes on behind them. Prompts that follow each
+// other closely therefore end a fill too; only one whose walk is wide enough to write over them takes them back. A server
+// without a request goes on with a fill in batches of kRestBatchBytes. The same bytes either way: bitwise.
 // A scratch wider than its narrow walks also lends its tails (the bytes past what a walk of Walks::narrow rows writes,
 // `tail` regions) and its far tails (past what one of Walks::wide rows writes, `far`), placed first: a prompt of narrow
 // chunks leaves both, one of wide chunks the far tails, only the widest walk takes them all back.
@@ -37,6 +40,9 @@ namespace mqb::experts {
 
 // A fill's batch: ~8 ms on the link, of which a prompt arriving during a fill waits for two at most.
 inline constexpr size_t kBatchBytes = size_t(96) << 20;
+// ... and of a server without a request, which asks every 2 ms: ~2 ms on the link, two of which keep it busy. The next
+// request's copies wait for no more than them.
+inline constexpr size_t kRestBatchBytes = size_t(24) << 20;
 
 // The rows of the prompt walks that leave a part of a wide scratch alone.
 struct Walks {
@@ -69,8 +75,9 @@ struct Lend {
   // before a decode step, when ready(): each landed batch's rows in and the next batch appended (the fill's, and a
   // segment's coming back: its rows once its last batch has landed). True when the table's rows changed (rows() to the
   // CPU's copy; with `replan` the levels changed too: the read ahead plans them again, Ahead::plan_levels).
-  bool lend();
-  bool ready() const;   // a fill has not started, or its or a segment's oldest batch has landed: lend() has work
+  // `batch`: the bytes of each batch appended.
+  bool lend(size_t batch = kBatchBytes);
+  bool unfinished() const { return filling_ || segments_copying(); }   // lend() has work, now or once a batch has landed
   // before a prompt: `staged` it may use the read ahead (else the kept regions' experts stay); `walk` its rows (up to
   // Walks::narrow the tails' and far tails' experts stay, up to Walks::wide the far tails'); true when the table's rows
   // changed
@@ -115,11 +122,12 @@ struct Lend {
   uint32_t level_ = 0;      // the table's level (while filling: the level the fill began from)
   bool filling_ = false;
   size_t next_ = 0;         // the running fill's next copy (copies [0, next_) appended)
-  size_t pub_ = 0;          // the running fill's copies [0, pub_) landed: their rows in the table
+  size_t pub_ = 0;          // copies [0, pub_) lie on the card, landed by this fill or one a prompt stopped: their rows are in
   uint32_t head_ = 0, inflight_ = 0;   // the oldest batch's slot, the batches on the list
   std::array<size_t, 2> end_{};        // [slot]: the copy past its batch's last
-  void append_batch();
+  void append_batch(size_t batch);
   void set_level(uint32_t level);
+  size_t untouched(uint32_t level) const;
   struct Group {
     std::vector<Copy> copies;
     std::vector<std::pair<size_t, uint64_t>> rows;   // table entry -> its copy

@@ -201,13 +201,14 @@ void run(uint32_t seed) {
 //   - a take that says false changed nothing, and one that says true left no page of the written range shared;
 //   - one request alone in a pool holds its pages in order (page i of the pool at index i), whatever happened before;
 //   - the figures for other threads are the pool's.
+uint64_t g_early = 0;   // times a page was free while a later copy still ran
 uint64_t g_tables = 0, g_ordered = 0;   // tables of two pages or more seen after a call, and those in order
 
 struct Card {
   std::vector<std::vector<uint32_t>> rows;    // [page][row]
   std::vector<std::vector<uint32_t>> table;   // [request][index]
   uint32_t copies = 0, waits = 0;
-  bool ended = true;
+  uint64_t started = 0, ended = 0;   // the copies to host memory, by number: those up to `ended` have read what they were to
 };
 
 void run_paged(uint32_t seed) {
@@ -230,14 +231,19 @@ void run_paged(uint32_t seed) {
                [&](uint32_t seq, uint32_t index, std::span<const uint32_t> entries) {
                  std::copy(entries.begin(), entries.end(), card.table.at(seq).begin() + index);
                }});
-  kv.add_copies({[&] { return card.ended; },
+  kv.set_copies({[&] { return card.ended; },
                  [&] {
-                   card.ended = true;
+                   card.ended = card.started;
                    ++card.waits;
                  }});
   std::vector<std::vector<uint32_t>> wrote(seqs);   // per request: the value at each position it holds KV for
   // the rows a copy reads, a page each: the request's rows below its position when the copy started
-  std::vector<std::pair<uint32_t, std::vector<uint32_t>>> read;
+  struct Read {
+    uint64_t number;
+    uint32_t page, first;   // the row of the page it reads first
+    std::vector<uint32_t> rows;
+  };
+  std::vector<Read> read;
   uint32_t next = 1;
   const auto check = [&] {
     std::vector<uint32_t> held(total, 0);
@@ -270,8 +276,7 @@ void run_paged(uint32_t seed) {
     CHECK_EQ(in_use + kv.pages_free(), total);
     CHECK_EQ(kv.free_now(), kv.pages_free());
     CHECK_EQ(kv.total_now(), total);
-    if (!card.ended)
-      for (const auto& [page, was] : read) CHECK(std::equal(was.begin(), was.end(), card.rows[page].begin()));
+    for (const Read& r : read) CHECK(std::equal(r.rows.begin(), r.rows.end(), card.rows[r.page].begin() + r.first));
     if (kv.pages_leaving() == 0)
       for (uint32_t p = 0; p < total; ++p)
         if (held[p] == 0)
@@ -333,20 +338,22 @@ void run_paged(uint32_t seed) {
       }
       case 8: {   // a copy to host memory starts to read its rows
         if (wrote[s].empty()) break;
-        card.ended = false;
-        kv.reading(s, uint32_t(wrote[s].size()));
-        for (uint32_t i = 0; i < kv.held(s); ++i) {   // its rows below its position, a page each
-          const uint32_t n = uint32_t(std::min<size_t>(wrote[s].size() - std::min<size_t>(wrote[s].size(), size_t{i} * kKvPage), kKvPage));
+        const uint32_t end = uint32_t(wrote[s].size()), begin = pick(0, 1) == 0 ? 0 : pick(0, end - 1);
+        kv.reading(s, begin, end, ++card.started);
+        for (uint32_t i = begin / kKvPage; i < kv.held(s) && i * kKvPage < end; ++i) {   // its rows, a page each
+          const uint32_t from = begin > i * kKvPage ? begin - i * kKvPage : 0, to = std::min(end - i * kKvPage, kKvPage);
           const std::vector<uint32_t>& page = card.rows[kv.pages_of(s)[i]];
-          if (n != 0) read.push_back({kv.pages_of(s)[i], std::vector<uint32_t>(page.begin(), page.begin() + n)});
+          read.push_back({card.started, kv.pages_of(s)[i], from, {page.begin() + from, page.begin() + to}});
         }
         break;
       }
-      case 9: {   // the copies end
-        card.ended = true;
-        read.clear();
+      case 9: {   // copies end, the first ones or all: a page that left is free once its own last copy has
+        const uint32_t before = kv.pages_leaving();
+        card.ended = card.started - pick(0, uint32_t(card.started - card.ended));
+        std::erase_if(read, [&](const Read& r) { return r.number <= card.ended; });
         kv.settle();
-        CHECK_EQ(kv.pages_leaving(), 0u);
+        g_early += kv.pages_leaving() < before && card.ended != card.started;
+        if (card.ended == card.started) CHECK_EQ(kv.pages_leaving(), 0u);
         break;
       }
       case 10: {   // a segment more
@@ -367,10 +374,10 @@ void run_paged(uint32_t seed) {
         break;
       }
     }
-    if (card.ended) read.clear();   // a call that had to wait for the copies
+    if (card.ended == card.started) read.clear();   // a call that had to wait for the copies
     check();
   }
-  card.ended = true;
+  card.ended = card.started;
   for (uint32_t s = 0; s < seqs; ++s) kv.give_back(s);
   kv.settle();
   CHECK_EQ(kv.pages_free(), kv.pages_total());
@@ -388,11 +395,11 @@ void ended_copies() {
     mqb::mnemosyne::MQBMnemosyne kv(3, 2, 2);
     kv.add_card({[&](std::span<const KvPool::Zero> pages) { zeroed += uint32_t(pages.size()); },
                  [&](uint32_t, uint32_t, uint32_t) { ++copies; }, [](uint32_t, uint32_t, std::span<const uint32_t>) {}});
-    kv.add_copies({[&] { return done; }, [&] { done = true; }});
+    kv.set_copies({[&] { return uint64_t(done); }, [&] { done = true; }});
     CHECK(kv.take(0, 100, 0));
     kv.wrote(0, 100);
     const uint32_t page = kv.pages_of(0)[0];
-    kv.reading(0, 100);
+    kv.reading(0, 0, 100, 1);
     done = ended;
     CHECK(kv.take(0, 101, 99, 100));
     CHECK_EQ(copies, ended ? 0u : 1u);
@@ -442,6 +449,7 @@ void four_cards() {
 int main() {
   for (uint32_t seed = 1; seed <= 200; ++seed) run(seed);
   for (uint32_t seed = 1; seed <= 100; ++seed) run_paged(seed);
+  CHECK(g_early > 0);
   ended_copies();
   four_cards();
   std::printf("kv_pool_model_test: 200 random sequences of 4000 calls each agree with the model; 100 sequences of 600 "

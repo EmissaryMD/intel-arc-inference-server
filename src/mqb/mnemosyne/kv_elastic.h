@@ -293,8 +293,10 @@ class SegmentReturns {
   bool busy() const { return !queue_.empty(); }
   // the oldest batch in flight has landed: poll() has work
   bool due() const { return !flight_.empty() && ops_.landed(flight_.front().slot); }
-  // The landed batches retired and the next appended; the segments whose every copy has landed, in order.
-  std::vector<uint32_t> poll() {
+  // The landed batches retired and the next appended, of `batch` bytes from now on where it is given; the segments whose
+  // every copy has landed, in order.
+  std::vector<uint32_t> poll(size_t batch = 0) {
+    if (batch != 0) batch_ = batch;
     std::vector<uint32_t> done;
     while (!flight_.empty() && ops_.landed(flight_.front().slot)) retire(done);
     fill();

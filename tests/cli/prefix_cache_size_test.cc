@@ -62,6 +62,21 @@ void table_places() {
   CHECK(place(next, kExperts, meminfo(128, 114), {.on = true, .is_auto = false, .gib = 0}).in_memory);
   const mqb::serve::TablePlace asked = place(next, kExperts, meminfo(128, 114), {.on = true, .is_auto = false, .gib = 22});
   CHECK(!asked.in_memory && asked.line.contains("no room for the prefix cache of 22 GiB"));
+  // the driver keeps half the machine's memory in place: on 128 GB Flash-Next's table with its experts is more than that, on 256 GB it is not,
+  // and Qwen4-35B-A3B's fits on 64 GB
+  const auto half = [&](uint64_t total, uint64_t available) {
+    cli::HostMemory m = meminfo(total, available);
+    m.driver = m.total / 2;
+    return m;
+  };
+  for (const PrefixAsk& ask : {own, none}) {
+    const mqb::serve::TablePlace past = place(next, 15'000'000'000, half(121, 116), ask);
+    CHECK(!past.in_memory);
+    CHECK_EQ(past.line, std::string("n-gram table: on the drive (auto: in host memory it needs 66 GiB with what lies beside it, and the graphics driver keeps "
+                                    "60 GiB in place)"));
+    CHECK(place(next, 15'000'000'000, half(256, 240), ask).in_memory);
+    CHECK(place(qwen4, kEmbedding, half(64, 60), ask).in_memory);
+  }
   // files that cannot be read a row at a time: host memory where the table fits, whatever the prefix cache gets
   model::HostTable disk = next;
   disk.from_drive = false;
@@ -109,8 +124,8 @@ int main() {
       fs::create_directories((root / path).parent_path());
       std::ofstream(root / path) << text;
     };
-    const auto read = [&](uint64_t ours = 0) {
-      return common::host_memory(ours, (root / "proc").string(), (root / "cg").string());
+    const auto read = [&] {
+      return common::host_memory((root / "proc").string(), (root / "cg").string());
     };
     const std::string g = std::to_string(uint64_t(1) << 30);
     const auto gb = [](uint64_t n) { return std::to_string(n << 30); };
@@ -125,8 +140,6 @@ int main() {
     put("cg/app/memory.stat", "anon " + gb(20) + "\nfile " + gb(10) + "\ninactive_file " + gb(6) + "\nactive_file " + g + "\n");
     CHECK_EQ(read().available, uint64_t(17) << 30);
     CHECK_EQ(read().total, uint64_t(40) << 30);
-    CHECK_EQ(read(uint64_t(30) << 30).available, uint64_t(17) << 30);
-    CHECK_EQ(read(uint64_t(31) << 30).available, uint64_t(100) << 30);   // the group is not charged with them
     put("proc/vmstat", "nr_free_pages 5\npswpin 10\npswpout 32\n");
     CHECK_EQ(common::host_swap((root / "proc").string()).moved, 42 * uint64_t(sysconf(_SC_PAGESIZE)));
     fs::remove_all(root);

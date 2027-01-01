@@ -126,7 +126,7 @@ int main() {
   // The host line: only non-zero parts, empty when nothing is pinned.
   CHECK_EQ(mqb::serve::vram_host_line({{"prefix cache", 0}}), std::string());
   CHECK_EQ(mqb::serve::vram_host_line({{"experts", 16700000000ull}, {"PLE table", 51800000000ull}}),
-           std::string("host memory: experts 16.7 GB, PLE table 51.8 GB (pinned)\n"));
+           std::string("host memory: experts 16.7 GB, PLE table 51.8 GB\n"));
   std::puts("vram_bars_test: OK");
   return 0;
 }

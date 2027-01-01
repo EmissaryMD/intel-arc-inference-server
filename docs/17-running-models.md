@@ -31,7 +31,7 @@ variables in [environment-variables.md](environment-variables.md).
 | `--draft-model PATH` | none | the draft model, a repo id or a directory. Without it `--spec dflash` and `--spec auto` take the model's DFlash 2 drafter from the Hugging Face cache; DSpine is always named. The drafters: [Speculative decoding](#speculative-decoding) |
 | `--kv-cache bf16\|int8` | `bf16` | how the context is stored; `int8` halves it (more context, more requests) |
 | `--prefill-backend l0\|l0-int8` | `l0` | the prompt pass: bf16, or int8 on the matrix engines, which is faster. On Qwen3.8-27B and Inkling 2 Mini it turns `--kv-cache int8` on. The int8 pass is a lossy approximation of the bf16 one: [16-int8-prefill.md](16-int8-prefill.md) |
-| `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off. See [host memory](#host-memory) |
+| `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in system RAM; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off. See [host memory](#host-memory) |
 | `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
 | `--thinking-key-file F` | off | sign `/v1/messages` thinking blocks with the key in `F` (32 bytes or more), shared by several servers behind one load balancer so a block one signed verifies on another; refused at start when `F` cannot be read. Off, each server makes and keeps its own key; see [Claude Code and other Anthropic API clients](#claude-code-and-other-anthropic-api-clients) |
@@ -55,7 +55,7 @@ variables in [environment-variables.md](environment-variables.md).
 | `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). Muse Glimmer 1.5 scales to at most 4,096 tokens of 28 x 28 pixels, fewer under a smaller value (N / 784). Mistral 5 Nano's processor limits the longer side, to 1,540 pixels, or to the side of a square of N pixels in whole tokens of 28 where that is less (1,000,000: 980). The tower's scratch on its card grows with it |
 | `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `min_pixels`; a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`. Inkling 2 Mini's, Muse Glimmer 1.5's and Mistral 5 Nano's processors scale no small image up, so they refuse the flag |
 | `--limit-mm-per-prompt JSON` | `{"image": 64}` | vLLM's flag: the most images one request may hold, `'{"image": N}'` (images are the only kind this server reads; another kind is taken at 0, e.g. `'{"image": 4, "video": 0}'`, and refused above it). A request of more is refused (400) before any of its images is read. A request's images are also limited to 400 MP together and 30 s of decoding. See [images](#images) |
-| `--n-gram-location ssd\|ram\|auto` | `auto` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe that nothing else uses, a new 32k prompt reads as fast as from `ram` on one card and 13 % slower on two, and decode past 32k is about 5 % slower). `ram` pins it in host memory. `auto` takes `ram` on more than one card (`tp`, `replica`, `replica-tp`) where host memory holds the table, the experts there and a 16 GiB margin (`B70_HOST_MARGIN_GB`), and the prefix cache still gets three quarters of the size it would have without the table, or the size given with `--prefix-cache-gb`; else `ssd`. The start says in one line which it took and why. Same output either way. A rotational disk is refused under `ssd`, and `auto` then takes `ram` where the table fits |
+| `--n-gram-location ssd\|ram\|auto` | `auto` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe that nothing else uses, a new 32k prompt reads as fast as from `ram` on one card and 13 % slower on two, and decode past 32k is about 5 % slower). `ram` pins it in host memory. `auto` takes `ram` on more than one card (`tp`, `replica`, `replica-tp`) where host memory holds the table, the experts there and a 16 GiB margin (`B70_HOST_MARGIN_GB`), the prefix cache still gets three quarters of the size it would have without the table, or the size given with `--prefix-cache-gb`, and the graphics driver keeps the table and the experts in place (it does so up to half of the machine's memory, `/sys/module/ttm/parameters/pages_limit`; past that it moves buffers out and a card waits for them); else `ssd`. The start says in one line which it took and why. Same output either way. A rotational disk is refused under `ssd`, and `auto` then takes `ram` where the table fits |
 | `--deterministic` | off | a request gives a cold run's ids on every prefix cache hit, a follow-up turn over an earlier answer included, and on the few paths that trade this for speed by default. See [Reproducible output](#reproducible-output) |
 | `--vision-sidecar on\|PATH` | off | the model's towers in a process of their own (`b70-visiond`, [20-vision-sidecar.md](20-vision-sidecar.md)): `on` starts it beside `b70-serve` on a socket of the server's own and greets it, with the `--vision` release as its tower; a PATH connects to a daemon already listening there. With `--vision on`, images encode through it: this process loads no vision weights, and text serving does not notice a daemon that is not there |
 | `--vision-device N` | - | `--vision-sidecar on`: the card the daemon seats itself on, counted over every card of the machine (`ZE_AFFINITY_MASK` does not reach the daemon then). Without it the daemon takes the card with the most memory left, where the memory plan leaves room for the tower. Name a card the server does not use |
@@ -522,14 +522,17 @@ request runs, and 403 to other machines.
 
 ### New chats with the same system prompt
 
-Chats that open with the same system prompt and tools share them: from the third such chat on the prefix cache restores
-that part and only the rest of the prompt is read, with at most 63 of the shared tokens read again (Muse Glimmer 1.5
-restores at a multiple of 2,048 tokens inside the shared part). The second chat
-stores the snapshot the others start from, so a system prompt that only one chat has costs nothing. This holds across
-the OpenAI and Anthropic routes and needs no setting. It applies to a system prompt and tools of 512 tokens or more;
-a shorter one is read again in about the time the extra snapshot takes. The system prompt has to be the same token for
+Chats that open with the same system prompt and tools share them: from the second such chat on the prefix cache restores
+that part and only the rest of the prompt is read, with at most 63 of the shared tokens read again. The first chat
+stores the snapshot the others start from. When the prefix cache is full, a snapshot no second chat has used is the first
+entry to go. This holds across the OpenAI and Anthropic routes and needs no setting. It applies to a system prompt and tools
+of 512 tokens or more; a shorter one is read again in about the time the extra snapshot takes. The system prompt has to be the same token for
 token, so a date or a working directory written into it ends the match there. With `--prefill-backend l0-int8` on
 Qwen3.8-27B and no `--deterministic`, the restart is at a multiple of 2,048 tokens inside the shared part.
+
+Chats that arrive together share it at once: one reads the system prompt and the tools, the others wait for it and read only what
+follows, also when they come while it is being read or just after. This needs 512 shared tokens or more that are not in the prefix cache yet, and
+it holds for any shared start, a conversation with images included.
 
 ### `--prefix-split-last` for agentic sessions
 
@@ -582,9 +585,15 @@ decode. Animated WebP, TIFF, AVIF, video and audio are refused by name. WebP nee
 
 ### Host memory
 
-The prefix cache, Flash-Next's n-gram table and the experts kept in host memory are buffers the cards read directly. When
-the machine runs short of memory, the graphics driver may move such buffers to swap, and it stops the server's work on a
-card until they are back. The server keeps clear of that:
+The prefix cache is ordinary memory of the server and counts toward a container's memory limit. When the machine runs short
+of memory, parts of it may go to swap: a conversation that comes back from there waits for them, the answers that are being
+written do not. Where that memory takes new entries more slowly than the server writes them, some are left out, and the log
+says `prefix cache: 12 snapshots left out`; such a conversation is restored at an earlier point. Beside it the server keeps
+0.7 GiB for the copies, for each copy of the model.
+
+The n-gram table in host memory and the experts kept there are buffers the cards read directly. When the machine runs short
+of memory, the graphics driver may move such buffers out, and a card that needs one waits until it is back. The server
+keeps clear of that:
 
 - **At the start** it counts what is really free: `MemAvailable`, which includes the file cache, and under a memory
   limit (a container, a systemd unit) what the limit leaves. `--prefix-cache-gb auto` takes less when less is free, and
@@ -594,7 +603,7 @@ card until they are back. The server keeps clear of that:
   its memory back 2 GiB at a time, the entries used longest ago first. The log says `prefix cache: only 3.6 GiB of host
   memory are free - gave 2.0 GiB back to the machine`. What running and paused requests use stays. With 12 GiB free the
   cache grows back, 2 GiB at a time.
-- **On two cards**, a card that is stopped for up to about a second is waited for. After that the step fails, and the
+- **On two cards**, a card that is held up for about a second at most is waited for. After that the step fails, and the
   server computes the requests in it again, once: it keeps the ids already sent and the answers go on where they stood.
   The log says `is computed again`. A request this happens to twice ends with an error that names what to change.
   A step that took 1.5 s or longer while the machine swapped is computed again too, where the cards exchange single
@@ -602,9 +611,7 @@ card until they are back. The server keeps clear of that:
   two compute one row differently, the start ends with an error that says to start again with more memory free. Here a request is computed again up to twice in a row before it ends with
   that error.
 
-If the log shows these lines often, give the server a smaller `--prefix-cache-gb` or run fewer programs beside it. A
-machine that only serves models can also run without swap: the driver moves buffers only while there is swap to move them
-to.
+If the log shows these lines often, give the server a smaller `--prefix-cache-gb` or run fewer programs beside it.
 
 ### The disk tier
 
@@ -781,8 +788,7 @@ original its KL divergence is 0.295, with the same top token 88.1 % of the time.
 
 - **Host.** At least 64 GB of RAM and the model on a fast NVMe, from which the n-gram table is read; two cards keep
   the table in host memory where there is room (`--n-gram-location auto`). The more requests a start serves, the more
-  experts wait in host memory, so on 128 GB the table lies there for 1 to 8 requests and is read from the drive for 16, or lies
-  there for 16 too with `--kv-cache int8`. Keep other memory-hungry programs off the machine.
+  experts wait in host memory, so on 128 GB the table lies there for one request and is read from the drive for several. Keep other memory-hungry programs off the machine.
 - **Context.** Any one request may use the trained 262,144 tokens. The KV cache starts small and grows as the requests
   need it: experts then move from the cards to host memory, and back when the requests end. `--kv-cache int8` stores a
   position in 12.8 KiB instead of 24.2 KiB at the same speed.

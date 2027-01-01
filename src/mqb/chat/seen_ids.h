@@ -16,6 +16,8 @@
 
 namespace mqb::chat {
 
+class OneIds;   // one_ids.h
+
 // the distinct token ids of one request's prompt and output so far - what HF's repetition penalty
 // is applied to. A bit set over the ids (a vocabulary is at most 2^20 ids) plus the list in insertion order.
 class SeenIds {
@@ -150,9 +152,7 @@ struct HeaderRules {
     std::vector<std::pair<uint32_t, uint32_t>> next;   // an id, and the node after it
   };
   std::vector<Node> nodes;   // nodes[0]: a header after its role
-  // a text's one id, where one id writes exactly it: what the tree is built from, kept by the server across requests
-  // and read under the tokenizer's lock
-  std::shared_ptr<std::map<std::string, std::optional<uint32_t>>> tokens;
+  std::shared_ptr<OneIds> tokens;   // what the tree is built from: every request's rules share the server's
   bool no_self = false;
   bool call_first = false;
   std::vector<uint32_t> role;   // the ids of "assistant", which open a header the prompt did not open

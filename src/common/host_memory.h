@@ -1,10 +1,11 @@
 #pragma once
-// The host memory this process may still take, and the rule every model's pinned host memory follows (the prefix cache,
-// Flash-Next's n-gram table, the experts' mirrors).
+// The host memory this process may still take, and the rule all it takes of it follows (the prefix cache, Flash-Next's
+// n-gram table, the experts' mirrors).
 //
-// The driver may move pinned host buffers to swap when the machine runs short of memory, and it stops the process's
-// queues on a card until every buffer is back. So the server keeps kHostKept free when it sizes the prefix cache, and
-// gives parts of the cache back while it runs once less than kHostLow is left (PrefixCache::ease).
+// The driver may move the host buffers the cards read out of their place when the machine runs short of memory, and a card
+// that needs one waits until it is back, with everything else its address space is to change meanwhile. So the server keeps
+// kHostKept free when it sizes the prefix cache, and gives parts of the cache back while it runs once less than kHostLow is
+// left (PrefixCache::ease).
 //
 // What is free: MemAvailable, and under a cgroup limit (a container's, a systemd unit's) no more than the limit leaves.
 // Header-only and device-free; the readers take their root directories, so a test gives its own files.
@@ -24,6 +25,7 @@ struct HostMemory {
   uint64_t total = 0;       // bytes; MemTotal, or the cgroup's limit below it
   uint64_t available = 0;   // bytes; MemAvailable (Linux), else `total`; at most what the cgroup's limit leaves
   bool known = false;
+  uint64_t driver = 0;      // bytes; what the graphics driver keeps of it in place for all its programs, 0: not known. Past it it moves buffers out
 };
 struct HostSwap {
   uint64_t moved = 0;   // bytes the machine swapped in and out since it started
@@ -77,8 +79,8 @@ inline std::optional<uint64_t> value_of(const std::string& text, const std::stri
 }  // namespace detail
 
 // `m` under the limits of the process's cgroup (v2) and those above it: a limit leaves itself less what the group uses,
-// its file pages not counted (they go first). Only the limits of a group charged with `ours` bytes or more.
-inline HostMemory under_cgroup(HostMemory m, uint64_t ours, const std::string& proc, const std::string& root) {
+// its file pages not counted (they go first).
+inline HostMemory under_cgroup(HostMemory m, const std::string& proc, const std::string& root) {
   using detail::text_of, detail::value_of;
   std::istringstream lines(text_of(proc + "/self/cgroup"));
   std::string line, path;
@@ -90,7 +92,7 @@ inline HostMemory under_cgroup(HostMemory m, uint64_t ours, const std::string& p
     const std::string stat = text_of(dir + "memory.stat");
     for (const char* name : {"memory.max", "memory.high"}) {
       const auto limit = value_of(text_of(dir + name)), used = value_of(text_of(dir + "memory.current"));
-      if (!limit || !used || *used < ours) continue;
+      if (!limit || !used) continue;
       const uint64_t files = value_of(stat, "active_file").value_or(0) + value_of(stat, "inactive_file").value_or(0);
       const uint64_t held = *used - std::min(*used, files);
       m.total = std::min(m.total, *limit);
@@ -101,12 +103,12 @@ inline HostMemory under_cgroup(HostMemory m, uint64_t ours, const std::string& p
   }
 }
 
-// `ours`: bytes the process holds and may give back. A group that uses less was not charged with them (the kernel does not
-// charge the driver's buffers), so giving them back would not help it, and its limit is left out.
-inline HostMemory host_memory(uint64_t ours = 0, const std::string& proc = "/proc",
-                              const std::string& cgroup = "/sys/fs/cgroup") {
-  if (const HostMemory m = parse_meminfo(detail::text_of(proc + "/meminfo")); m.known)
-    return under_cgroup(m, ours, proc, cgroup);
+inline HostMemory host_memory(const std::string& proc = "/proc", const std::string& cgroup = "/sys/fs/cgroup",
+                              const std::string& ttm = "/sys/module/ttm/parameters") {
+  if (HostMemory m = parse_meminfo(detail::text_of(proc + "/meminfo")); m.known) {
+    m.driver = detail::value_of(detail::text_of(ttm + "/pages_limit")).value_or(0) * uint64_t(std::max(sysconf(_SC_PAGESIZE), 1L));
+    return under_cgroup(m, proc, cgroup);
+  }
   // Not Linux (a host build): the total only, and nothing about what is free.
   const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
   HostMemory m;
@@ -145,8 +147,8 @@ inline std::string host_memory_advice(const HostMemory& m = host_memory()) {
       m.known ? std::format("{:.1f} of {:.0f} GiB are free now", double(m.available) / double(uint64_t(1) << 30),
                             double(m.total) / double(uint64_t(1) << 30))
               : std::string("what is free is not known");
-  return "when the machine runs short of memory, the driver stops a card while it moves the server's host buffers to swap "
-         "and back (" + free + "): give the server a smaller --prefix-cache-gb, or stop other programs beside it";
+  return "when the machine runs short of memory, a card waits while the driver moves host buffers it reads out and back "
+         "(" + free + "): give the server a smaller --prefix-cache-gb, or stop other programs beside it";
 }
 
 // A call that came late while the machine swapped: the requests in it lost their state to the shortage of host memory.

@@ -34,6 +34,30 @@ void zero(const l0::Context& ctx, l0::CmdList& list, std::span<const mnemosyne::
     list.fill(at, 0, bytes);
   }
 }
+
+// The bytes of `from`'s pieces to where `to`'s lie, piece for piece; what lies side by side on both as one copy.
+void copy(const l0::Context& ctx, l0::CmdList& list, std::span<const mnemosyne::CopyPiece> to, std::span<const mnemosyne::CopyPiece> from) {
+  struct Span {
+    const uint8_t* from;
+    uint8_t* to;
+    size_t bytes;
+  };
+  std::vector<Span> spans;
+  for (size_t i = 0; i < to.size(); ++i) {
+    std::vector<const uint8_t*> rows;
+    rows_of(from[i], [&](const uint8_t* at, size_t) { rows.push_back(at); });
+    size_t k = 0;
+    rows_of(to[i], [&](uint8_t* at, size_t bytes) { spans.push_back({rows.at(k++), at, bytes}); });
+  }
+  std::ranges::sort(spans, {}, &Span::from);
+  for (size_t i = 0; i < spans.size();) {
+    Span s = spans[i];
+    const size_t most = std::min(l0::bytes_behind(ctx, s.from), l0::bytes_behind(ctx, s.to));
+    for (++i; i < spans.size() && spans[i].from == s.from + s.bytes && spans[i].to == s.to + s.bytes && s.bytes + spans[i].bytes <= most; ++i)
+      s.bytes += spans[i].bytes;
+    list.copy(s.to, s.from, s.bytes);
+  }
+}
 }  // namespace
 
 void Card::bind(mnemosyne::MQBMnemosyne& pool, mnemosyne::MQBCopier& copier) {
@@ -182,6 +206,23 @@ void Card::restoring(uint32_t request, uint32_t pos) {
 void Card::restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image) {
   share_.restored(request, pos, image);
   share_.placed(request, pos, reqs_.at(request).pending);
+}
+
+void Card::take_state(uint32_t request, uint32_t from, uint32_t pos, std::span<const mnemosyne::CopyPiece> mine,
+                      std::span<const mnemosyne::CopyPiece> theirs) {
+  contract_assert(mine.size() == theirs.size() && reqs_.at(from).pos == pos);
+  std::vector<mnemosyne::CopyPiece> zeros, to, of;
+  for (size_t i = 0; i < mine.size(); ++i) {
+    const mnemosyne::CopyPiece &a = mine[i], &b = theirs[i];
+    contract_assert(a.card == b.card && a.at == b.at && a.row_bytes == b.row_bytes && a.count == b.count && a.zero == b.zero);
+    if (a.card != seat_.rank) continue;
+    if (a.zero) zeros.push_back(a);
+    else to.push_back(a), of.push_back(b);
+  }
+  zero(ctx_, now_, zeros);
+  copy(ctx_, now_, to, of);
+  share_.taken(request, from);
+  share_.placed(request, pos, reqs_[request].pending);
 }
 
 }  // namespace mqb::engine::card

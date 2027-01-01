@@ -43,7 +43,7 @@ bool vram_utf8();
 
 // "VRAM, card <card> of <cards>", the bar and the breakdown, newline-terminated.
 std::string vram_block(const VramCard& c, uint32_t card, uint32_t cards, bool utf8);
-// "host memory: experts 16.7 GB, PLE table 51.8 GB (pinned)" over the non-zero parts; "" when none.
+// "host memory: experts 16.7 GB, PLE table 51.8 GB" over the non-zero parts; "" when none.
 std::string vram_host_line(const std::vector<VramPart>& host);
 
 }  // namespace mqb::serve

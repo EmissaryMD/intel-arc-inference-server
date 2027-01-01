@@ -42,10 +42,11 @@ class Experts {
   std::vector<Region> buffers() const;
 
   // --- while no list of the copy runs -------------------------------------------------------------------------------
-  // Whether settle() has something to do; settle(): the copies that landed since are read from the card, the next ones
-  // start, and the buffers of requests given back (free()) are lent.
+  // Whether settle() has something to do, now or once the copies on their way have landed; settle(): those that landed since
+  // are read from the card, the next ones start, and the buffers of requests given back (free()) are lent. `rests`: no
+  // request runs, and the next one should wait for little.
   bool waits() const;
-  void settle();
+  void settle(bool rests = false);
   // A request's buffers are its own again; true: they held experts, and the caller zeroes them.
   bool claim(uint32_t request);
   // Request `request` begins anew, nobody uses it until its next call: its buffers are lent at the next settle(), and the

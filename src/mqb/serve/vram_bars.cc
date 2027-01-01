@@ -116,7 +116,7 @@ std::string vram_host_line(const std::vector<VramPart>& host) {
   std::string s;
   for (const VramPart& p : host)
     if (p.bytes) s += std::format("{}{} {:.1f} GB", s.empty() ? "host memory: " : ", ", p.name, p.bytes / 1e9);
-  return s.empty() ? s : s + " (pinned)\n";
+  return s.empty() ? s : s + "\n";
 }
 
 }  // namespace mqb::serve

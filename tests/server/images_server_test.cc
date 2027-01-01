@@ -355,9 +355,7 @@ struct Fixture {
     tok.index["<|end_message|>"] = kInkEnd;
     tok.index["[IMG]"] = kMistralPad;
     // the markers a server with the cache on looks up: the mock numbers words as they come, so every server knows them
-    for (const char* w : {"system", "<|im_start|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
-                          "<|message_tool|>"})
-      tok.id_of(w);
+    for (const std::string& w : format.system_marks()) tok.id_of(w);
     for (int i = 0; i < 24; ++i)
       for (const uint32_t id = tok.id_of("w" + std::to_string(i)); const auto& e : engines) e->words.push_back(id);
     options.host = "127.0.0.1";

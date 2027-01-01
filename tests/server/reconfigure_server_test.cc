@@ -330,7 +330,7 @@ void several_requests() {
   const json bad = reconfigure(s, R"({"prefix-cache-gb": 2})");
   CHECK(bad.at("applied").empty());
   CHECK_EQ(bad.at("refused").size(), size_t(1));
-  CHECK(bad.at("refused")[0].at("reason") == "this server set aside 1 GiB of pinned host memory at startup; a larger "
+  CHECK(bad.at("refused")[0].at("reason") == "this server set aside 1 GiB of host memory at startup; a larger "
                                              "cache needs a restart");
   CHECK_EQ(slots.copy().resets_to_load, 2u);
 
@@ -363,7 +363,7 @@ void no_cache() {
     const std::string key = x.at("setting"), why = x.at("reason");
     CHECK(why == (key == "spec"       ? "--spec mtp needs a restart: this server drafts with nothing; it stays off"
                   : key == "spec-max" ? "this server started without a drafter"
-                                      : "this server started with the prefix cache off and set aside no pinned host memory "
+                                      : "this server started with the prefix cache off and set aside no host memory "
                                         "for it; a cache needs a restart"));
   }
   s.stop();

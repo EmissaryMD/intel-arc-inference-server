@@ -7,6 +7,7 @@
 
 #include "model/muse15/chat_muse.h"
 #include "model/muse15/chat_output.h"
+#include "mqb/chat/one_ids.h"
 #include "mqb/chat/replies.h"
 
 namespace model::muse {
@@ -84,6 +85,15 @@ class Chat final : public Format {
   HeaderRules header_rules(TokIface& tok, const std::vector<uint32_t>& eos) const override;
   void request_rules(TokIface& tok, HeaderRules& rules, const ojson& tools, bool no_self, bool call_first) const override;
 
+  // Where the first message of another role opens: behind the system turn, which holds the date, the instructions, the tools and
+  // the effort, and the system and developer messages that follow it.
+  std::vector<std::string> system_marks() const override { return {"<|begin_of_text|>", "<|start|>", "system", "developer"}; }
+  uint32_t system_end(std::span<const uint32_t> ids, std::span<const uint32_t> marks) const override {
+    for (uint32_t i = 0; i + 1 < ids.size(); ++i)
+      if (ids[i] == marks[1] && ids[i + 1] != marks[2] && ids[i + 1] != marks[3]) return i;
+    return 0;
+  }
+
   bool in_answer(const std::string& prompt) const override { return prompt.ends_with(kAnswer); }
   std::vector<std::string> reply_markers() const override { return {"<|start|>", "<|eom|>", "<|message|>"}; }
   // " to=RECIPIENT<|message|>BODY<|eom|><|start|>assistant ..."; an <|eot|> may stand in the place of the last <|eom|>.
@@ -128,7 +138,7 @@ HeaderRules Chat::header_rules(TokIface& tok, const std::vector<uint32_t>& eos) 
   rules.role = tok.encode("assistant");
   rules.message = one_id(tok, "<|message|>");
   rules.ends = eos;
-  rules.tokens = std::make_shared<std::map<std::string, std::optional<uint32_t>>>();
+  rules.tokens = std::make_shared<OneIds>();
   return rules;
 }
 
@@ -158,8 +168,7 @@ void Chat::request_rules(TokIface& tok, HeaderRules& rules, const ojson& tools, 
   constexpr size_t kPiece = 24;   // the longest part tried as one token
   rules.nodes.assign(1, {});
   std::map<std::string, uint32_t> node_of = {{"", 0}};
-  if (!rules.tokens) rules.tokens = std::make_shared<std::map<std::string, std::optional<uint32_t>>>();
-  auto& token = *rules.tokens;
+  if (!rules.tokens) rules.tokens = std::make_shared<OneIds>();
   for (const auto& [header, kind] : headers) {
     std::vector<uint8_t> reaches(header.size() + 1, 0);   // from this offset on the header is written to its end
     reaches[header.size()] = 1;
@@ -167,14 +176,9 @@ void Chat::request_rules(TokIface& tok, HeaderRules& rules, const ojson& tools, 
     for (size_t at = header.size(); at-- > 0;)
       for (size_t end = at + 1; end <= std::min(header.size(), at + kPiece); ++end) {
         if (!reaches[end]) continue;
-        const std::string part = header.substr(at, end - at);
-        auto it = token.find(part);
-        if (it == token.end()) {
-          const std::vector<uint32_t> ids = tok.encode(part);
-          it = token.emplace(part, ids.size() == 1 && tok.decode(ids) == part ? std::optional(ids[0]) : std::nullopt).first;
-        }
-        if (!it->second) continue;
-        steps[at].emplace_back(end, *it->second);
+        const std::optional<uint32_t> id = rules.tokens->of(header.substr(at, end - at), tok);
+        if (!id) continue;
+        steps[at].emplace_back(end, *id);
         reaches[at] = 1;
       }
     if (!reaches[0]) continue;

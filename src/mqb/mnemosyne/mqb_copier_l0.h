@@ -1,14 +1,12 @@
 #pragma once
 // MQBCopier's lists on a Level Zero card: copies on one of the card's copy-only engines, zeros on its compute engine
-// (the two never touch the same bytes: MQBCopier's pieces do not overlap), and a prompt pass's own list for the time
-// of a hook.
+// (the two never touch the same bytes: MQBCopier's pieces do not overlap).
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -35,7 +33,7 @@ inline void copy_rows(ze_command_list_handle_t list, void* dst, size_t dst_pitch
 // while none is free a command goes without (kNone: the list's end stands for it).
 class Marks {
  public:
-  static constexpr uint32_t kEvents = 256, kNone = ~uint32_t{0};
+  static constexpr uint32_t kEvents = 512, kNone = ~uint32_t{0};
   // `bare`: the list already holds commands
   Marks(ze_event_pool_handle_t pool, uint32_t first, bool bare) : bare_(bare) {
     for (uint32_t i = 0; i < kEvents; ++i) {
@@ -168,9 +166,6 @@ class L0CopyList final : public CopyList {
     copies_.host_synchronize();
     if (zeros_) zeros_->host_synchronize();
   }
-  bool wait(uint64_t timeout_ns) override {
-    return copies_.host_synchronize(timeout_ns) && (!zeros_ || zeros_->host_synchronize(timeout_ns));
-  }
   uint8_t* slices() override { return slices_; }
   size_t slice_bytes() override { return slice_bytes_; }
 
@@ -196,36 +191,5 @@ class L0CopyList final : public CopyList {
   uint8_t* slices_;
   size_t slice_bytes_;
 };
-
-// A prompt pass's list, for the saves inside one of its hooks: the pass executes it and waits for it.
-class L0HookList final : public CopyList {
- public:
-  explicit L0HookList(ze_command_list_handle_t list) : list_(list) {}
-  void copy(void* dst, const void* src, size_t bytes) override {
-    ZE_CHECK(zeCommandListAppendMemoryCopy(list_, dst, src, bytes, nullptr, 0, nullptr));
-  }
-  void copy_rows(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows) override {
-    copier_l0::copy_rows(list_, dst, dst_pitch, src, src_pitch, width, rows);
-  }
-  void zero(void*, size_t) override {}   // a save writes no zeros
-  bool done() override { return true; }
-  void wait() override {}
-  using CopyList::wait;
-
- private:
-  ze_command_list_handle_t list_;
-};
-
-// The copier of an engine on these cards (`slots` requests). `slices`: each card's allocation for rows past a strided
-// copy's reach and its size (empty: no card has one).
-inline std::unique_ptr<MQBCopier> l0_copier(std::vector<l0::Context*> cards, uint32_t slots,
-                                            std::vector<std::pair<uint8_t*, size_t>> slices = {}) {
-  const uint32_t n = uint32_t(cards.size());
-  return std::make_unique<MQBCopier>(
-      n, slots, [cards = std::move(cards), slices = std::move(slices)](uint32_t card, MQBCopier::Kind k) {
-        const auto [via, bytes] = card < slices.size() ? slices[card] : std::pair<uint8_t*, size_t>{nullptr, 0};
-        return std::unique_ptr<CopyList>(std::make_unique<L0CopyList>(*cards.at(card), k, via, bytes));
-      });
-}
 
 }  // namespace mqb::mnemosyne

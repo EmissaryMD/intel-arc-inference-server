@@ -2,7 +2,6 @@
 #include "cli/serve_memory.h"
 
 #include <algorithm>
-#include <chrono>
 #include <format>
 #include <print>
 #include <stdexcept>
@@ -11,15 +10,13 @@
 #include "cli/host_adapters.h"
 #include "cli/prefix_cache_size.h"
 #include "common/host_memory.h"
-#include "l0/context.h"
 #include "mqb/serve/vram_bars.h"
 #include "server/server.h"
 
 namespace cli::serve {
 
-std::unique_ptr<PinnedAlloc> prefix_cache(l0::Context& context, bool prefix_auto, uint32_t prefix_cache_gb, size_t later,
-                                          server::Options& options) {
-  std::unique_ptr<PinnedAlloc> prefix_alloc;
+std::unique_ptr<CacheMemory> prefix_cache(bool prefix_auto, uint32_t prefix_cache_gb, size_t later, server::Options& options) {
+  std::unique_ptr<CacheMemory> prefix_alloc;
   cli::HostMemory host = cli::host_memory();
   host.available -= std::min<uint64_t>(host.available, later);
   std::string prefix_why = "explicit";
@@ -35,14 +32,10 @@ std::unique_ptr<PinnedAlloc> prefix_cache(l0::Context& context, bool prefix_auto
                                          "come back through it - and it is off ({}); give --prefix-cache-gb N, or drop "
                                          "--prefix-cache-disk", prefix_why));
   if (prefix_cache_gb > 0) {
-    const auto t0 = std::chrono::steady_clock::now();
-    prefix_alloc = std::make_unique<PinnedAlloc>(context, size_t(prefix_cache_gb) << 30);
+    prefix_alloc = std::make_unique<CacheMemory>(size_t(prefix_cache_gb) << 30);
     options.prefix_cache_bytes = prefix_alloc->size();
     options.prefix_alloc = prefix_alloc.get();
-    std::print(stderr, "prefix cache: {:d} GiB pinned system RAM ({}), allocated in {:.0f} ms\n",
-               prefix_cache_gb, prefix_why.c_str(),
-               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-                   .count());
+    std::print(stderr, "prefix cache: {:d} GiB of system RAM ({})\n", prefix_cache_gb, prefix_why.c_str());
     std::print(stderr, "{}", mqb::serve::vram_host_line({{"prefix cache", prefix_alloc->size()}}));
   } else {
     std::print(stderr, "prefix cache: off ({})\n", prefix_why.c_str());

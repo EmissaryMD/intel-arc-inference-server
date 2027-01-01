@@ -294,7 +294,7 @@ struct Server::Impl {
   // not yet gone (each BatchedRun's), and a turn held - a request arriving then waits before its submit.
   size_t runs = 0;
   bool turn = false;
-  // The prefix cache's size at startup: what its pinned host memory holds, the most a reconfigure may ask.
+  // The prefix cache's size at startup: what its host memory holds, the most a reconfigure may ask.
   size_t prefix_bytes_started = 0;
   size_t disk_cap_started = 0;   // the disk tier's cap at startup (0: started without one)
   std::string disk_off;          // why the last reset or reconfigure left the disk tier off ("": it was not)
@@ -516,7 +516,7 @@ void Server::start_scheduler(bool restart) {
 void Server::restart_scheduler() {
   impl_->sched->stop();
   impl_->sched.reset();
-  impl_->slot_cache.reset();   // its entries back to the pinned host memory
+  impl_->slot_cache.reset();   // its entries back to its host memory
   for (uint32_t c = 0; c < impl_->places->copies(); ++c) impl_->places->copy(c).reset_to_load();
   start_scheduler(true);
 }
@@ -869,7 +869,7 @@ uint32_t Server::system_ids(const Request& r, const std::string& prompt, const s
   return (*impl_->system_end)(ids);
 }
 
-const std::vector<uint32_t>& Server::guard_close_ids(const std::string& close_text) {
+std::vector<uint32_t> Server::guard_close_ids(const std::string& close_text) {
   std::lock_guard<std::mutex> lock(impl_->marks_mutex);
   if (impl_->guard_close_text != close_text || impl_->guard_close.empty()) {
     impl_->guard_close = deps_.tok.encode(close_text);
@@ -1663,10 +1663,10 @@ void Server::own_settings(nlohmann::json& settings, Reconfigured& done) {
     } else if (bytes > impl_->prefix_bytes_started) {
       done.refused.push_back(
           {"prefix-cache-gb", impl_->prefix_bytes_started == 0
-                                  ? std::string("this server started with the prefix cache off and set aside no pinned "
+                                  ? std::string("this server started with the prefix cache off and set aside no "
                                                 "host memory for it; a cache needs a restart")
                                   : "this server set aside " + gib(impl_->prefix_bytes_started) +
-                                        " GiB of pinned host memory at startup; a larger cache needs a restart"});
+                                        " GiB of host memory at startup; a larger cache needs a restart"});
     } else {
       if (bytes != opts_.prefix_cache_bytes) done.applied.push_back({"prefix-cache-gb", gib(opts_.prefix_cache_bytes), gib(bytes)});
       opts_.prefix_cache_bytes = bytes;

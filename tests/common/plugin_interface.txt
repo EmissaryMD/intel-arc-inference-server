@@ -41,6 +41,7 @@ FamilyCard::state_pieces     where a request's state lies on the card and in its
 FamilyCard::kv_tensors       which tensors lie on the pool's pages, and what of a row this card holds
 FamilyCard::saved            told that a state is in host memory: words no card has are written into it
 FamilyCard::restored         told that a state is back on the card: what the host keeps beside it is rebuilt
+FamilyCard::taken            told that a state is a copy of another request's: what the host keeps beside it is copied too
 FamilyCard::state_bytes      the bytes of a state's image
 FamilyCard::kv_key           the form of its K/V rows, which a stored chat has to share
 FamilyCard::placed           told where a request stands now

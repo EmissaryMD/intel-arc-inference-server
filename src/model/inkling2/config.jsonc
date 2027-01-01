@@ -161,6 +161,13 @@
       "1": { "share": 0.6, "source": { "basis": "estimate" } },
       "2": { "share": 0.6, "source": { "basis": "estimate" } }
     },
+    // The fewest ids a request saves by waiting until another one has read the start both prompts have; null: none waits.
+    // first_keeps: the first chat with a system prompt has its state kept at the end of it, for those that come while it is read.
+    "shared_prompt": {
+      // Not timed.
+      "1": { "rows": 512, "first_keeps": true, "source": { "basis": "estimate" } },
+      "2": { "rows": 512, "first_keeps": true, "source": { "basis": "estimate" } }
+    },
     // Whether a request's drafts may branch, several ids after one: the round then checks a tree of them.
     // Every further row reads more experts: at most 2 % faster in a replay of recorded rounds, slower at 1 request.
     "draft_trees": false

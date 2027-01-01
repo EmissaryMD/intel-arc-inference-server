@@ -117,22 +117,30 @@ class MockCopy final : public mqb::serve::ServedCopy {
   }
   // The places whose copies to the store do not end by themselves, a bit each; save_wait ends them all.
   std::atomic<uint32_t> copying{0};
+  void save_head(uint32_t s, std::vector<uint8_t> head, void* host) override {
+    save(s);
+    std::ranges::copy(head, static_cast<uint8_t*>(host));
+  }
   void save_state(uint32_t s, void* host) override {
-    saves_.push_back(s);
+    save(s);
     on(s).save_state(host);
   }
   void save_snapshot(uint32_t s, uint32_t, void* host) override { save_state(s, host); }
   void save_kv(uint32_t s, uint32_t b, uint32_t e, void* host) override {
-    saves_.push_back(s);
+    save(s);
     on(s).save_kv(b, e, host);
   }
   uint64_t saves(uint32_t) override { return saves_.size(); }
-  bool saves_ended(uint32_t, uint64_t after, uint64_t upto) override {
+  Saves saves_ended(uint32_t, uint64_t after, uint64_t upto) override {
     for (uint64_t i = std::max(after, waited_); i < upto; ++i)
-      if (copying >> saves_[i] & 1) return false;
-    return true;
+      if (copying >> saves_[i] & 1) return Saves::Run;
+    return Saves::Whole;
   }
-  bool saved() override { return saves_ended(0, 0, saves_.size()); }
+  bool saves_read(uint32_t s, uint64_t after, uint64_t upto) override { return saves_ended(s, after, upto) == Saves::Run; }
+  double saves_still(uint32_t) override {   // a copy that does not end moves nothing from its start on
+    if (saves_ended(0, 0, saves_.size()) != Saves::Run) return 0;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - saved_at_).count();
+  }
   void save_wait() override { waited_ = saves_.size(); }
   void load_state(uint32_t s, const void* host, uint32_t pos) override { on(s).load_state(host, pos); }
   void load_kv(uint32_t s, uint32_t b, uint32_t e, const void* host) override {
@@ -142,11 +150,30 @@ class MockCopy final : public mqb::serve::ServedCopy {
   void restore_beside(uint32_t, bool) override {}
   bool restore_done(uint32_t) override { return true; }
   void restore_wait(uint32_t) override {}
+  void restore_drop(uint32_t) override {}
+  bool restores_dropped() override { return true; }
   void keep_pages(uint32_t s, uint32_t upto) override { pool_.keep(s, upto, block()); }
   bool share_page(uint32_t, uint32_t, uint32_t) override { return false; }
+  uint32_t shared = 0;   // shared_prompt()'s
+  uint32_t shared_prompt() override { return shared; }
+  bool keeps = false;    // first_keeps()'s
+  bool first_keeps() override { return keeps; }
+  void take_start(uint32_t s, uint32_t from, uint32_t upto) override {
+    if (!take_pages(s, upto)) throw std::runtime_error("mock: no pages for a shared start");
+    std::vector<uint8_t> state(state_bytes()), rows(kv_bytes(upto));
+    on(from).save_state(state.data());
+    on(from).save_kv(0, upto, rows.data());
+    on(s).load_state(state.data(), upto);
+    on(s).load_kv(0, upto, rows.data());
+  }
 
  private:
+  void save(uint32_t s) {
+    saves_.push_back(s);
+    saved_at_ = std::chrono::steady_clock::now();
+  }
   std::vector<uint32_t> saves_;   // the place of each save
+  std::chrono::steady_clock::time_point saved_at_;   // the last one's start
   uint64_t waited_ = 0;           // so many of them save_wait() has ended
   std::mutex mu_;
   std::vector<Expected> expected_;

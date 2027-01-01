@@ -37,9 +37,12 @@ Conductor::Conductor(std::span<l0::Context* const> ctx, std::vector<std::unique_
   pool_ = std::make_unique<mnemosyne::MQBMnemosyne>(memory.pages, requests_, memory.max_pages);
   copier_ = std::make_unique<mnemosyne::MQBCopier>(uint32_t(ctx.size()), requests_, [this](uint32_t card, mnemosyne::MQBCopier::Kind kind) {
     return cards_.at(card)->engine->copy_list(kind);
+  }, [host = ctx[0]](size_t bytes) {   // memory of the first card's context, which every card reaches
+    const auto m = std::make_shared<l0::Mem>(*host, l0::MemKind::Host, bytes, 65536);
+    return std::shared_ptr<uint8_t>(m, m->as<uint8_t>());
   });
   for (auto& c : cards_) pool_->add_card(c->engine->pool_card());
-  pool_->add_copies({[this] { return copier_->saved(); }, [this] { copier_->save_wait(); }});
+  pool_->set_copies({[this] { return copier_->reads_ended(); }, [this] { copier_->reads_wait(); }});
   for (auto& c : cards_) c->engine->bind(*pool_, *copier_);
   for (auto& c : cards_) c->engine->record_start();
 }
@@ -187,14 +190,24 @@ void Conductor::restart() {
   broken_ = false;
 }
 
-void Conductor::idle() {
+void Conductor::free() {
   if (held() && drafters_) drafters_->ends_waiting();   // its words still name the rows of the draft before it
   if (held()) end_held();
   if (broken_) restart();
-  for (auto& c : cards_) {
-    c->engine->engine_free();
-    if (c->engine->wants_idle()) c->engine->idle();
-  }
+  for (auto& c : cards_) c->engine->engine_free();
+}
+
+void Conductor::idle(bool rests) {
+  free();
+  for (auto& c : cards_)
+    if (c->engine->wants_idle()) c->engine->idle(rests);
+}
+
+bool Conductor::rest() {
+  const auto wants = [&] { return !broken_ && std::ranges::any_of(cards_, [](const auto& c) { return c->engine->wants_idle(); }); };
+  if (!wants()) return false;
+  idle(/*rests=*/true);
+  return wants();
 }
 
 void Conductor::profile(bool on) {
@@ -206,7 +219,7 @@ void Conductor::begin_call(std::span<const uint32_t> requests) {
   for (const uint32_t q : requests)
     if (lost(q))
       throw std::logic_error("mqb: request " + std::to_string(q) + " lost its state in a failed call: reset it first");
-  idle();
+  free();
   call_.assign(requests.begin(), requests.end());
   // a save of a request's state that still runs reads what this call rewrites
   for (const uint32_t q : call_) copier_->state_wait(q);
@@ -342,6 +355,7 @@ void Conductor::join(std::span<Candidates> h, std::vector<uint32_t>& ids, const 
 std::span<const uint32_t> Conductor::step(uint32_t list, std::span<const Run> runs, bool best) {
   std::vector<uint32_t> requests;
   for (const Run& r : runs) requests.push_back(r.request);
+  idle();   // the one call that goes on with what the parts put off: every round has it, and no save or restore is part of it
   begin_call(requests);
   // Every card's host half. Card 0's refusal changes nothing; a later card's finds cards that have begun: nothing
   // is submitted, and the step's requests lose their state.
@@ -638,7 +652,7 @@ void Conductor::set_pending(uint32_t request, uint32_t id) {
 
 void Conductor::reset(uint32_t request) {
   settled_.clear();
-  idle();
+  free();
   copier_->state_wait(request);   // a save of it that still runs reads what is written here
   for (auto& c : cards_) c->engine->reset(request);
   if (drafters_) drafters_->reset(request);
@@ -675,7 +689,7 @@ void Conductor::save_snapshot(uint32_t request, uint32_t at, void* host) {
 
 void Conductor::load_state(uint32_t request, const void* host, uint32_t pos) {
   settled_.clear();
-  idle();
+  free();   // the restore's copies come next: no others in front of them
   copier_->state_wait(request);
   for (auto& c : cards_) c->engine->restoring(request, pos);
   if (drafters_) drafters_->restoring(request);   // rows it kept and put off do not land behind the stored chat
@@ -690,20 +704,41 @@ void Conductor::load_state(uint32_t request, const void* host, uint32_t pos) {
   });
 }
 
+void Conductor::take_start(uint32_t request, uint32_t from, uint32_t at) {
+  settle(from);
+  settled_.clear();
+  free();
+  copier_->state_wait(request);
+  for (auto& c : cards_) c->engine->restoring(request, at);
+  if (drafters_) drafters_->restoring(request);
+  for (uint32_t i = 0; i < std::min(mnemosyne::kv_pages(at), pool_->held(from)); ++i)
+    if (!share_page(request, i, from)) throw std::logic_error("mqb: a request that takes another's start holds pages of its own");
+  const auto pieces = [&](uint32_t of) {   // named as a load's: every card then has its own copy of what all of them hold
+    std::vector<mnemosyne::CopyPiece> out;
+    for (auto& c : cards_) c->engine->state_pieces(of, at, true, false, out);
+    const size_t own = cards_[0]->engine->state_bytes();
+    for (uint32_t r = 0; drafters_ && r < cards(); ++r) drafters_->state_pieces(of, r, at, own, true, false, out);
+    return out;
+  };
+  const std::vector<mnemosyne::CopyPiece> mine = pieces(request), theirs = pieces(from);
+  for (auto& c : cards_) c->engine->take_state(request, from, at, mine, theirs);
+  if (request < lost_.size()) lost_[request] = 0;
+}
+
 void Conductor::save_kv(uint32_t request, uint32_t begin, uint32_t end, void* host) {
   settle(request);
   pieces_.clear();
   for (auto& c : cards_) c->engine->kv_pieces(request, begin, end, false, pieces_);
   for (uint32_t r = 0; drafters_ && begin < end && r < cards(); ++r)
     drafters_->kv_pieces(request, r, begin, end, cards_[0]->engine->kv_bytes(end - begin), false, pieces_);
-  // its pages stay as they are until the copies end
-  if (copier_->save_beside() || copier_->in_hook(0)) pool_->reading(request, end);
   copier_->save(request, false, pieces_, host);
+  // its pages stay as they are until the cards have read them; a drafter's row may lie one position before its place
+  if (copier_->save_beside()) pool_->reading(request, begin - std::min(begin, 1u), end, copier_->saves());
 }
 
 void Conductor::load_kv(uint32_t request, uint32_t begin, uint32_t end, const void* host) {
   settled_.clear();
-  idle();
+  free();
   pool_->need(request, end, cards_[0]->engine->kv_front(request, begin), begin, "mqb", "a restore");
   pool_->wrote(request, end);
   pieces_.clear();

@@ -82,7 +82,7 @@ class Card final : public FamilyCard {
   uint32_t lend_pages(uint32_t pages) override;
   void take_back(uint32_t pages) override;
   bool wants_idle() const override { return experts_ && experts_->waits(); }
-  void idle() override { experts_->settle(); }
+  void idle(bool rests) override { experts_->settle(rests); }
 
   mqb::prefill::PromptUnits& prompt_units(const PromptLists& prompt) override;
   mqb::speculation::Taps& taps() override;

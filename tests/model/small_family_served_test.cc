@@ -8,6 +8,7 @@
 //   - a next turn from the prefix cache, the same prompt again, a prompt that shares another's start, one that goes on behind
 //     a page stored by a chat that ended there, --prefix-split-last
 //   - a turn restored from host memory beside answers: a short restore is waited for, a long one is not
+//   - the store's memory gone for as long as many answers take: no step waits for it, what it could not take is left out
 //   - a request that samples: the same ids alone and beside others, with drafts and without; over many of them each id
 //     comes as often as its whole row gives it
 //   - a failed call: the requests it took are computed again, and what they sent stands
@@ -34,6 +35,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -45,6 +47,8 @@
 #include "model/small_family/small_media.h"
 #include "model/small_family/small_served.h"
 #include "mqb/media_tower/engine.h"
+#include "mqb/mnemosyne/host_pieces.h"
+#include "mqb/mnemosyne/standing_memory.h"
 #include "mqb/speculation/spec_accept.h"
 
 namespace {
@@ -689,6 +693,85 @@ void recomputed(std::span<l0::Context* const> all) {
   CHECK(b->fin.cached_tokens >= mqb::mnemosyne::kKvPage && b->fin.cached_tokens <= p.size());
 }
 
+// What the cards' parts put off while the cards work (FamilyCard::idle). A server without a request ends it, a piece a tick;
+// one that always has a request ends it beside the rounds. In front of a save, a restore and a reset none of it is done.
+// Work that never ends is left alone once the last request is kRestS gone, work that fails at once; the next request brings
+// it back, and its answer is right.
+void put_off_work(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests) {
+  Server s(all, cards, requests, {.cache = false});
+  double clock = 1;
+  s.sched.reset();
+  s.sched = std::make_unique<mqb::scheduler::MQBScheduler>(
+      *s.places, mqb::scheduler::SchedulerOptions{.queue_depth = 256, .clock = [&] { return clock; }}, nullptr);
+  uint32_t seed = 300;
+  const auto answers = [&] {
+    const std::vector<uint32_t> p = prompt_of(40, seed++);
+    const auto a = s.ask(p, 12);
+    s.run();
+    s.right(*a, p, 12);
+  };
+  answers();
+  small::puts_off(30);
+  for (uint32_t tick = 0; tick < 30; ++tick) {
+    CHECK(small::put_off() >= 30 - int64_t(tick));   // no more than a piece a tick
+    CHECK(!s.sched->tick());
+  }
+  CHECK_EQ(small::put_off(), int64_t(0));
+
+  small::puts_off(40);   // prompts one behind the other, two ids each: there is always a request
+  std::vector<std::pair<std::vector<uint32_t>, std::shared_ptr<Asked>>> asked;
+  const auto next = [&] {
+    asked.emplace_back(prompt_of(40, seed++), nullptr);
+    asked.back().second = s.ask(asked.back().first, 2);
+  };
+  next();
+  while (small::put_off() != 0) {
+    CHECK(asked.size() < 200);
+    if (s.sched->waiting() == 0) next();
+    CHECK(s.sched->active() + s.sched->waiting() != 0);
+    s.sched->tick();
+  }
+  s.run();
+  for (const auto& [p, a] : asked) s.right(*a, p, 2);
+
+  answers();
+  small::puts_off(5);
+  mqb::serve::ServedCopy& copy = *s.served[0];
+  std::vector<uint8_t> image(copy.state_bytes());
+  const uint32_t pos = copy.pos(0);
+  copy.save_state(0, image.data());
+  copy.save_wait();
+  copy.load_state(0, image.data(), pos);
+  copy.restore_wait(0);
+  copy.reset(0);
+  CHECK_EQ(small::put_off(), int64_t(5));
+  while (s.served[0]->rest()) {
+  }
+  CHECK_EQ(small::put_off(), int64_t(0));
+
+  small::puts_off(1'000'000'000);
+  answers();
+  const int64_t beside = small::put_off();
+  s.sched->tick();
+  CHECK(small::put_off() == beside - 1);
+  clock += mqb::scheduler::kRestS + 1;
+  for (uint32_t tick = 0; tick < 10; ++tick) CHECK(!s.sched->tick());
+  CHECK_EQ(small::put_off(), beside - 1);
+  answers();
+  CHECK(small::put_off() < beside - 1);
+
+  small::puts_off(-1);
+  for (uint32_t tick = 0; tick < 10; ++tick) CHECK(!s.sched->tick());
+  small::puts_off(3);
+  for (uint32_t tick = 0; tick < 10; ++tick) s.sched->tick();
+  CHECK_EQ(small::put_off(), int64_t(3));   // not asked again until a request has run
+  answers();
+  for (uint32_t tick = 0; tick < 10; ++tick) s.sched->tick();
+  CHECK_EQ(small::put_off(), int64_t(0));
+  std::printf("small_family_served_test: %u card%s, %u requests: work put off ends without a request and beside %zu prompts OK\n",
+              cards, cards == 1 ? "" : "s", requests, asked.size());
+}
+
 // Pages for two prompts and an answer's first page each. At the next page the pool grows into the family's own pages
 // and gives them back once the requests have ended; where the family lends none, the newest request leaves the cards and
 // comes back when the other has ended.
@@ -848,6 +931,112 @@ mqb::engine::Copy::Prompt whole_rows(uint32_t cards) {   // every card a chunk's
   return prompt;
 }
 
+// The store's memory, which the machine takes away and gives back.
+struct StandingPieces final : mqb::mnemosyne::HostPieces {
+  static constexpr size_t kBytes = size_t(64) << 20;
+  StandingPieces() : HostPieces(4096), memory(kBytes) { add_piece(memory.base, kBytes); }
+  StandingMemory memory;
+};
+
+// The machine takes the store's memory away and keeps it while answers are written: chats end and others take their places,
+// answers grow past their pages in a pool with none to spare, a prompt that restores from there is given up. The thread that
+// runs the steps never touches the memory (StandingMemory ends the test where it does), every answer comes to its end, and
+// once the memory is back what is in the store is whole: the next turns write what the model writes.
+void store_stands(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests, model::KvForm kv) {
+  constexpr uint32_t kPage = mqb::mnemosyne::kKvPage;
+  small::lends_pages(false);
+  StandingPieces store;
+  uint64_t left = 0;
+  uint32_t ended = 0;
+  {
+    Server s(all, cards, requests, {.kv = kv, .copies = false, .pages = std::max(requests + requests / 2, 5u), .queue = 256,
+                                    .ring = {.buffer = 1 << 16, .part = 4096, .hits = 1 << 15, .saves = 1 << 16, .threads = 4}},
+             &store);
+    const std::vector<uint32_t> kept = prompt_of(kPage + 100, 90);
+    const auto before = s.ask(kept, 3);
+    s.run();
+    for (uint32_t i = 0; i < requests; ++i) s.ask(prompt_of(70 + i, 91 + i), 2);   // its place is another's
+    s.run();
+    store.memory.take();
+    const uint32_t writers = requests / 2;
+    std::vector<std::vector<uint32_t>> p;
+    std::vector<uint32_t> n;
+    std::vector<std::shared_ptr<Asked>> a;
+    const auto ask = [&](uint32_t length, uint32_t ids) {
+      p.push_back(prompt_of(length, 200 + uint32_t(p.size())));   // no start of a chat in the store
+      n.push_back(ids);
+      a.push_back(s.ask(p.back(), ids));
+    };
+    for (uint32_t w = 0; w < writers; ++w) ask(kPage - 30 - w, 300);   // past the end of their page
+    for (uint32_t i = 0; i < 3 * requests; ++i) ask(40 + 7 * i, 4);
+    s.run([&] { return std::ranges::all_of(a, [](const auto& x) { return x->done != 0; }); });
+    for (size_t i = 0; i < a.size(); ++i) s.right(*a[i], p[i], n[i]);
+    std::vector<uint32_t> turn = kept;
+    turn.insert(turn.end(), before->out.begin(), before->out.end());
+    turn.push_back(7);
+    const auto stands = s.ask(turn, 5);   // it restores from the memory that is away
+    const std::vector<uint32_t> last = prompt_of(50, 80);
+    const auto beside = s.ask(last, 60);
+    if (requests > 1) {
+      std::printf("the store's memory is away: %zu chats have ended, one asks for what lies there\n", a.size());
+      std::fflush(stdout);
+      s.run([&] { return beside->done != 0; });
+      s.right(*beside, last, 60);
+      CHECK_EQ(stands->done, 0u);
+    } else {
+      for (uint32_t i = 0; i < 50; ++i) s.sched->tick();
+    }
+    CHECK(StandingMemory::out && StandingMemory::stood != 0);
+    s.sched->cancel(stands->job);
+    s.run([&] { return stands->done != 0; });
+    CHECK_EQ(int(stands->fin.reason), int(Finish::Cancelled));
+    store.memory.give();
+    s.run();
+    s.right(*beside, last, 60);
+    for (size_t i = 0; i < a.size(); ++i) {   // the next turns, from the store and from the cards
+      std::vector<uint32_t> next = p[i];
+      next.insert(next.end(), a[i]->out.begin(), a[i]->out.end());
+      next.push_back(9);
+      const auto b = s.ask(next, 6);
+      s.run();
+      s.right(*b, next, 6);
+    }
+    const auto again = s.ask(turn, 5);
+    s.run();
+    s.right(*again, turn, 5);
+    CHECK(again->fin.cached_tokens >= kPage);
+    left = s.store->left_out();
+    ended = uint32_t(a.size());
+  }
+  CHECK(requests == 1 || left != 0);
+  std::printf("small_family_served_test: %u card%s, %u requests: %u chats ended while the store's memory was away, %u snapshots left "
+              "out OK\n", cards, cards == 1 ? "" : "s", requests, ended, uint32_t(left));
+}
+
+// Two answers fill a pool of four pages while the store's memory is away: the newer one leaves the cards, and as its rows do not
+// arrive it is computed again. The other goes on meanwhile, and both write their whole texts.
+void pauses_while_away(std::span<l0::Context* const> all, uint32_t cards, model::KvForm kv) {
+  constexpr uint32_t kPage = mqb::mnemosyne::kKvPage;
+  small::lends_pages(false);
+  StandingPieces store;
+  Server s(all, cards, 2, {.kv = kv, .pages = 4, .ring = {.buffer = 1 << 16, .part = 4096, .hits = 1 << 15, .saves = 1 << 16, .threads = 4}},
+           &store);
+  const uint32_t n = kPage + 80;
+  const std::vector<uint32_t> p = prompt_of(kPage - 40, 50), q = prompt_of(kPage - 50, 51);
+  store.memory.take();   // before anything is stored: a prompt computed again finds nothing there to wait for
+  const auto a = s.ask(p, n), b = s.ask(q, n);
+  s.run([&] { return a->out.size() > 5 && b->out.size() > 5; });
+  s.run([&] { return s.sched->waiting() != 0; });
+  CHECK(a->done == 0 && b->done == 0);
+  const size_t then = a->out.size();
+  s.run([&] { return a->out.size() > then + 40 || a->done != 0; });
+  CHECK(StandingMemory::out);
+  s.run();
+  s.right(*a, p, n);
+  s.right(*b, q, n);
+  store.memory.give();
+}
+
 // The int8 pass multiplies the kinds of products its settings name, and in the same copy those it is told between two calls: the
 // text is the one of just these kinds. A kind that the plug-in has in int8 alone does not change, nor any in the bf16 pass.
 void kinds(std::span<l0::Context* const> ctx, uint32_t requests) {
@@ -915,7 +1104,7 @@ void one_form(std::span<l0::Context* const> ctx) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {   // "store": the parts about the store's memory alone; "idle": about put-off work
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens: a machine's card lock is not asked for
   ze_null::cards(4);
   ze_null::whole(true);
@@ -924,6 +1113,17 @@ int main() {
   std::vector<std::unique_ptr<l0::Context>> views;
   std::vector<l0::Context*> all{&first};
   for (uint32_t r = 1; r < 4; ++r) all.push_back(views.emplace_back(std::make_unique<l0::Context>(first, r)).get());
+  if (argc > 1 && std::string_view(argv[1]) == "idle") {
+    for (const uint32_t cards : {1u, 2u, 4u})
+      for (const uint32_t requests : {1u, 2u, 8u}) put_off_work(all, cards, requests);
+    return 0;
+  }
+  for (const uint32_t cards : {1u, 2u, 4u})
+    for (const uint32_t requests : {1u, 2u, 8u, 16u})
+      store_stands(all, cards, requests, (cards == 2) == (requests % 8 == 0) ? model::KvForm::Bf16 : model::KvForm::Int8);
+  for (const uint32_t cards : {1u, 2u})
+    for (const auto kv : {model::KvForm::Bf16, model::KvForm::Int8}) pauses_while_away(all, cards, kv);
+  if (argc > 1 && std::string_view(argv[1]) == "store") return 0;
   one_form(std::span(all).first(2));
   for (const uint32_t cards : {1u, 2u, 4u})
     for (const uint32_t requests : {1u, 3u}) kinds(std::span(all).first(cards), requests);
@@ -996,6 +1196,8 @@ int main() {
   overtakes(all);
   for (const uint32_t cards : {1u, 2u}) shown_before(all, cards);
   recomputed(all);
+  for (const uint32_t cards : {1u, 2u, 4u})
+    for (const uint32_t requests : {1u, 2u, 8u}) put_off_work(all, cards, requests);
   warmed(all);
   grown_or_paused(all, 2, true, true);
   grown_or_paused(all, 2, false, true);

@@ -1,7 +1,7 @@
 #pragma once
 // Where a start keeps a model's table of rows (its n-gram table), for --n-gram-location auto: in host memory or on the
 // drive. One card reads a prompt as fast from the drive; several read it faster from host memory. That also holds the experts that lie on no card and the prefix
-// cache, so the table goes there only where it leaves them their room. One rule for every model with such a table
+// cache, so the table goes there only where it leaves them their room, and where the graphics driver keeps all of it in place (HostMemory::driver). One rule for every model with such a table
 // (model::ModelFamily::host_table) and for both programs.
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +32,9 @@ struct TablePlace {
   std::string line;   // where it lies and why, for the start
 };
 
+// What a start takes of the driver's host memory beside the table and the experts: the prefix cache's ring, the staging of the prompt and of the loader.
+inline constexpr uint64_t kDriverRest = uint64_t(4) << 30;
+
 // `cards`: those the program runs on, every copy's. `experts`: the bytes of the model's that every copy keeps in host memory whatever becomes of the table. `margin`: what the load
 // keeps free (mqb::experts::host_margin).
 inline TablePlace table_place(const model::HostTable& t, uint32_t cards, size_t experts, const common::HostMemory& host, size_t margin,
@@ -49,6 +52,9 @@ inline TablePlace table_place(const model::HostTable& t, uint32_t cards, size_t 
   if (!fits)
     return drive(std::format("in host memory it needs {:.0f} GiB with the experts there and what stays free, of {:.0f} GiB available",
                              gib(pinned + margin), gib(host.available)));
+  if (host.driver != 0 && pinned + kDriverRest > host.driver)
+    return drive(std::format("in host memory it needs {:.0f} GiB with what lies beside it, and the graphics driver keeps {:.0f} GiB in place",
+                             gib(pinned + kDriverRest), gib(host.driver)));
   if (!prefix.on) return memory("");
   const auto left = [&](uint64_t taken) {
     common::HostMemory m = host;

@@ -2,7 +2,8 @@
 // the prefix cache, host side. Pure host code: no device calls,
 // testable without a GPU (tests/mqb/mnemosyne/prefix_cache_test.cc, C4).
 //
-// The store holds two kinds of entry in pinned host memory, in a tree:
+// The store holds two kinds of entry in host memory, in a tree. The memory is the process's own, which the machine may take
+// away for a while: only MQBCopier's threads and the disk tier read and write it.
 //   * a KV block: positions [b*block, (b+1)*block), K and V of every FA layer, in the
 //     engine's save_kv host layout. Its parent is the block before it (the root for b = 0).
 //   * a snapshot at position `end`: the recurrent state (save_state) plus the KV of
@@ -37,7 +38,7 @@
 //
 // The disk tier (prefix_disk.h; PrefixCache::enable_disk, off by default) keeps every committed entry in a directory as
 // well: a writer thread copies it out after commit(), an entry evicted from RAM stays in the tree as a stub that only
-// the disk holds, and plan() reads the stubs its restore needs back into pinned RAM (allocating as a store does) before
+// the disk holds, and plan() reads the stubs its restore needs back into RAM (allocating as a store does) before
 // it hands out the pointers. The tree is rebuilt from the files' headers at start, so a restarted server restores a
 // session from disk. RAM stays the gateway: nothing is restored from disk without passing through it.
 //
@@ -63,7 +64,7 @@
 
 namespace mqb::mnemosyne {
 
-struct HostAlloc {                       // pinned host memory in b70_serve, malloc in tests
+struct HostAlloc {                       // CacheMemory (cli/host_adapters.h) in b70-serve, malloc in tests
   virtual ~HostAlloc() = default;
   virtual void* alloc(size_t bytes) = 0;  // nullptr when it cannot
   virtual void free(void* p, size_t bytes) = 0;
@@ -150,9 +151,9 @@ class PrefixCache {
   // after the engine has filled it. `past_queue`: its files are queued whatever the disk's queue holds
   // (PrefixDisk::write): a prompt's points come faster than a steady flow of stores
   void commit(const Slot& slot, bool past_queue = false);
-  // The entries of a slot when the engine cannot say that its copies into them ended: never a hit and never written to
-  // disk, and their memory stays theirs, so a late copy lands in no other entry. Before release().
-  void abandon(const Slot& slot);
+  // The entries of a slot whose copies have ended without all of its bytes (one failed, or was left out): never a hit and
+  // never written to disk, and neither is what hangs off them. Before release().
+  void discard(const Slot& slot);
 
   struct Plan {
     enum Kind { Cold, Continue, Restore } kind = Cold;
@@ -185,8 +186,13 @@ class PrefixCache {
   // point every new chat restores from is not evicted before the middles of chats that have moved past theirs; once a
   // second chat has named it, no later snapshot stands in for it.
   // True when an earlier call named the same ids (the last kSystems different ones are known): only then is the
-  // snapshot worth taking, since a system prompt with a date or a folder in it comes in one chat alone.
-  bool used(const std::vector<uint32_t>& ids, uint32_t end)
+  // snapshot one that chats share, since a system prompt with a date or a folder in it comes in one chat alone. `other`
+  // false: a chat that goes on behind them, which says nothing of a second one.
+  bool used(const std::vector<uint32_t>& ids, uint32_t end, bool other = true)
+    pre(end <= ids.size());
+  // The snapshot at `end` of ids[0:end) was kept for chats that did not come: it goes before every other entry, until a second
+  // chat names it (used()).
+  void spare(const std::vector<uint32_t>& ids, uint32_t end)
     pre(end <= ids.size());
   static constexpr size_t kSystems = 64;
   // Unpins everything plan() and reserve() pinned; drops reserved entries never committed.
@@ -242,9 +248,6 @@ class PrefixCache {
   size_t bytes_used() const { return used_; }
   // Entries dropped although the budget held the new one: the pieces had no place for it.
   uint64_t room_drops() const { return room_drops_; }
-  // Host memory of the store's for its owner (the slots' head images): inside the budget, entries make room for it.
-  void* hold(size_t bytes);
-  void unhold(void* p, size_t bytes);
   size_t budget() const { return budget_; }
   size_t entries() const;                // in RAM
   size_t disk_entries();                 // with a complete file (in RAM as well, or only on disk)
@@ -255,6 +258,8 @@ class PrefixCache {
   uint64_t hash(uint64_t parent, const uint32_t* ids, size_t n) const;
   Entry* find_block(Entry* parent, const uint32_t* ids, bool reserved = false) const;   // `reserved`: not committed too
   Entry* find_snap(Entry* parent, const uint32_t* ids, uint32_t end) const;
+  bool shared_system(const std::vector<uint32_t>& ids, uint32_t end) const;   // used() was called for ids[0:end) by more than one chat
+  Entry* snap_at(const std::vector<uint32_t>& ids, uint32_t end);   // the committed snapshot at `end` of ids[0:end); null: none
   bool evict_unpinned(size_t bytes);     // makes room for `bytes`
   // evicts one: an earlier snapshot of a line (mark_old), the rows of a block a card holds, else the LRU leaf
   bool evict_one(size_t room = 0);       // `room`: for an allocation of that size the pieces have no place for
@@ -298,7 +303,7 @@ class PrefixCache {
   struct System {
     uint64_t hash;
     uint32_t end;
-    bool again;                          // named by more than one call
+    bool again;                          // named by more than one chat
   };
   std::deque<System> systems_;                     // used()'s ids, hashed, the latest first
   uint64_t next_keep_ = 0;

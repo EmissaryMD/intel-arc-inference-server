@@ -31,6 +31,10 @@ add_executable(written_once_test l0/written_once_test.cc)
 target_include_directories(written_once_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(written_once_test PRIVATE ze_null b70_mqb_experts b70_l0)
 add_test(NAME written_once_test COMMAND written_once_test)
+add_executable(lend_test mqb/experts/lend_test.cc)
+target_include_directories(lend_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(lend_test PRIVATE ze_null b70_mqb_experts b70_l0)
+add_test(NAME lend_test COMMAND lend_test)
 
 # the one loader (mqb/loader): every packer's form read back, and a small model's table on the driver that is not there
 add_executable(loader_forms_test mqb/loader/forms_test.cc)
@@ -90,7 +94,7 @@ foreach(_t engine start)
   add_test(NAME media_${_t}_test COMMAND media_${_t}_test)
 endforeach()
 # ... and served: requests through the scheduler and MQBAndermatt's rounds
-foreach(_t served pages full_pool mail lists)
+foreach(_t served pages full_pool mail lists shared)
   add_executable(small_family_${_t}_test model/small_family_${_t}_test.cc model/small_family/small_drafter.cc)
   target_include_directories(small_family_${_t}_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(small_family_${_t}_test PRIVATE small_family ze_null b70_mqb_media_tower b70_mqb_serve b70_mqb_speculation_dflash)
@@ -1643,11 +1647,12 @@ add_test(NAME kv_elastic_test COMMAND kv_elastic_test)
 # the copier of chats between the cards and host memory (mqb/mnemosyne/mqb_copier.h) over lists that record their copies.
 add_executable(mqb_copier_test mqb/mnemosyne/mqb_copier_test.cc)
 target_include_directories(mqb_copier_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mqb_copier_test PRIVATE b70_mqb_mnemosyne)
 add_test(NAME mqb_copier_test COMMAND mqb_copier_test)
 # what a block of K/V rows costs the copier on Qwen3.8, one card and two (model/qwen38/qwen38_pieces.h): commands, counted.
 add_executable(qwen38_pieces_test model/qwen38/qwen38_pieces_test.cc)
 target_include_directories(qwen38_pieces_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(qwen38_pieces_test PRIVATE b70_plan)
+target_link_libraries(qwen38_pieces_test PRIVATE b70_plan b70_mqb_mnemosyne)
 add_test(NAME qwen38_pieces_test COMMAND qwen38_pieces_test)
 
 # The five checkpoint-labelled tests below (loader::load, argv[1] or [3])
@@ -4342,7 +4347,7 @@ endif()
 
 add_executable(muse15_lists_test model/muse15/muse15_lists_test.cc)
 target_include_directories(muse15_lists_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(muse15_lists_test PRIVATE b70_family_muse15_host b70_muse_model)
+target_link_libraries(muse15_lists_test PRIVATE b70_family_muse15_host b70_muse_model b70_mqb_mnemosyne)
 add_test(NAME muse15_lists_test COMMAND muse15_lists_test)
 
 # ... and no wider than what a drafter beside the model takes of a step
@@ -4701,7 +4706,7 @@ set(B70_HOST_TESTS
   pcie_link_test pf_moe_ref_test
   pipeline_args_test prefix_cache_size_test qwen38_pieces_test prefix_cache_test prefix_cache_holes_test prefix_disk_test prefix_server_test
   andermatt_book_test andermatt_lists_test andermatt_planner_test andermatt_safeguard_test andermatt_reader_test andermatt_copy_test andermatt_round_test
-  experts_prompt_reads_test prompt_inputs_test experts_tier_test experts_start_test experts_ahead_test experts_host_test written_once_test probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
+  experts_prompt_reads_test prompt_inputs_test experts_tier_test experts_start_test experts_ahead_test experts_host_test written_once_test lend_test probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
   qwen4exp_ple_stage_test qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test
   qwen4exp_snapshot_test qwen4exp_test
@@ -4935,7 +4940,7 @@ if(TARGET gdn_intra_names_test)
   list(APPEND B70_HOST_TESTS gdn_intra_names_test)
 endif()
 list(APPEND B70_HOST_TESTS mtp_kind_test dspark_kind_test dflash_forms_test ring_aside_test)
-list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test token_attention_test state_images_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test host_plan_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_pages_test small_family_full_pool_test small_family_mail_test small_family_lists_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
+list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test token_attention_test state_images_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test host_plan_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_shared_test small_family_pages_test small_family_full_pool_test small_family_mail_test small_family_lists_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
 list(APPEND B70_HOST_TESTS inkling2_family_test kernel_set_test)
 # no card and no checkpoint: every weight a model or a tower computes while it loads reads only what its line names
 add_executable(computed_weights_test model/computed_weights_test.cc)

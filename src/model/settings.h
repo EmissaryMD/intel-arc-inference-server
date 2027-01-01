@@ -147,6 +147,19 @@ struct PromptShare {
   constexpr std::string_view refusal() const { return share >= 0 && share <= 1 ? "" : "has a share outside 0 to 1"; }
 };
 
+// The fewest ids a request saves by waiting in the queue until another one has read the start both prompts have
+// (mqb/mnemosyne/mqb_mnemosyne.h: SlotCacheIface::shared); null: none waits, each reads its whole prompt. The ids are the same
+// either way.
+// `first_keeps`: the first chat with a system prompt and tools has its state kept at their end, so that chats which come while it
+// is read, and those after it, start there. It costs that chat one more snapshot point, whoever comes. False: the second
+// chat with them has it kept (mqb/mnemosyne/mqb_mnemosyne.h: SlotCacheIface::system_point).
+struct SharedPrompt {
+  [[=Rule{}]] std::optional<uint32_t> rows;
+  [[=Free{}]] bool first_keeps;
+  Source source;
+  constexpr std::string_view refusal() const { return rows && *rows == 0 ? "has 0 rows: null is none" : ""; }
+};
+
 // The weights' card memory with the driver's compression or without. Quantised weights do not shrink, and a model whose
 // step reads almost only weights writes faster from memory the driver does not compress; all other memory keeps the
 // compression. The value is one for the process (l0::compress_weights): a program that opened two models would run both
@@ -164,6 +177,7 @@ struct Choices {
   BySplit<DraftBehind> draft_behind_verify;
   BySplit<PlainShare> plain_share;
   BySplit<PromptShare> prompt_share;
+  BySplit<SharedPrompt> shared_prompt;
   // Whether a request's drafts may branch (mqb/draft_tree/draft_tree.h): the lists that verify trees are recorded, and a
   // round weighs a tree's likeliest nodes against its trunk by the measured step times. false: every draft is a tree
   // without branches, and nothing of trees is recorded or given memory. The ids are the same either way.

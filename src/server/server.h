@@ -99,7 +99,7 @@ struct Options {
   std::shared_ptr<mqb::speculation::SessionRecord> session_recorder;
   std::shared_ptr<mqb::speculation::SessionLookup> session_lookup;
   // the prefix cache's byte budget (0 = off: reset() and a full prefill per
-  // request, exactly the server before it) and the pinned host allocator it draws from.
+  // request, exactly the server before it) and the allocator it draws from.
   size_t prefix_cache_bytes = 0;
   mqb::mnemosyne::HostAlloc* prefix_alloc = nullptr;
   // The disk tier behind the prefix cache (mqb/mnemosyne/prefix_disk.h): every entry also goes to a directory and survives eviction
@@ -361,7 +361,7 @@ class Server {
   // The loop guard's and the thinking budget's lines for the request `id`, and the one of its calls in open thinking.
   static void log_guard(const std::string& id, const Outcome& outcome);
   // The ids of the model's close-of-reasoning text, tokenised once on first use (GuardTags::close_text).
-  const std::vector<uint32_t>& guard_close_ids(const std::string& close_text);
+  std::vector<uint32_t> guard_close_ids(const std::string& close_text);
   // The ids of a chat prompt's start that are its system prompt and tools (SystemEnd); 0 for a completion.
   uint32_t system_ids(const Request& r, const std::string& prompt, const std::vector<uint32_t>& ids);
   // The request's sampling with the server-side penalties (with_loop_default: the model's loop default for the

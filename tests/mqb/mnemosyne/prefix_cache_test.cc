@@ -509,10 +509,6 @@ void test_state_sizes() {
   c.release();
   CHECK(sizes() == (std::multiset<size_t>{size_t(kB) * kKv, size_t(kB) * kKv, kState, kState, kHead, 3 * kKv}));
   CHECK_EQ(c.bytes_used(), 2 * size_t(kB) * kKv + 2 * kState + kHead + 3 * kKv);
-  void* const own = c.hold(40);
-  CHECK(own != nullptr);
-  CHECK_EQ(c.bytes_used(), 2 * size_t(kB) * kKv + 2 * kState + kHead + 3 * kKv + 40);
-  c.unhold(own, 40);
   CHECK_EQ(c.bytes_used(), m.bytes);
   std::printf("state sizes  : a state is one allocation of one size, its head image another\n");
 }
@@ -546,7 +542,7 @@ void test_keep() {
   std::printf("keep: an evicted session's entries held until unkeep OK\n");
 }
 
-// b70-serve's pinned store (cli/host_adapters.h, PinnedAlloc): first fit over 2 GiB pieces in 64 KiB units, a free
+// b70-serve's store (cli/host_adapters.h, CacheMemory): first fit over 2 GiB pieces in 64 KiB units, a free
 // joining its neighbours inside a piece. Offsets only - the store never writes through its pointers.
 struct PieceAlloc : mqb::mnemosyne::HostAlloc {
   static constexpr size_t kUnit = size_t(64) << 10, kPiece = size_t(2) << 30, kStride = kPiece + kUnit;
@@ -956,6 +952,38 @@ void test_old_snapshots() {
               "last use's order OK\n");
 }
 
+// A system prompt's snapshot that the first chat kept for others goes before every other entry, also one used longer ago, and the
+// next turns of that chat do not change it; a second chat that names it keeps it.
+void test_spare() {
+  const Ids system = seq(12, 100), a = cat(system, seq(8, 900)), next = cat(system, seq(6, 700)), old = seq(4, 4000);
+  enum { Alone, LaterTurn, SecondChat, SecondChatEarly };   // the last: while the snapshot's copy is on its way
+  for (const int how : {Alone, LaterTurn, SecondChat, SecondChatEarly}) {
+    MallocAlloc m;
+    PrefixCache c(7 * kB * kKv + 3 * kState, kState, kKv, kB, m);   // six blocks and three snapshots, and one block more
+    store(c, old, 4);
+    c.release();
+    CHECK(!c.used(a, 12));
+    if (how == SecondChatEarly) {
+      const PrefixCache::Slot on_its_way = c.reserve(a, 12, true);
+      CHECK(c.used(next, 12));
+      c.commit(on_its_way);
+    } else {
+      store(c, a, 12);
+    }
+    store(c, a, 20);
+    c.release();
+    c.spare(a, 12);
+    if (how == LaterTurn) CHECK(c.used(a, 12, /*other=*/false));
+    if (how == SecondChat) CHECK(c.used(next, 12));
+    store(c, seq(4, 5000), 4);   // its snapshot takes the place of one
+    c.release();
+    CHECK_EQ(has(c, a, 12), how >= SecondChat);
+    CHECK_EQ(has(c, old, 4), how < SecondChat);
+    CHECK(has(c, a, 20));
+  }
+  std::printf("a snapshot kept for chats that did not come goes first, a second chat keeps it OK\n");
+}
+
 // Snapshots other chats start from stay when earlier ones go: where two chats part, also before the second has stored
 // one of its own, and the end of a system prompt that a second chat brought. A prompt's end that only the same prompt
 // whole starts at is an earlier one once the request's end is stored, and takes no other's place.
@@ -1164,6 +1192,7 @@ int main() {
   test_state_sizes();
   test_card_lines();
   test_used();
+  test_spare();
   test_old_snapshots();
   test_shared_snapshots();
   test_sixteen_chats();

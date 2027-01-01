@@ -22,12 +22,14 @@
 //     response_format.
 //   muse_server_test <tests/tokenizer/muse15>
 #include <algorithm>
+#include <barrier>
 #include <cstdio>
 #include <map>
 #include <random>
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,7 +68,7 @@ struct NoTemplate : mqb::chat::TemplateIface {
   }
 };
 
-// An exact tokenizer: every id stands for one piece of text and decodes to it. The format's five markers, " to",
+// An exact tokenizer: every id stands for one piece of text and decodes to it. The format's six markers, " to",
 // "=self" and "=user" are pieces of their own (the checkpoint's tokenizer writes " to=self" as " to" and "=self"), a
 // run of letters, digits and underscores is one, any other character is one. plain() spells a text without the
 // marker pieces: a marker a model writes as ordinary text.
@@ -89,7 +91,7 @@ struct MuseTok : mqb::chat::TokIface {
   }
   static size_t piece(std::string_view t, bool markers) {
     if (markers)
-      for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"})
+      for (const char* m : {"<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"})
         if (t.starts_with(m)) return std::string_view(m).size();
     if (t.starts_with(" to") && (t.size() == 3 || !word(t[3]))) return 3;
     if (t.starts_with("=self") || t.starts_with("=user")) return 5;
@@ -693,7 +695,6 @@ int main(int argc, char** argv) {
     CHECK(bare.due());
     CHECK_EQ(bare.take(), "<|eom|>" + call);
     CHECK(fmt.call_markers().empty());
-    CHECK(!mqb::chat::SystemEnd::opens(fmt, "<|begin_of_text|><|start|>system<|message|>"));
     // the guard's close: one that leaves the header to the model where a call may follow, the answer's otherwise
     CHECK_EQ(fmt.guard_tags(on, true).close_text, std::string("<|eom|><|start|>assistant"));
     CHECK_EQ(fmt.guard_tags(on, true).close_again, std::string("<|eom|><|start|>assistant to=user<|message|>"));
@@ -702,6 +703,43 @@ int main(int argc, char** argv) {
     mqb::chat::LoopGuard guard(fmt.guard_tags(on, true), /*detect=*/false, /*budget=*/0);
     CHECK(guard.push(1, " to=self<|message|>").kind == mqb::chat::GuardVerdict::None);
     CHECK(guard.push(2, " to=self" + kM).kind == mqb::chat::GuardVerdict::EndThinking);
+  }
+
+  // Eight requests with tools that arrive at once, each read on a thread of its own, out of a server nobody asked before: each
+  // gets the header rules it gets alone.
+  {
+    MuseTok tok;
+    const auto tools_of = [](int thread) {
+      ojson tools = ojson::array();
+      for (const std::string& name : {std::string("read_file"), std::string("edit_file"), "own_" + std::to_string(thread)})
+        tools.push_back({{"type", "function"}, {"function", {{"name", name}}}});
+      return tools;
+    };
+    const auto rules_of = [&](const mqb::chat::HeaderRules& server, int thread) {
+      mqb::chat::HeaderRules rules = server;
+      fmt.request_rules(tok, rules, tools_of(thread), /*no_self=*/true, /*call_first=*/false);
+      return rules;
+    };
+    constexpr int kThreads = 8;
+    std::vector<mqb::chat::HeaderRules> alone;
+    for (int t = 0; t < kThreads; ++t) alone.push_back(rules_of(fmt.header_rules(tok, {4000}), t));
+    for (int round = 0; round < 200; ++round) {
+      const mqb::chat::HeaderRules server = fmt.header_rules(tok, {4000});
+      std::vector<mqb::chat::HeaderRules> got(kThreads);
+      std::barrier start(kThreads);
+      {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < kThreads; ++t)
+          threads.emplace_back([&, t] {
+            start.arrive_and_wait();
+            got[t] = rules_of(server, t);
+          });
+      }
+      for (int t = 0; t < kThreads; ++t)
+        CHECK(std::ranges::equal(got[t].nodes, alone[t].nodes, [](const auto& a, const auto& b) {
+          return a.leads == b.leads && a.closes == b.closes && a.next == b.next;
+        }));
+    }
   }
 
   // The header rules, through the row filter the Muse adapters draw with (mqb::speculation::filter_probs): with thinking off
@@ -1586,6 +1624,41 @@ int main(int argc, char** argv) {
       const std::string one = "<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>";
       CHECK(p.find("to=now" + one + "<|eom|><|start|>assistant to=now" + one + "<|eot|>") != std::string::npos);
     }
+  }
+
+  // The end of the system prompt and tools: behind what the chats of one client share, where their first own message opens.
+  {
+    MuseTok tok;
+    const mqb::chat::SystemEnd end_of(fmt, tok);
+    const ojson system = ojson::parse(R"({"role":"system","content":"Be terse."})"),
+                developer = ojson::parse(R"({"role":"developer","content":"Use the tools."})");
+    const auto text = [&](const std::vector<ojson>& lead, const ojson& tools, const char* user) {
+      ojson messages = ojson::array();
+      for (const ojson& m : lead) messages.push_back(m);
+      messages.push_back({{"role", "user"}, {"content", user}});
+      messages.push_back({{"role", "developer"}, {"content", "Later."}});   // behind the first own message: no part of the start
+      return model::muse::muse_prompt(messages, tools, model::muse::MuseControls{});
+    };
+    const auto check = [&](const std::vector<ojson>& lead, const ojson& tools, std::initializer_list<const char*> holds) {
+      const std::string a = text(lead, tools, "Name a prime."), b = text(lead, tools, "Read the loader.");
+      CHECK(mqb::chat::SystemEnd::opens(fmt, a));
+      const std::vector<uint32_t> ids = tok.encode(a), other = tok.encode(b);
+      const uint32_t end = end_of(ids);
+      CHECK(end != 0 && end == end_of(other) && std::equal(ids.begin(), ids.begin() + end, other.begin()));
+      const std::string start = tok.decode({ids.begin(), ids.begin() + end});
+      CHECK(start.ends_with("<|eot|>"));
+      CHECK(tok.decode({ids.begin() + end, ids.end()}).starts_with("<|start|>user<|message|>Name"));
+      for (const char* x : holds) CHECK(start.find(x) != std::string::npos);
+      CHECK(start.find("Later.") == std::string::npos);
+    };
+    const ojson none, tools = ojson::parse(kTools.dump());
+    check({}, none, {"Knowledge cutoff", "Reasoning strength"});
+    check({}, tools, {"grep", "read"});
+    check({system}, none, {"Be terse."});
+    check({developer}, tools, {"Use the tools.", "grep"});
+    check({system, developer}, tools, {"Be terse.", "grep", "<|start|>developer<|message|>Use the tools."});
+    check({system, system, developer}, none, {"Use the tools."});
+    CHECK(!mqb::chat::SystemEnd::opens(fmt, "user: hi"));
   }
 
   std::puts("muse_server_test OK");

@@ -5,6 +5,7 @@
 //
 // Threads: one thread calls a copy at a time; a round that runs keeps every other call away. pages() and refused() alone
 // may be asked by any thread at any time.
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -34,6 +35,12 @@ class ServedCopy : public mnemosyne::PlaceEngine {
   // Of a prompt that ends at `end`: the next point behind `pos` where a prompt call is cut and the state is kept; `end`
   // where none lies before it.
   virtual uint32_t next_point(uint32_t pos, uint32_t end) = 0;
+  // The fewest ids a request saves by waiting until another has read the start both have (0: none waits). And the rows before
+  // a point a drafter's memory holds there: those of a prompt's rows that are read before the point is named are not in it.
+  virtual uint32_t shared_prompt() { return 0; }
+  // Whether the first chat with a system prompt and tools has its state kept at their end (SlotCacheIface::system_point).
+  virtual bool first_keeps() { return false; }
+  virtual uint32_t window() { return 0; }
 
   // `prompt` waits for its turn and will be read from `from` on: what its first call needs from the drive may be read
   // meanwhile (XMXCaesar::expect). Letting go the return ends what has not begun.
@@ -43,6 +50,7 @@ class ServedCopy : public mnemosyne::PlaceEngine {
   // the most they may grow to.
   struct Pages {
     uint32_t now = 0, free = 0, borrowed = 0, ceiling = 0;
+    uint32_t leaving = 0;   // of the free ones, those copies to the store still read
   };
   virtual Pages pages() = 0;
   virtual uint32_t pages_held(uint32_t slot) = 0;
@@ -54,6 +62,8 @@ class ServedCopy : public mnemosyne::PlaceEngine {
   virtual bool give_back_pages() { return false; }
   virtual uint32_t pages_in_last(uint32_t /*slot*/) { return 0; }
   virtual std::string_view lender() { return {}; }
+  // No request is on the copy: what its parts put off goes on a little. True: some is left, and the caller asks again soon.
+  virtual bool rest() { return false; }
 
   // Between requests: the copy as its start left it, no chat on its places and every borrowed page back.
   virtual void reset_to_load() = 0;
@@ -95,30 +105,37 @@ class Places final : public mnemosyne::PlaceEngine {
   uint64_t drafter_key() override { return copies_[0]->drafter_key(); }
   size_t head_bytes() override { return copies_[0]->head_bytes(); }
   void load_head(uint32_t s, const void* host) override { of(s).load_head(request(s), host); }
+  void save_head(uint32_t s, std::vector<uint8_t> head, void* host) override { of(s).save_head(request(s), std::move(head), host); }
+  void saves_start() override {
+    for (ServedCopy* c : copies_) c->saves_start();
+  }
+  bool save_room(uint32_t s) override { return of(s).save_room(request(s)); }
   void save_state(uint32_t s, void* host) override { of(s).save_state(request(s), host); }
   void save_snapshot(uint32_t s, uint32_t at, void* host) override { of(s).save_snapshot(request(s), at, host); }
   void save_kv(uint32_t s, uint32_t b, uint32_t e, void* host) override { of(s).save_kv(request(s), b, e, host); }
-  bool saved() override {
-    bool all = true;
-    for (ServedCopy* c : copies_) all = c->saved() && all;
-    return all;
-  }
   void save_wait() override {
     for (ServedCopy* c : copies_) c->save_wait();
   }
   uint64_t saves(uint32_t s) override { return of(s).saves(request(s)); }
-  bool saves_ended(uint32_t s, uint64_t after, uint64_t upto) override {
+  Saves saves_ended(uint32_t s, uint64_t after, uint64_t upto) override {
     return of(s).saves_ended(request(s), after, upto);
   }
+  bool saves_read(uint32_t s, uint64_t after, uint64_t upto) override { return of(s).saves_read(request(s), after, upto); }
+  double saves_still(uint32_t s) override { return of(s).saves_still(request(s)); }
   void load_state(uint32_t s, const void* host, uint32_t pos) override { of(s).load_state(request(s), host, pos); }
   void load_kv(uint32_t s, uint32_t b, uint32_t e, const void* host) override { of(s).load_kv(request(s), b, e, host); }
   void restore_beside(uint32_t s, bool on) override { of(s).restore_beside(request(s), on); }
   bool restore_done(uint32_t s) override { return of(s).restore_done(request(s)); }
   void restore_wait(uint32_t s) override { of(s).restore_wait(request(s)); }
+  void restore_drop(uint32_t s) override { of(s).restore_drop(request(s)); }
+  bool restores_dropped() override {
+    return std::ranges::all_of(copies_, [](ServedCopy* c) { return c->restores_dropped(); });
+  }
   void keep_pages(uint32_t s, uint32_t upto) override { of(s).keep_pages(request(s), upto); }
   bool share_page(uint32_t s, uint32_t index, uint32_t from) override {
     return copy_of(s) == copy_of(from) && of(s).share_page(request(s), index, request(from));
   }
+  void take_start(uint32_t s, uint32_t from, uint32_t upto) override { of(s).take_start(request(s), request(from), upto); }
 
  private:
   struct At {

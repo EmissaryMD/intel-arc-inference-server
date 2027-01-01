@@ -77,6 +77,8 @@ divergence 0.020 against 0.083, and the same top token 97.0 % of the time agains
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Two cards, `tp`** | **296** | **348** | 359 | 405 | 226 | 254 | 159 | 253 | 354 | 8,882 (32k, int8) |
 
+With the n-gram table in host memory (`--n-gram-location ram`).
+
 <details>
 <summary><b>Several requests at once</b></summary>
 <br>
@@ -156,8 +158,7 @@ releases, and d1-Omni-2B its own release or our W8A8 export for the faster pass.
 | [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) | dense, answers in one pass, no generation | 1 | 64k | none |
 | [d1-2B](https://huggingface.co/LiquidAI/d1-2B) | the same text model, bf16 pass only | 1 | 64k | none |
 
-Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
-`--n-gram-location ram`).
+Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (192 GB of RAM to hold it in memory).
 
 Muse Glimmer 1.5, Mistral 5 Nano, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini and Qwen3.8-27B read images in chat
 requests with `--vision on` (their vision tower on one of the cards, see [images](docs/17-running-models.md#images),

@@ -35,6 +35,8 @@ namespace small {
 namespace {
 
 std::atomic<bool> lending{true};   // lends_pages
+std::atomic<int64_t> pieces{0};    // puts_off
+std::function<void(bool, uint32_t, uint32_t, uint32_t)> beside_call;   // in_prompt_calls
 std::atomic<uint32_t> handed_off{0};   // steps_handed_off
 uint32_t spoils = kVocab;          // spoil_prompts
 bool spoils_half_way = false;
@@ -776,6 +778,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     }
     if (plan.staged > kStagedRows) throw std::logic_error("small family: more staged taps than it has rows for");
     plan_ = &plan;
+    if (rank_ == 0 && beside_call) beside_call(false, runs[0].request, requests_.at(runs[0].request).pos, uint32_t(runs[0].ids.size()));
     experts_.loans().begin(plan, runs);
     std::vector<uint32_t> read(runs.size());
     for (const mqb::prefill::Run& r : runs)
@@ -902,6 +905,7 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
       q.pos += rows[k];
       q.step_pos = q.pos;
     }
+    if (rank_ == 0 && beside_call) beside_call(true, request[0], requests_.at(request[0]).pos - rows[0], rows[0]);
     plan_ = nullptr;
     experts_.loans().end(rows);
   }
@@ -910,8 +914,13 @@ class SmallCard final : public FamilyCard, public mqb::prefill::PromptUnits, pub
     experts_.loans().dropped();
   }
   void lend() { experts_.lend(); }
-  bool wants_idle() const override { return experts_.loans().waits(); }
-  void idle() override { experts_.loans().settle(); }
+  bool wants_idle() const override { return experts_.loans().waits() || (rank_ == 0 && pieces != 0); }
+  void idle(bool rests) override {
+    experts_.loans().settle(rests);
+    if (rank_ != 0 || pieces == 0) return;
+    if (pieces < 0) throw std::runtime_error("small family: what it put off fails");
+    --pieces;
+  }
   void head(uint32_t request) override {
     Recorded& own = list_of({.list = 0, .n = 1, .requests = {uint8_t(request)}});
     l0::Kernel k = module_->kernel("small_prompt_head");
@@ -1251,6 +1260,9 @@ constexpr KvForm kForms[] = {KvForm::Bf16, KvForm::Int8};
 }  // namespace
 
 void lends_pages(bool on) { lending = on; }
+void in_prompt_calls(std::function<void(bool, uint32_t, uint32_t, uint32_t)> f) { beside_call = std::move(f); }
+void puts_off(int64_t n) { pieces = n; }
+int64_t put_off() { return pieces; }
 uint32_t steps_handed_off() { return handed_off; }
 uint32_t experts_calls_together() { return calls_together; }
 void spoil_prompts(uint32_t id, bool half_way) {

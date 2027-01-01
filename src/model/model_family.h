@@ -424,6 +424,9 @@ class FamilyCard {
   virtual void restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image) {
     (void)request, (void)pos, (void)image;
   }
+  // ... and once the request's state on the card is a copy of request `from`'s, which stands at the same position: what the host
+  // keeps beside it.
+  virtual void taken(uint32_t request, uint32_t from) { (void)request, (void)from; }
   // The bytes of a state's image, for the whole copy. Rows a model keeps outside the pages (a ring a request) are its
   // state's. kv_key(): what a stored chat's rows must agree on with
   // the copy that takes it up again (their form).
@@ -456,11 +459,12 @@ class FamilyCard {
   virtual void take_back(uint32_t pages) { (void)pages; }
 
   // A model with host work that may only be done while no list of the copy runs, a held draft included (a table
-  // its lists read rewritten, a request's buffers taken back from another part): wants_idle() says there is some,
-  // and the card engine then asks idle() before its next submission with the cards idle, and before a restore's
-  // copies and a reset write a request's buffers.
+  // its lists read rewritten, copies into memory another part lends): wants_idle() says there is some left, now or
+  // once copies on their way have landed, and idle() does a piece of it. The card engine asks before each step with the
+  // cards idle, and again and again where no request runs (`rests`): the next request should then wait for little. In
+  // front of a restore, a save, a reset and a prompt call it does not ask: their own copies go first.
   virtual bool wants_idle() const { return false; }
-  virtual void idle() {}
+  virtual void idle(bool /*rests*/) {}
 
   // The family's layers as prompt units, and the rows a drafter reads of it: the interfaces of the two components
   // that own those flows. Asked once, when the copy is made. A drafter's own landings, memory and chat pieces are

@@ -11,6 +11,7 @@ void Reader::add(Call& call, const Reading& p, uint32_t index, uint32_t pos, uin
   const uint32_t least = std::max(1u, facts_.least_rows);
   if (needed) most = std::max(most, least);
   if (p.ids.empty() || most == 0) return;
+  call.through = true;
   if (p.reads) {   // whole or not at all
     if (p.ids.size() > most && !needed) return;
     call.runs.push_back({.request = p.request, .ids = p.ids, .last = true, .reach = end, .to_read = end - p.from,
@@ -20,6 +21,7 @@ void Reader::add(Call& call, const Reading& p, uint32_t index, uint32_t pos, uin
     call.deepest = std::max(call.deepest, end);
     return;
   }
+  most = std::min(most, p.stop - pos);
   // the points around `pos`, and the last one the rows reach
   const auto after = std::ranges::upper_bound(p.points, pos);
   const uint32_t cut_from = after == p.points.begin() ? p.from : *(after - 1);
@@ -54,6 +56,7 @@ void Reader::add(Call& call, const Reading& p, uint32_t index, uint32_t pos, uin
   call.prompt.push_back(index);
   call.rows += rows;
   call.deepest = std::max(call.deepest, to);
+  call.through = to == end || to == p.stop;
 }
 
 uint32_t Reader::next_cut(const Reading& p, uint32_t pos, uint32_t rows) const {
@@ -131,7 +134,7 @@ Reader::Call Reader::plan(std::span<const Reading> prompts, std::span<const uint
   if (prompts[first].alone) return call;
   // the call is filled from the next prompt where one ends
   for (const uint32_t i : turns) {
-    if (call.runs.size() == count || call.rows >= most || !call.runs.back().last || most == UINT32_MAX) break;
+    if (call.runs.size() == count || call.rows >= most || !call.through || most == UINT32_MAX) break;
     if (i == first || prompts[i].alone) continue;
     if (call.owed && pos[i] > pos[first] + call.rows) continue;   // deeper than the call's rows were priced
     add(call, prompts[i], i, pos[i], most - call.rows, false);

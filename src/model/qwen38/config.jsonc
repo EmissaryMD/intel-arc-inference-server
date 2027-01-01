@@ -202,6 +202,13 @@
       "1": { "share": 0.6, "source": { "basis": "estimate" } },
       "2": { "share": 0.6, "source": { "basis": "estimate" } }
     },
+    // The fewest ids a request saves by waiting until another one has read the start both prompts have; null: none waits.
+    // first_keeps: the first chat with a system prompt has its state kept at the end of it, for those that come while it is read.
+    "shared_prompt": {
+      // Not timed.
+      "1": { "rows": 512, "first_keeps": true, "source": { "basis": "estimate" } },
+      "2": { "rows": 512, "first_keeps": true, "source": { "basis": "estimate" } }
+    },
     // Whether a request's drafts may branch, several ids after one: the round then checks a tree of them.
     // A round with branches keeps more ids: 3 to 10 % faster texts at 1, 2 and 8 requests, on one card and on two.
     "draft_trees": true

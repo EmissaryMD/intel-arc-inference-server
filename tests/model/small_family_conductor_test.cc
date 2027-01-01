@@ -326,11 +326,11 @@ void in_place(std::span<l0::Context* const> ctx) {
                                     .stop = [&] { return stop; }});
   CHECK(!read.lost);
   CHECK_EQ(read.rows.at(0), point);
-  CHECK_EQ(position(there), 0u);   // nobody has asked for the save's end
   c.set_pending(0, ids[point]);
   Chat chat{0, {ids.begin(), ids.begin() + point + 1}};
   verify(copy.batch(), model, chat, 1, 1, 0);
-  CHECK_EQ(position(there), point);   // the step waited for it
+  c.copier().save_wait();   // the step has waited for the cards' part of it alone
+  CHECK_EQ(position(there), point);
   c.reset(1);
   const mqb::prefill::Run whole{.request = 1, .ids = std::span(ids).first(point), .last = true};
   CHECK(!copy.read({.runs = {&whole, 1}}).lost);

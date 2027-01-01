@@ -292,5 +292,5 @@ The arguments per setup (`b70-serve` as in the README's [Run](../README.md#run) 
 
 Several requests add `--max-num-seqs 8` or `--max-num-seqs 16`. Everything else stays at its default: `--spec auto`
 takes the DFlash 2 drafter when it is downloaded, on Mistral 5 Nano the model's own MTP layer, and the server's `spec:` startup line names the drafter in use. On the
-test system the default holds the n-gram table in host memory for Qwen4-35B-A3B on two cards and for Qwen3.8-Flash-Next
-with up to 8 requests; with 16 it stays on the drive.
+test system the default holds the n-gram table in host memory for Qwen4-35B-A3B on two cards. Qwen3.8-Flash-Next's rows with up to 8
+requests hold it there too (`--n-gram-location ram`); with 16 it stays on the drive.

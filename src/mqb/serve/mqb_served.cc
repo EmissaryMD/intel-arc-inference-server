@@ -149,7 +149,7 @@ ServedCopy::Pages MqbServed::pages() {
   const mnemosyne::MQBMnemosyne& pool = conductor().pool();
   const uint32_t borrowed = pool.borrowed_now();
   return {.now = pool.total_now(), .free = pool.free_now(), .borrowed = borrowed,
-          .ceiling = pool.total_now() - borrowed + lends_.pages};
+          .ceiling = pool.total_now() - borrowed + lends_.pages, .leaving = pool.leaving_now()};
 }
 
 void MqbServed::set_media(uint32_t r, std::shared_ptr<const media_tower::Placed> rows) {
@@ -159,7 +159,7 @@ void MqbServed::set_media(uint32_t r, std::shared_ptr<const media_tower::Placed>
 void MqbServed::load_head(uint32_t r, const void* host) {
   std::vector<float>& row = heads_.at(r);
   row.resize(vocab());
-  std::memcpy(row.data(), host, head_bytes());
+  conductor().copier().restore_host(r, row.data(), host, head_bytes());   // a part of the place's restore
 }
 
 }  // namespace mqb::serve

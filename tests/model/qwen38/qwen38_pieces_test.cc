@@ -30,7 +30,6 @@ struct CountList final : mqb::mnemosyne::CopyList {
   void zero(void*, size_t) override {}
   bool done() override { return true; }
   void wait() override { ++n.waits; }
-  using mqb::mnemosyne::CopyList::wait;
   uint8_t* slices() override { return reinterpret_cast<uint8_t*>(uintptr_t(1) << 40); }
   size_t slice_bytes() override { return size_t(8) << 20; }
 };
@@ -50,12 +49,16 @@ Counts block(uint32_t cards, bool load) {
   Counts n;
   mqb::mnemosyne::MQBCopier copier(cards, 1, [&](uint32_t, mqb::mnemosyne::MQBCopier::Kind) {
     return std::unique_ptr<mqb::mnemosyne::CopyList>(std::make_unique<CountList>(n));
-  });
+  }, [](size_t bytes) { return std::shared_ptr<uint8_t>(new uint8_t[bytes], std::default_delete<uint8_t[]>()); });
+  constexpr size_t kImage = size_t(256) << 20;   // the block's image is one part of the ring
+  copier.sizes({.buffer = kImage, .part = kImage, .hits = kImage, .saves = kImage, .threads = 2});
   copier.save_beside(true);
   copier.restore_beside(true);
-  static uint8_t host;   // never read: the lists count
-  if (load) copier.restore(0, pieces, &host);
-  else copier.save(0, /*state=*/false, pieces, &host);
+  const std::unique_ptr<uint8_t[]> host(new uint8_t[kImage]());
+  if (load) copier.restore(0, pieces, host.get());
+  else copier.save(0, /*state=*/false, pieces, host.get());
+  copier.restore_wait(0);
+  copier.save_wait();
   CHECK_EQ(n.waits, size_t(0));   // nothing stops the caller
   return n;
 }

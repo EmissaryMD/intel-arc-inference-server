@@ -23,6 +23,7 @@
 #include "common/card_fault.h"
 #include "common/host_memory.h"
 #include "common/round_parts.h"
+#include "mqb/prefill/prefill_chunks.h"
 #include "mqb/scheduler/row_sampler.h"
 #include "mqb/scheduler/session_past.h"
 
@@ -46,10 +47,6 @@ struct Req final : Job, andermatt::Text {
   uint32_t max_tokens = 0;
   uint32_t burst = 0;        // the requests that waited together when the first of them was granted (0: not yet)
   Finish fin;
-  // One unbroken wait for copies to the store: since when it has found the place `put_off_at` still read by them (-1:
-  // it does not wait for copies). A refusal for another reason, another place and the grant end it.
-  double put_off = -1;
-  int put_off_at = -1;
 
   // ---- its prompt: `asked` ids of its own, and behind them in req.prompt what it had written before it was put back
   // in the queue. The prompt pass reads [0, pass_end); the ids behind go in with its first steps (`fed`).
@@ -92,11 +89,34 @@ struct Req final : Job, andermatt::Text {
   uint8_t short_grants = 0;
   bool gave_way = false;   // it left a full pool, still reading, for the answer of a request that came after it
 
+  // ---- a start it shares with a prompt that is being read (Impl::waits). `grant`: the number of its last grant, which names
+  // the reading that began there. `seen`: what it shares with each such reading it was compared with, asked once; `has`: where
+  // it could begin without any of them, asked with the first. `on`: the reading it waits for in the queue, up to the point
+  // `at`; where `waits` is false and `on` names one, that prompt stands at the point now and this request may go on behind it in
+  // this tick.
+  uint64_t grant = 0;
+  struct Seen {
+    uint64_t grant = 0;
+    mnemosyne::SlotCacheIface::Shared shared{};
+  };
+  std::vector<Seen> seen;
+  std::optional<uint32_t> has;
+  struct On {
+    int slot = -1;
+    uint64_t grant = 0;
+    uint32_t at = 0;
+  } on;
+  std::atomic<bool> waits{false};   // read by a copy's thread too
+
   // SchedRequest::reads as the prompt call takes them, and the rows it gave.
   std::vector<std::span<const uint32_t>> head_ids;
   mqb::prefill::Reads reads;
   mqb::prefill::RunRead rows;
 
+  // Its prompt is being read at its place, or will be once its restore has ended: others may wait for it.
+  bool reading() const {
+    return (state == State::Reading || state == State::Restoring) && !req.reads && prefilled < pass_end && !finished_ && !cancelled;
+  }
   bool writing() const { return state == State::Writing && !finished_; }
   void finished(bool on) { finished_ = on; }
   using Job::finished;
@@ -245,6 +265,8 @@ struct MQBScheduler::Impl {
   std::vector<Refused> refused;
   uint64_t changes = 0;    // raised where places, pages or a chat on the cards change by the scheduler's hand
   uint32_t bursts = 0;
+  uint64_t grants_made = 0;
+  uint64_t compared = 0, compared_ids = 0;   // the pairs of prompts whose ids were compared, and those ids (waits)
   std::vector<uint64_t> ended;   // when each place's last request ended: idle chats leave the least recently used first
   uint64_t ends = 0;
   std::vector<bool> media;       // the place holds its last request's images
@@ -252,6 +274,12 @@ struct MQBScheduler::Impl {
   // a request found the place it would take, or an idle chat it would evict, still read by copies to the store (that
   // place; -1: none): it waits for the next tick while the others step
   int vacating = -1;
+  static constexpr int kPages = 1 << 20;   // ... or that they read the pages it needs, whose place is another's by now
+  std::vector<uint8_t> owes_back;   // by copy: borrowed pages nobody holds wait for copies to the store that read them
+  bool settling = false;    // copies between the store and the cards run on, as the last tick left them
+  bool restoring = false;   // ... a request's restore among them
+  bool resting = false;     // a copy without a request has work left that its parts put off
+  std::vector<double> ran;  // by copy: when it last had a request (-1: not since it failed at such work)
   double pool_status_at = -1;
 
   Impl(serve::Places& p, SchedulerOptions o, mnemosyne::SlotCacheIface* c);
@@ -275,6 +303,11 @@ struct MQBScheduler::Impl {
   bool busy(uint32_t lane) const { return lanes[lane]->on; }
   bool together(uint32_t a, uint32_t b) const { return lane_of(a) == lane_of(b); }
   static const std::vector<uint32_t>& ids_of(const Req& j) { return j.req.keys.empty() ? j.req.prompt : j.req.keys; }
+  // ... of its own prompt alone, where it had written before it was put back in the queue.
+  static std::vector<uint32_t> own_ids(const Req& j) {
+    const std::vector<uint32_t>& ids = ids_of(j);
+    return {ids.begin(), ids.begin() + (j.resumed ? j.asked : uint32_t(ids.size()))};
+  }
   // The positions a request needs at least: its prompt, and one more where it writes.
   static size_t least_len(const Req& j) { return j.req.prompt.size() + (j.req.reads ? 0 : 1); }
   // The ids of its prompt the place's chat holds; a request that is answered by rows of its prompt reads all of them.
@@ -290,6 +323,10 @@ struct MQBScheduler::Impl {
     each_queue([&](auto& q) { n += size_t(std::ranges::count_if(q, [](const ReqP& j) { return !j->req.further; })); });
     return n;
   }
+  // Those of a queue that wait for a place: one that waits for another's prompt asks for none yet, and costs nobody a turn.
+  static size_t for_a_place(const std::deque<ReqP>& q) {   // mu
+    return size_t(std::ranges::count_if(q, [](const ReqP& j) { return !j->waits; }));
+  }
   bool full() { return queued() >= n_slots - active + opts.queue_depth * queues.size(); }   // mu
   bool holds() const { return active == 0 && incoming > 0; }                                 // mu
   void bump() {
@@ -304,6 +341,7 @@ struct MQBScheduler::Impl {
   bool cancels();
   bool grants();
   void grant(const ReqP& j, uint32_t slot);
+  bool waits(const ReqP& j, uint32_t lane);
   void begun(const ReqP& j);
   void whole(const ReqP& j);
   bool restored();
@@ -311,7 +349,7 @@ struct MQBScheduler::Impl {
   int pick_slot(const Req& j, uint32_t lane, std::span<const uint8_t> but);
   int pick_lane(const Req& j, const std::vector<size_t>& waiting);
   void place_waiting();
-  void steal(uint32_t lane, size_t n, std::vector<ReqP>& into);
+  void steal(uint32_t lane, size_t n, std::deque<ReqP>& into);
   bool plan(Lane& l);
   void run(Lane& l);
   void take_in(Lane& l);
@@ -323,7 +361,10 @@ struct MQBScheduler::Impl {
   void lost(const ReqP& j, const std::string& error, bool host_short);
   void requeue(const ReqP& j);
   ReqP who_leaves(uint32_t slot) const;
-  bool pause(uint32_t slot);
+  enum class Paused : uint8_t { No, Yes, Soon };
+  Paused pause(uint32_t slot);
+  bool pages_come(uint32_t slot, uint32_t upto, double still);
+  bool rests(uint32_t lane);
   void ready_later(const ReqP& j);
   void ready_now() noexcept;
   bool fail_held(const std::string& error);
@@ -337,9 +378,9 @@ struct MQBScheduler::Impl {
   mnemosyne::GivenAway give(uint32_t slot, uint32_t upto, bool grant = false, bool rows_stay = false);
   void evict(uint32_t slot, uint32_t upto = UINT32_MAX);
   void left_line(uint32_t slot, uint32_t upto, uint32_t ids, uint32_t pages, uint32_t held) const;
-  bool put_off(const Req& j, uint32_t slot, uint32_t upto);
+  bool put_off(uint32_t slot, uint32_t upto);
   bool make_room(uint32_t slot, uint32_t upto, uint32_t extra = 0, uint32_t shared = 0, int donor = -1,
-                 const Req* waits = nullptr);
+                 bool waits = false);
   bool borrow(uint32_t slot);
   void give_back(uint32_t lane);
   bool grow(const ReqP& j, uint32_t upto, bool end = true);
@@ -357,7 +398,8 @@ MQBScheduler::~MQBScheduler() { stop(); }
 
 MQBScheduler::Impl::Impl(serve::Places& p, SchedulerOptions o, mnemosyne::SlotCacheIface* c)
     : places(p), opts(std::move(o)), chats(c), eos(opts.eos_ids.begin(), opts.eos_ids.end()), n_slots(p.slots()),
-      queues(p.copies()), slots(n_slots), ended(n_slots, 0), media(n_slots, opts.media_held), empty(n_slots, false) {
+      queues(p.copies()), slots(n_slots), ended(n_slots, 0), media(n_slots, opts.media_held), empty(n_slots, false),
+      owes_back(p.copies(), 0), ran(p.copies(), -1) {
   if (const char* v = std::getenv("B70_STEP_LOG")) {
     if (std::string(v) != "1") throw std::invalid_argument("B70_STEP_LOG: 1 or unset, got \"" + std::string(v) + "\"");
     step_log = true;
@@ -543,7 +585,10 @@ void MQBScheduler::start() {
         did = s.fail_held(error.what());
       }
       if (did) continue;
-      const double hold = hold_remaining();
+      double hold = hold_remaining();
+      // a server without a step looks whether its copies have ended, and a request that comes meanwhile wakes it
+      constexpr double kLook = 0.002, kLookRestore = 0.0001;
+      if (s.settling || s.restoring || s.resting) hold = std::min(hold < 0 ? kLook : hold, s.restoring ? kLookRestore : kLook);
       std::unique_lock<std::mutex> lock(s.mu);
       const auto woken = [&] { return s.stopping || s.wake != seen; };
       if (hold >= 0) s.cv.wait_for(lock, std::chrono::duration<double>(hold), woken);
@@ -602,13 +647,37 @@ bool MQBScheduler::Impl::tick() {
   }
   const bool several = lanes.size() > 1;
   if (several || !stepped) ready_now();   // the copies' own threads wait for the cards
-  if (chats) {   // copies run on beside the next step, not beside an idle server's sleep
-    const bool runs = did || std::ranges::any_of(lanes, [](const auto& l) { return l->on; });
-    if (runs) cache()->settle_ended();
-    else cache()->settle();
+  if (chats) {   // copies run on beside the next step, and beside an idle server's sleep
+    const auto c = cache();
+    c->settle_ended();
+    for (uint32_t l = 0; l < lanes.size(); ++l)
+      if (!busy(l) && std::exchange(owes_back[l], 0)) give_back(l);
+    settling = c->settling() || std::ranges::contains(owes_back, 1);
+    restoring = std::ranges::any_of(slots, [](const ReqP& j) { return j && j->state == Req::State::Restoring; });
   }
+  resting = false;
+  for (uint32_t l = 0; l < lanes.size(); ++l)
+    if (rests(l)) resting = true;
   publish();
   return did;
+}
+
+// A copy without a request goes on with what its parts put off while the cards work. True: some is left.
+bool MQBScheduler::Impl::rests(uint32_t lane) {
+  if (busy(lane)) return false;
+  for (uint32_t s = 0; s < n_slots; ++s)
+    if (slots[s] && lane_of(s) == lane) {
+      ran[lane] = now();
+      return false;
+    }
+  if (ran[lane] < 0 || now() - ran[lane] > kRestS) return false;
+  try {
+    return places.copy(lane).rest();
+  } catch (const std::exception& e) {   // the next request's first call finds the copy as it is
+    ran[lane] = -1;
+    std::print(stderr, "scheduler: what an idle copy does between requests failed: {}\n", e.what());
+    return false;
+  }
 }
 
 bool MQBScheduler::Impl::cancels() {
@@ -636,8 +705,7 @@ bool MQBScheduler::Impl::cancels() {
   for (uint32_t s = 0; s < n_slots; ++s) {
     const ReqP j = slots[s];
     if (!j || !j->cancelled || busy(lane_of(s))) continue;   // its copy finishes the step first
-    // its restore runs on beside the others' steps: restored() takes it when that has ended, and it ends here then
-    if (j->state == Req::State::Restoring) continue;
+    if (j->state == Req::State::Restoring) cache()->fail(s);   // its restore is given up: nobody waits for the rest
     finish(j, Finish::Cancelled);
     did = true;
   }
@@ -668,7 +736,23 @@ bool MQBScheduler::Impl::plan(Lane& l) {
   }
   std::erase_if(writes, [](const ReqP& j) { return !j->writing(); });   // a later one's growth paused it, or ended it
   std::erase_if(prompts, [](const ReqP& j) { return j->finished() || j->state != Req::State::Reading; });
-  std::ranges::sort(prompts, {}, &Req::order);
+  // A prompt others wait for is read as if the oldest of them asked, and a call of it ends where the first of them goes on
+  // while one of them could have a place there.
+  std::vector<uint64_t> rank(n_slots, 0);
+  std::vector<uint32_t> until(n_slots, UINT32_MAX);
+  for (const ReqP& j : prompts) rank[uint32_t(j->slot)] = j->order;
+  {
+    bool free = false;
+    for (uint32_t s = l.first; s < l.first + l.places; ++s) free = free || !slots[s];
+    const std::lock_guard<std::mutex> lock(mu);
+    for (const ReqP& w : queues[lane_of(l.first)]) {
+      if (!w->waits || !slots[uint32_t(w->on.slot)] || slots[uint32_t(w->on.slot)]->grant != w->on.grant) continue;
+      const uint32_t s = uint32_t(w->on.slot);
+      rank[s] = std::min(rank[s], w->order);
+      if (free) until[s] = std::min(until[s], w->on.at);
+    }
+  }
+  std::ranges::sort(prompts, {}, [&](const ReqP& j) { return rank[uint32_t(j->slot)]; });
   for (const ReqP& j : writes) {
     const uint32_t r = local(uint32_t(j->slot));
     andermatt::Writing w{.request = r, .burst = j->burst, .text = j.get()};
@@ -687,7 +771,7 @@ bool MQBScheduler::Impl::plan(Lane& l) {
   l.answers = l.jobs.size();
   for (const ReqP& j : prompts) {
     const uint32_t s = uint32_t(j->slot);
-    andermatt::Reading r{.request = local(s), .from = j->read_from, .points = j->points, .burst = j->burst,
+    andermatt::Reading r{.request = local(s), .from = j->read_from, .points = j->points, .stop = until[s], .burst = j->burst,
                         .alone = j->alone, .passed = j->passed};
     r.ids = std::span<const uint32_t>(j->req.prompt).subspan(j->prefilled, j->pass_end - j->prefilled);
     if (j->req.reads) {
@@ -715,7 +799,9 @@ bool MQBScheduler::Impl::plan(Lane& l) {
 
 bool MQBScheduler::Impl::somebody_waits() {
   const std::lock_guard<std::mutex> lock(mu);
-  return stopping || cancel_all || (active < n_slots && (queued() != 0 || incoming > 0));
+  bool asks = incoming > 0;
+  each_queue([&](auto& q) { asks = asks || std::ranges::any_of(q, [](const ReqP& j) { return !j->req.further && !j->waits; }); });
+  return stopping || cancel_all || (active < n_slots && asks);
 }
 
 // The step itself: on the tick's thread, or on the copy's.
@@ -971,7 +1057,7 @@ void MQBScheduler::Impl::place_waiting() {
     const std::lock_guard<std::mutex> lock(mu);
     now_here.assign(arrived.begin(), arrived.end());
     arrived.clear();
-    for (size_t l = 0; l < lanes.size(); ++l) waiting[l] = queues[l].size();
+    for (size_t l = 0; l < lanes.size(); ++l) waiting[l] = for_a_place(queues[l]);
   }
   std::vector<std::vector<ReqP>> placed(lanes.size());
   std::vector<ReqP> left;
@@ -991,15 +1077,21 @@ void MQBScheduler::Impl::place_waiting() {
 
 // Up to `n` requests from the queues of copies with no free place, for `lane`, which has some left behind its own queue:
 // each would wait for a running request there, and starts now on this copy, cold.
-void MQBScheduler::Impl::steal(uint32_t lane, size_t n, std::vector<ReqP>& into) {
+void MQBScheduler::Impl::steal(uint32_t lane, size_t n, std::deque<ReqP>& into) {
   std::vector<uint32_t> free(lanes.size(), 0);
   for (uint32_t s = 0; s < n_slots; ++s) free[lane_of(s)] += !slots[s];
   const std::lock_guard<std::mutex> lock(mu);
   for (uint32_t o = 0; o < lanes.size() && n != 0; ++o) {
     if (o == lane || free[o] != 0) continue;
-    for (auto& q = queues[o]; n != 0 && !q.empty(); --n) {
-      into.push_back(q.front());
-      q.pop_front();
+    auto& q = queues[o];
+    for (auto it = q.begin(); n != 0 && it != q.end();) {
+      if ((*it)->waits) {   // for a prompt read there
+        ++it;
+        continue;
+      }
+      into.push_back(*it);
+      it = q.erase(it);
+      --n;
     }
   }
 }
@@ -1008,6 +1100,8 @@ void MQBScheduler::Impl::steal(uint32_t lane, size_t n, std::vector<ReqP>& into)
 // them. Once as many have passed it as its copy has places, those are kept for it: nobody who came after it starts there
 // until it has, so the running requests' pages come back to it (they go on, idle chats leave as ever). A paused request
 // comes back before it. One the pool cannot hold with nothing else running there ends with an error.
+// One whose start another prompt is being read for stays in the queue and takes nobody's turn: those behind it are asked as if it
+// were not there (waits).
 bool MQBScheduler::Impl::grants() {
   bool did = false;
   if (lanes.size() > 1) place_waiting();
@@ -1028,12 +1122,12 @@ bool MQBScheduler::Impl::grants() {
   };
   for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
     if (busy(lane)) continue;   // a copy whose step runs is asked nothing
-    std::vector<ReqP> granted;
-    size_t steals = 0;
+    size_t free = 0, left = 0, others = 0;   // left: of the queue as it is now
+    bool stole = lanes.size() == 1;
+    std::deque<ReqP> stolen;
     {
       const std::lock_guard<std::mutex> lock(mu);
       auto& q = queues[lane];
-      size_t free = 0;
       for (uint32_t s = lanes[lane]->first; s < lanes[lane]->first + lanes[lane]->places; ++s) free += !slots[s];
       if (free != 0 && !q.empty()) {
         const bool go = !holds() || q.size() >= free || now() - q.front()->arrived >= kGatherS;
@@ -1045,20 +1139,43 @@ bool MQBScheduler::Impl::grants() {
           for (const auto& w : q)
             if (w->burst == 0) w->burst = bursts;
         }
-        // a request the places are kept for is asked every tick, beside as many others as there are free places
-        for (size_t others = 0; go && !q.empty() && (others < free || kept_for(q.front()));) {
-          others += !kept_for(q.front());
-          granted.push_back(q.front());
-          q.pop_front();
-        }
+        left = go ? q.size() : 0;
       }
-      if (lanes.size() > 1 && granted.size() < free && q.empty()) steals = free - granted.size();
     }
-    if (steals != 0) steal(lane, steals, granted);
-    granting = granted;
+    // The next request to ask for a place: as many of the queue as places are free, and beside them each one the places are
+    // kept for, every tick. They are taken out one by one, since one that waits for a prompt is none of them, and the first of a
+    // burst reads for the others from its grant on.
+    const auto next = [&]() -> ReqP {
+      {
+        const std::lock_guard<std::mutex> lock(mu);
+        auto& q = queues[lane];
+        if (left != 0 && !q.empty()) {
+          if (others >= free && !kept_for(q.front())) return nullptr;
+          --left;
+          const ReqP j = q.front();
+          q.pop_front();
+          return j;
+        }
+        if (others >= free || !q.empty()) return nullptr;
+      }
+      if (!std::exchange(stole, true)) steal(lane, free - others, stolen);
+      if (stolen.empty()) return nullptr;
+      const ReqP j = stolen.front();
+      stolen.pop_front();
+      return j;
+    };
+    granting.clear();
     std::vector<ReqP> back;
     std::vector<uint8_t> waited(n_slots, 0);   // the places requests of this tick wait at, one each
-    for (const ReqP& j : granted) {
+    while (const ReqP j = next()) {
+      granting.push_back(j);
+      if (waits(j, lane)) {
+        std::erase_if(refused, [&](const Refused& r) { return r.job == j; });
+        back.push_back(j);
+        continue;
+      }
+      others += !kept_for(j);
+      const bool goes_on = j->on.slot >= 0;   // behind the start of a prompt that stands there now
       // One the pool had no pages for compares its prompt with every idle chat again only once a place, pages or a chat
       // have changed, or after kAskAgainS: a prompt that is read stores blocks it may share.
       bool unchanged = false;   // ... and nothing did in that time
@@ -1071,6 +1188,17 @@ bool MQBScheduler::Impl::grants() {
         r->change = changes;
         r->at = now();
       }
+      if (j->parked != 0) {   // its session is on its way to host memory still, or did not get there whole
+        const auto at = cache()->parked(j->parked);
+        if (at == mnemosyne::SlotCacheIface::Parked::Coming && places.saves_still(lanes[lane]->first) < mnemosyne::kStillS) {
+          back.push_back(j);
+          continue;
+        }
+        if (at != mnemosyne::SlotCacheIface::Parked::Whole) {
+          cache()->drop(std::exchange(j->parked, 0));
+          std::print(stderr, "scheduler: a paused request is computed again, the host memory did not take its session\n");
+        }
+      }
       std::vector<uint8_t> tried = waited;
       int slot = pick_slot(*j, lane, tried);
       // The pool must cover the reservation: idle chats leave the card for it, else the request waits.
@@ -1082,13 +1210,16 @@ bool MQBScheduler::Impl::grants() {
         // put back gets a place whose chat it continues whole or that holds nothing and, where the pool can hold it, the
         // page a private copy takes: its grant then finds what was counted.
         const bool again = j->returned;
-        // while other requests run, a place is taken once the copies that read its chat have ended (for kPlaceWaitS at
-        // most): its rows go to the store beside the steps, and nobody waits for them
-        const bool beside = chats && active != 0;
+        // A prompt that goes on from a line still on its way to the store waits for it, and a place is taken once the
+        // cards have read its chat for the store: only this request waits, and only while the copies move.
+        if (chats && j->parked == 0 && !j->req.reads && !goes_on && cache()->coming(s, ids_of(*j))) {
+          vacating = kPages;
+          return false;
+        }
         if (pages_held(s) != 0) {
           const uint32_t m = match(*j, s), h = held(s);
-          if (beside && put_off(*j, s, j->parked != 0 ? 0 : m)) return false;
-          if (j->parked != 0 || h == 0 || m == 0 || (again && m < h)) evict(s, m);
+          if (chats && put_off(s, j->parked != 0 ? 0 : m)) return false;
+          if (j->parked != 0 || h == 0 || m == 0 || goes_on || (again && m < h)) evict(s, m);
         }
         const uint32_t upto = reserve_upto(*j, s), blk = copy(s).block();
         const bool more = again && (uint64_t(upto) + blk - 1) / blk < copy(s).pages().now;
@@ -1096,13 +1227,15 @@ bool MQBScheduler::Impl::grants() {
         // rule: a block the restore goes past is mapped where that chat also agrees on the id after it.
         uint32_t shared = 0;
         int donor = -1;
-        if (chats && !j->req.reads && !again && !j->no_share && j->parked == 0) {
+        if (goes_on) {
+          shared = j->on.at / blk;
+        } else if (chats && !j->req.reads && !again && !j->no_share && j->parked == 0) {
           const mnemosyne::SlotCacheIface::Known k = cache()->known(s, ids_of(*j));
           shared = (k.on_cards >= k.in_store ? k.in_store : k.on_cards - std::min(k.on_cards, 1u)) / blk;
           donor = k.donor;
         }
         j->counted_shared = shared != 0;
-        return make_room(s, upto, more ? 1 : 0, shared, donor, beside ? j.get() : nullptr);
+        return make_room(s, upto, more ? 1 : 0, shared, donor, /*waits=*/chats);
       };
       // A place whose chat is still on its way to the store: another free one takes the request at once, unless it goes on
       // with that chat. Where every one of them waits, the request waits for the first, and the next request for a place
@@ -1120,15 +1253,10 @@ bool MQBScheduler::Impl::grants() {
       }
       if (!ok && first >= 0) vacating = slot = first;
       if (!ok && vacating >= 0) {   // nothing refused it: it asks again when the copies have ended
-        if (j->put_off < 0 || j->put_off_at != vacating) {
-          j->put_off = now();
-          j->put_off_at = vacating;
-        }
         waited[size_t(slot)] = 1;
         back.push_back(j);
         continue;
       }
-      j->put_off = -1;   // a refusal for want of pages, or its place: the next wait for copies is a new one
       if (!ok) {
         if (slot >= 0 && !kept_from(j, uint32_t(slot))) {
           if (Refused* r = refusal(j)) r->slot = uint32_t(slot);   // it may wait on another copy by now (steal)
@@ -1169,8 +1297,84 @@ bool MQBScheduler::Impl::grants() {
       for (auto it = back.rbegin(); it != back.rend(); ++it) queues[lane].push_front(*it);
     }
     granting.clear();
+    // Those nobody asked: where a prompt they share is read, its point is kept for them too.
+    std::vector<ReqP> rest;
+    {
+      const std::lock_guard<std::mutex> lock(mu);
+      rest.assign(queues[lane].begin(), queues[lane].end());
+    }
+    for (const ReqP& j : rest) (void)waits(j, lane);
   }
   return did;
+}
+
+// Whether `j` is to stay in the queue of `lane` until a prompt that is read there has reached the last point both share
+// (SlotCacheIface::shared): the ids it then goes on behind are at least the copy's ServedCopy::shared_prompt() more than it could
+// restore now. Nothing wakes it: it is asked again every tick, and where the reader has gone (it ended, failed or paused) or has read
+// past the point, it asks for a place like any other request, and the next ones wait for it. A prompt counts as read
+// from its grant on, before its first call, so the first of a burst reads for the others of the same tick.
+// The ids are compared once for a request and a reading, and where both were compared with a third from there on; everything
+// else is a few words a tick.
+bool MQBScheduler::Impl::waits(const ReqP& j, uint32_t lane) {
+  serve::ServedCopy& c = *lanes[lane]->copy;
+  const uint32_t least = c.shared_prompt(), first = lanes[lane]->first, end = first + lanes[lane]->places;
+  uint32_t there = 0;   // it can go on behind a prompt now, at this point
+  const auto stays = [&](bool on) { return j->waits = on; };
+  const auto none = [&] {
+    j->on = {};
+    return stays(false);
+  };
+  if (!chats || least == 0 || j->req.reads || j->parked != 0 || j->no_share) return none();
+  if (j->on.slot >= int(first) && j->on.slot < int(end)) {
+    const ReqP& r = slots[uint32_t(j->on.slot)];
+    if (r && r->grant == j->on.grant && r->reading()) {
+      if (r->prefilled < j->on.at) return stays(true);
+      if (r->prefilled == j->on.at && r->state == Req::State::Reading) there = j->on.at;
+    }
+  }
+  const ReqP* best = nullptr;
+  uint32_t at = 0, had = 0;
+  for (uint32_t s = first; s < end; ++s) {
+    const ReqP& r = slots[s];
+    if (!r || !r->reading()) continue;
+    auto seen = std::ranges::find(j->seen, r->grant, &Req::Seen::grant);
+    if (seen == j->seen.end()) {
+      const std::vector<uint32_t> ids = own_ids(*j);
+      if (!j->has) {
+        j->has = cache()->known(first, ids).in_store;
+        for (uint32_t i = first; i < end; ++i)   // a chat of its own that lies idle on the card
+          if (!slots[i]) j->has = std::max(*j->has, session_match(*j, i));
+      }
+      std::erase_if(j->seen, [&](const Req::Seen& x) {   // readings that are over
+        return std::ranges::none_of(slots, [&](const ReqP& o) { return o && o->grant == x.grant; });
+      });
+      uint32_t same = 0;   // both were compared with a third
+      for (const Req::Seen& x : j->seen)
+        for (const Req::Seen& y : r->seen)
+          if (x.grant == y.grant) same = std::max(same, std::min(x.shared.same, y.shared.same));
+      const Req::Seen now{.grant = r->grant, .shared = cache()->shared(s, ids, same)};
+      ++compared;
+      compared_ids += now.shared.same - same;
+      seen = j->seen.insert(j->seen.end(), now);
+    }
+    // what the reader began behind, this one finds too
+    const uint32_t to = seen->shared.at, pos = r->prefilled,
+                   has = std::max({*j->has, there, r->read_from <= seen->shared.same ? r->read_from : 0});
+    if (to >= r->pass_end || to <= pos || to < uint64_t(has) + least || pos < has) continue;
+    if (!prefill::takes_point(to, r->read_from, pos, r->points, r->pass_end, c.window())) continue;
+    if (best == nullptr || to > at || (to == at && pos > (*best)->prefilled)) best = &r, at = to, had = has;
+  }
+  if (best == nullptr) return there != 0 ? stays(false) : none();
+  Req& r = **best;
+  j->on = {.slot = r.slot, .grant = r.grant, .at = at};
+  if (const auto p = std::ranges::lower_bound(r.points, at); p == r.points.end() || *p != at) {
+    r.points.insert(p, at);
+    cache()->keeps(uint32_t(r.slot), at);
+  }
+  if (step_log)
+    std::print(stderr, "step log: a request of {:d} ids waits for slot {:d}, which reads the first {:d} of them: {:d} fewer to read; "
+                       "{:d} pairs of prompts compared so far, {:d} ids\n", j->req.prompt.size(), r.slot, at, at - had, compared, compared_ids);
+  return stays(true);
 }
 
 // The requests that stay in the queue: what the first prompt call of each reads from the drive is read while it waits,
@@ -1186,7 +1390,7 @@ void MQBScheduler::Impl::expects() {
     }
     for (const ReqP& j : wait) {
       j->awaited = true;
-      const uint32_t from = chats ? cache()->known(lanes[lane]->first, ids_of(*j)).in_store : 0;
+      const uint32_t from = j->waits ? j->on.at : chats ? cache()->known(lanes[lane]->first, ids_of(*j)).in_store : 0;
       if (from >= j->asked) continue;
       std::shared_ptr<void> reads = lanes[lane]->copy->expect(j->req.prompt, from);
       const std::lock_guard<std::mutex> lock(mu);   // cancelled meanwhile: it has left the queue, and its reads go
@@ -1206,11 +1410,12 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
   slots[slot] = j;
   ++changes;
   j->slot = int(slot);
-  j->put_off = -1;   // a request that waits again later gets the whole time again
   j->fin.slot = j->slot;
   const bool first = j->fin.granted == 0;
   if (first) j->fin.granted = now();   // a paused request's grant again: its first one stands
   j->state = Req::State::Reading;
+  j->grant = ++grants_made;
+  const Req::On behind = std::exchange(j->on, {});   // a prompt that stands where this one goes on
   j->passed = 0;
   j->max_tokens = std::min(j->max_tokens, c.max_len() - j->asked);
   if (!j->resumed) j->pass_end = j->asked - (j->req.split_last && chats ? 1 : 0);
@@ -1238,17 +1443,22 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
       cache()->unpark(slot, std::exchange(j->parked, 0));
       unparked = true;
       restart = j->parked_at;
-      if (restart < j->pass_end) system_at = cache()->system_point(slot, j->req.system, j->pass_end);
+      if (restart < j->pass_end) system_at = cache()->system_point(slot, j->req.system, j->pass_end, c.first_keeps());
     } else if (j->req.reads) {
       if (chats) cache()->fail(slot);   // no chat is on the place from here on
       c.reset(r);
     } else if (chats) {
       const std::vector<uint32_t>& ids = ids_of(*j);
-      const bool beside = active > 1;   // what it restores comes from host memory beside the others' steps
-      // a request computed again restores of its own prompt alone; the whole of it only where no id goes in behind it
-      restart = j->resumed ? cache()->begin(slot, {ids.begin(), ids.begin() + j->asked}, false, beside)
-                           : cache()->begin(slot, ids, !j->req.split_last, beside);
-      system_at = cache()->system_point(slot, j->req.system, j->pass_end);
+      // What it restores comes from host memory beside whatever else there is to do. A request computed again restores of
+      // its own prompt alone; the whole of it only where no id goes in behind it
+      if (behind.slot >= 0) {
+        cache()->go_on(slot, own_ids(*j), uint32_t(behind.slot), behind.at);
+        restart = behind.at;
+      } else {
+        restart = j->resumed ? cache()->begin(slot, own_ids(*j), false, /*beside=*/true)
+                             : cache()->begin(slot, ids, !j->req.split_last, /*beside=*/true);
+      }
+      system_at = cache()->system_point(slot, j->req.system, j->pass_end, c.first_keeps());
     } else if (!was_empty) {
       c.reset(r);
     }
@@ -1264,8 +1474,9 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
     for (uint32_t extra = 0; !taken && extra < 2; ++extra) taken = make_room(slot, upto, extra) && take_pages(slot, upto);
     if (taken) {
       if (step_log)
-        std::print(stderr, "step log: grant slot {:d}: evict {:.1f} ms, prefix begin {:.1f} ms (restart {:d}), pages {:.1f} ms\n",
-                   slot, (t1 - t0) * 1e3, (t2 - t1) * 1e3, restart, (now() - t2) * 1e3);
+        std::print(stderr, "step log: grant slot {:d}: evict {:.1f} ms, prefix begin {:.1f} ms (restart {:d}{}), pages {:.1f} ms\n",
+                   slot, (t1 - t0) * 1e3, (t2 - t1) * 1e3, restart,
+                   behind.slot >= 0 ? std::format(" on the card, behind slot {:d}", behind.slot) : "", (now() - t2) * 1e3);
       j->prefilled = j->read_from = restart;
       j->fresh = restart == prompt.size();
       if (!j->resumed) j->fin.cached_tokens = restart;
@@ -1359,20 +1570,14 @@ void MQBScheduler::Impl::whole(const ReqP& j) {
   else ready_later(j);
 }
 
-// The requests whose restore has ended go on. With nothing else to run the tick waits for a restore. True when one went on.
+// The requests whose restore has ended go on. True when one went on.
 bool MQBScheduler::Impl::restored() {
-  bool runs = false, any = false;
-  for (const auto& j : slots) {
-    runs = runs || (j && j->state != Req::State::Restoring);
-    any = any || (j && j->state == Req::State::Restoring);
-  }
-  if (!any) return false;
   bool went = false;
   for (uint32_t s = 0; s < n_slots; ++s) {
     const ReqP j = slots[s];
     if (!j || j->state != Req::State::Restoring || busy(lane_of(s))) continue;
     try {
-      if (cache()->filling(s, /*wait=*/!runs && !went)) continue;
+      if (cache()->filling(s)) continue;
     } catch (const std::exception& e) {   // a copy failed: the place is given back clean, the prompt read once more
       j->state = Req::State::Reading;
       went = true;
@@ -1545,15 +1750,18 @@ ReqP MQBScheduler::Impl::who_leaves(uint32_t slot) const {
 // (SlotCacheIface::park), its pages back, itself into the queue at the place its arrival gives it. Its grant puts them back:
 // an answer's last ids go in and its text is the one it writes without a pause, a prompt is read on where it stood. Where the
 // host memory has no room, a prompt is read on from its last snapshot, which the prefix cache holds until then; a request that
-// writes has its prompt read as at its first grant, and every id it kept goes in behind it. False: nobody is left to leave.
-bool MQBScheduler::Impl::pause(uint32_t slot) {
+// writes has its prompt read as at its first grant, and every id it kept goes in behind it. No: nobody is left to leave.
+// Soon: its state finds no room for its copy now, and will while the copies before it move.
+MQBScheduler::Impl::Paused MQBScheduler::Impl::pause(uint32_t slot) {
   const ReqP j = who_leaves(slot);
-  if (!j) return false;
+  if (!j) return Paused::No;
   const uint32_t s = uint32_t(j->slot), pages = pages_held(s);
   const bool reads = !j->writing();
   if (reads && j->order < slots[slot]->order) j->gave_way = true;
   // a prompt none of whose rows are in, or whose restore is on its way, has nothing the store does not hold
-  const bool rows = chats && !j->req.reads && j->state != Req::State::Restoring && copy(s).pos(local(s)) != 0;
+  const bool rows = chats && !j->req.reads && (j->state != Req::State::Restoring || cache()->unparking(s)) &&
+                    copy(s).pos(local(s)) != 0;
+  if (rows && cache()->park_waits(s) && places.saves_still(s) < kPageStillS) return Paused::Soon;
   if (rows) {
     try {
       j->parked_at = copy(s).pos(local(s));
@@ -1566,7 +1774,6 @@ bool MQBScheduler::Impl::pause(uint32_t slot) {
   uint32_t held = 0;   // of a prompt without room there: the positions it does not read again
   if (chats && reads && !j->req.reads && j->parked == 0 && in != 0) {
     try {
-      cache()->settle();   // its last snapshot may still be on its way
       held = give(s, UINT32_MAX).restorable;
     } catch (const std::exception& e) {
       std::print(stderr, "scheduler: the snapshot of slot {:d}'s prompt is not held: {}\n", s, e.what());
@@ -1581,15 +1788,19 @@ bool MQBScheduler::Impl::pause(uint32_t slot) {
              : reads        ? "read again when it resumes"
                             : "computed again when it resumes, its answer behind its prompt (--prefix-cache-gb "
                               "holds no room for them)");
-  return true;
+  return Paused::Yes;
 }
 
 // A tick threw outside every request's own calls: the requests it was about to start end with the error - or, with none,
 // every running one whose copy is idle (a busy one's at a later tick), or the first waiting one. False: none ended.
 bool MQBScheduler::Impl::fail_held(const std::string& error) {
-  std::vector<ReqP> which;
+  std::vector<ReqP> which, on;
   for (const auto& j : std::exchange(granting, {}))
-    if (!j->finished()) which.push_back(j);
+    if (!j->finished()) (j->waits ? on : which).push_back(j);
+  {
+    const std::lock_guard<std::mutex> lock(mu);   // it asked for nothing: it waits on
+    for (const auto& j : on | std::views::reverse) queues[lane_of(uint32_t(j->on.slot))].push_front(j);
+  }
   bool running = false;
   if (which.empty())
     for (uint32_t s = 0; s < n_slots; ++s) {
@@ -1666,10 +1877,18 @@ void MQBScheduler::Impl::left_line(uint32_t slot, uint32_t upto, uint32_t ids, u
                        "pool; the prefix cache holds no snapshot of it, so its next turn prefills again)\n", slot, pages);
 }
 
-// `j` may wait for the copies that read the place's chat (SlotCacheIface::vacating says they still run): for kPlaceWaitS
-// in one unbroken wait for that place.
-bool MQBScheduler::Impl::put_off(const Req& j, uint32_t slot, uint32_t upto) {
-  if (j.put_off >= 0 && j.put_off_at == int(slot) && now() - j.put_off >= kPlaceWaitS) return false;
+// Whether `slot`'s pages up to `upto` are there but for copies to the store that still read them, and one of those has moved
+// within `still` seconds. Taken now, the pages would come at the price of what those copies have not read yet.
+bool MQBScheduler::Impl::pages_come(uint32_t slot, uint32_t upto, double still) {
+  serve::ServedCopy& c = copy(slot);
+  const serve::ServedCopy::Pages p = c.pages();
+  const uint32_t blk = c.block(), want = uint32_t((uint64_t(upto) + blk - 1) / blk), own = pages_held(slot);
+  const uint32_t need = want - std::min(want, own);
+  return chats && p.leaving != 0 && need <= p.free && need > p.free - p.leaving && places.saves_still(slot) < still;
+}
+
+// A request may wait for the copies that read the place's chat (SlotCacheIface::vacating says they still do, and move).
+bool MQBScheduler::Impl::put_off(uint32_t slot, uint32_t upto) {
   if (!cache()->vacating(slot, upto)) return false;
   vacating = int(slot);
   return true;
@@ -1679,9 +1898,10 @@ bool MQBScheduler::Impl::put_off(const Req& j, uint32_t slot, uint32_t upto) {
 // from the chat in place `donor`): idle chats leave least recently used first, and the pool borrows what they do not
 // cover. The donor, where it is idle, leaves only after every other idle chat: its pages are the ones the request maps.
 // False - and no chat evicted - when even every idle chat's pages and the pool at its ceiling would not cover it; false
-// too, for a request that `waits`, at the first idle chat whose copies to the store still run, those before it evicted.
+// too, for a request that `waits`, at the first idle chat whose copies to the store the cards still read, those before it
+// evicted, and while the pages it would take are read for the store.
 bool MQBScheduler::Impl::make_room(uint32_t slot, uint32_t upto, uint32_t extra, uint32_t shared, int donor,
-                                   const Req* waits) {
+                                   bool waits) {
   serve::ServedCopy& c = copy(slot);
   const uint32_t blk = c.block(), want = uint32_t((uint64_t(upto) + blk - 1) / blk) + extra, own = pages_held(slot);
   if (want <= own) return true;
@@ -1699,8 +1919,12 @@ bool MQBScheduler::Impl::make_room(uint32_t slot, uint32_t upto, uint32_t extra,
     int s = oldest_idle(slot, donor);
     if (s < 0) s = oldest_idle(slot);
     if (s < 0) return false;
-    if (waits && put_off(*waits, uint32_t(s), 0)) return false;
+    if (waits && put_off(uint32_t(s), 0)) return false;
     evict(uint32_t(s));
+  }
+  if (waits && shared == 0 && pages_come(slot, upto, mnemosyne::kStillS)) {
+    vacating = kPages;
+    return false;
   }
   return true;
 }
@@ -1740,6 +1964,7 @@ void MQBScheduler::Impl::give_back(uint32_t lane) {
       if (slots[s]) return;   // a running request holds a page of it
       idle = int(s);
     }
+    owes_back[lane] = idle < 0 && c.pages().leaving != 0;   // the store's copies read them still: asked again as they end
     if (idle < 0 || !chats) return;   // without a store the chat stays: its next turn needs its pages
     const uint32_t s = uint32_t(idle), pages = pages_held(s), restores = give(s, UINT32_MAX).restorable;
     std::print(stderr, "scheduler: slot {:d}'s idle session left the card so a segment can go back to {} ({:d} KV "
@@ -1750,12 +1975,15 @@ void MQBScheduler::Impl::give_back(uint32_t lane) {
 
 // A running request's pages up to `upto` before a step writes there; idle chats leave the card for it. With none left and
 // `end` (the step's own row, not its drafts) the pool borrows, then a request pauses (who_leaves). Only one that is alone
-// with every page there is ends, with an error: its length is not reached. False when it does not get them.
+// with every page there is ends, with an error: its length is not reached. False when it does not get them: it sits the round
+// out where copies to the store are about to be through with them.
 bool MQBScheduler::Impl::grow(const ReqP& j, uint32_t upto, bool end) {
   if (!j->writing() || j->slot < 0) return false;
   const uint32_t slot = uint32_t(j->slot);
   upto = std::min(upto, copy(slot).max_len());
-  while (!take_pages(slot, upto)) {
+  for (;;) {
+    if (pages_come(slot, upto, kPageStillS)) return false;
+    if (take_pages(slot, upto)) return true;
     const int idle = oldest_idle(slot);
     if (idle >= 0) {
       evict(uint32_t(idle));
@@ -1763,7 +1991,9 @@ bool MQBScheduler::Impl::grow(const ReqP& j, uint32_t upto, bool end) {
     }
     if (!end) return false;       // drafts past the free pages: fewer of them, nothing borrowed for them
     if (borrow(slot)) continue;   // before anyone pauses
-    if (pause(slot)) {            // a request left the card - this one, or another for it
+    const Paused paused = pause(slot);
+    if (paused == Paused::Soon) return false;
+    if (paused == Paused::Yes) {   // a request left the card - this one, or another for it
       if (j->slot < 0 || j->finished()) return false;
       continue;
     }
@@ -1776,7 +2006,6 @@ bool MQBScheduler::Impl::grow(const ReqP& j, uint32_t upto, bool end) {
     finish(j, Finish::Error, why);
     return false;
   }
-  return true;
 }
 
 }  // namespace mqb::scheduler

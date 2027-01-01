@@ -54,6 +54,9 @@ constexpr char kSettingsText[] = R"({
     "prompt_share": { "1": { "share": 0.8, "source": { "basis": "estimate" } },
                "2": { "share": 0.8, "source": { "basis": "estimate" } },
                "4": { "share": 0.8, "source": { "basis": "estimate" } } },
+    "shared_prompt": { "1": { "rows": 64, "first_keeps": true, "source": { "basis": "estimate" } },
+               "2": { "rows": 64, "first_keeps": true, "source": { "basis": "estimate" } },
+               "4": { "rows": 64, "first_keeps": true, "source": { "basis": "estimate" } } },
     "draft_trees": true
   },
   "prices": {

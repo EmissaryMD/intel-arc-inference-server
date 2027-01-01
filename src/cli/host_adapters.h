@@ -1,6 +1,8 @@
 #pragma once
 // What b70-serve puts behind the server's interfaces for every model: the tokenizer, the chat template and the
-// prefix cache's pinned host memory.
+// prefix cache's memory.
+#include <sys/mman.h>
+
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -11,11 +13,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "cli/tok_adapter.h"
-#include "l0/context.h"
-#include "l0/memory.h"
 #include "server/deps.h"
 #include "mqb/chat/grammar.h"
 #include "mqb/mnemosyne/host_pieces.h"
@@ -50,78 +51,66 @@ struct NoTemplate : mqb::chat::TemplateIface {
   }
 };
 
-// the prefix cache's pinned host memory. l0::MemKind::Host allocations of the
-// whole budget at server start (~100 ms per GiB to allocate, too slow
-// per entry), carved first-fit in 64 KiB units with coalescing frees. Host-resident and
-// device-visible, so the engine's snapshot copies run at 12-14 GB/s.
-//
-// The budget is kPiece allocations, not one. On two cards the runtime gives the
-// second card a dma-buf import of the first card's allocation and maps it there at the first
-// copy that needs it. The kernel builds that mapping from one scatterlist segment per
-// physically contiguous run (up to 4 GiB each) and the IOMMU pads a segment that would cross
-// a 4 GiB boundary of the mapping; when two long runs sit there, the padding overflows the
-// 32-bit segment length, the map fails, xe reports EBUSY and the runtime retries the bind
-// forever. An allocation of at most 4 GiB never crosses such a boundary.
-//
-// A piece without allocations goes back to the system when the machine is short of memory (PrefixCache::ease) and is
-// taken again later, each on a thread of its own: 2 GiB take the system a while, and the requests go on meanwhile.
-struct PinnedAlloc : mqb::mnemosyne::HostPieces {
+// The prefix cache's memory: the process's own, laid out in pieces that go back to the machine one at a time when it is short
+// (PrefixCache::ease). A card never touches it (mqb::mnemosyne::MQBCopier): short of memory, the machine moves some of it to
+// the swap, and what waits for that is one of the copier's threads. A page takes memory once something is stored there. Large
+// pages where the machine has some: a copy into memory for the first time then takes far fewer faults.
+struct CacheMemory : mqb::mnemosyne::HostPieces {
   static constexpr size_t kUnit = size_t(64) << 10;
   static constexpr size_t kPiece = size_t(2) << 30;
-  PinnedAlloc(l0::Context& ctx, size_t bytes) : mqb::mnemosyne::HostPieces(kUnit), ctx_(ctx) {
+  explicit CacheMemory(size_t bytes) : mqb::mnemosyne::HostPieces(kUnit) {
     for (size_t left = bytes / kUnit * kUnit; left > 0;) {
       const size_t n = left < kPiece ? left : kPiece;
-      pieces_.push_back({std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, n, kUnit), n});
-      add_piece(pieces_.back().mem->as<uint8_t>(), n);
+      pieces_.push_back({map(n), n});
+      if (!pieces_.back().at) throw std::runtime_error("the prefix cache: the machine maps no " + std::to_string(bytes >> 30) + " GiB");
+      add_piece(pieces_.back().at, n);
       bytes_ += n;
       left -= n;
     }
   }
+  ~CacheMemory() override {
+    for (const Piece& p : pieces_)
+      if (p.at) munmap(p.at, p.bytes);
+  }
+  CacheMemory(const CacheMemory&) = delete("owns its pieces");
+  CacheMemory& operator=(const CacheMemory&) = delete("owns its pieces");
   size_t size() const { return bytes_; }
   size_t held_bytes() const override { return bytes_; }
   void give_back(size_t r) override {
     drop_piece(r);
     bytes_ -= pieces_[r].bytes;
-    move_ = std::async(std::launch::async, [m = std::move(pieces_[r].mem)]() mutable {
-      m.reset();
-      return std::unique_ptr<l0::Mem>();
-    });
+    // on a thread of its own: 2 GiB take the machine a while, and the requests go on meanwhile
+    leaves_ = std::async(std::launch::async, [at = std::exchange(pieces_[r].at, nullptr), n = pieces_[r].bytes] { munmap(at, n); });
   }
   bool take_back() override {
     if (moving()) return false;
-    if (move_.valid()) {   // the piece asked for before, or none after a give_back or a refusal
-      std::unique_ptr<l0::Mem> m = move_.get();
-      if (m) {
-        pieces_[coming_].mem = std::move(m);
-        bytes_ += pieces_[coming_].bytes;
-        put_piece(coming_, pieces_[coming_].mem->as<uint8_t>());
-        return true;
-      }
+    for (size_t r = 0; r < pieces_.size(); ++r) {
+      if (pieces_[r].at) continue;
+      pieces_[r].at = map(pieces_[r].bytes);
+      if (!pieces_[r].at) return false;
+      bytes_ += pieces_[r].bytes;
+      put_piece(r, pieces_[r].at);
+      return true;
     }
-    for (coming_ = 0; coming_ < pieces_.size() && pieces_[coming_].mem; ++coming_) {
-    }
-    if (coming_ == pieces_.size()) return false;
-    move_ = std::async(std::launch::async, [this, n = pieces_[coming_].bytes]() -> std::unique_ptr<l0::Mem> {
-      try {
-        return std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, n, kUnit);
-      } catch (const std::exception&) {   // the system has none after all
-        return nullptr;
-      }
-    });
     return false;
   }
   bool moving() override {
-    return move_.valid() && move_.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    return leaves_.valid() && leaves_.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
   }
 
  private:
   struct Piece {
-    std::unique_ptr<l0::Mem> mem;   // null: given back
+    uint8_t* at = nullptr;   // null: given back
     size_t bytes = 0;
   };
-  l0::Context& ctx_;
+  // In pages of the machine's usual size: to make a large one it may move other memory about first, and the save that touches
+  // it stands until then.
+  static uint8_t* map(size_t bytes) {
+    void* const p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    return static_cast<uint8_t*>(p);
+  }
   std::vector<Piece> pieces_;
-  size_t bytes_ = 0;                // of the pieces held
-  std::future<std::unique_ptr<l0::Mem>> move_;   // a piece on its way back to the system, or coming
-  size_t coming_ = 0;               // the piece take_back() asked for
+  size_t bytes_ = 0;           // of the pieces held
+  std::future<void> leaves_;   // a piece on its way back to the machine
 };

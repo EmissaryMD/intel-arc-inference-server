@@ -1,15 +1,12 @@
 #pragma once
-// The memory every model's start asks for, in one place: the prefix cache's pinned host memory, and
+// The memory every model's start asks for, in one place: the prefix cache's, and
 // the key of its disk tier.
 #include <cstdint>
 #include <memory>
 
 #include "cli/pipeline_args.h"   // cli::Parallel
 
-struct PinnedAlloc;   // cli/host_adapters.h
-namespace l0 {
-class Context;
-}
+struct CacheMemory;   // cli/host_adapters.h
 namespace server {
 struct Options;
 }
@@ -22,12 +19,11 @@ constexpr bool tp_layout(cli::Parallel mode) {
   return mode == cli::Parallel::Tp || mode == cli::Parallel::ReplicaTp;
 }
 
-// the prefix cache's pinned system RAM, sized after the model is loaded (so
+// the prefix cache's system RAM, sized after the model is loaded (so
 // "available" already excludes the process's own load) - shared by every model's paths. `later`: the host memory the
 // model takes once it runs, which the cache leaves. Returns null when the cache is off; sets
 // options.prefix_cache_bytes / prefix_alloc.
-std::unique_ptr<PinnedAlloc> prefix_cache(l0::Context& context, bool prefix_auto, uint32_t prefix_cache_gb, size_t later,
-                                          server::Options& options);
+std::unique_ptr<CacheMemory> prefix_cache(bool prefix_auto, uint32_t prefix_cache_gb, size_t later, server::Options& options);
 
 // The disk tier's key under `mode` as resolved (auto may pick any): tp's entries (tp_layout) are keyed apart from one
 // card's, replica shares one card's.

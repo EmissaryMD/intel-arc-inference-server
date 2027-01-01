@@ -22,6 +22,7 @@
 #include "model/qwen4/sizes.h"
 #include "model/settings.h"
 #include "mqb/prefill/cut.h"
+#include "mqb/prefill/prefill_chunks.h"
 
 namespace {
 using Fiber = mqb::fiber::UbersMeerFiber;
@@ -175,6 +176,34 @@ std::vector<uint32_t> chunk_rows(const mqb::prefill::Plan& p) {
 using List = std::vector<uint32_t>;
 
 // Each value alone against the same call without it.
+// A point added while a prompt is read: takes_point() says yes where the calls of the plan's own rule took every row of the
+// drafter's window before it, or still will; row by row.
+void late_points() {
+  Draws d;
+  uint32_t yes = 0, no = 0;
+  for (uint32_t round = 0; round < 20000; ++round) {
+    const uint32_t end = 200 + d.below(3000), from = d.below(end / 2), window = d.below(8) == 0 ? UINT32_MAX : 1 + d.below(700);
+    std::vector<uint32_t> points;
+    for (uint32_t p = from; (p += 1 + d.below(900)) < end;) points.push_back(p);
+    const uint32_t pos = from + d.below(end - from), to = pos + 1 + d.below(end - pos);
+    const auto taken = [&](uint32_t row) {   // of a row read before `pos`: inside the window of the next point at its call's time
+      const auto after = std::ranges::upper_bound(points, row);
+      const uint32_t next = after == points.end() ? end : *after;
+      return next <= window || row >= next - window;
+    };
+    bool whole = true;
+    // the rows before the last point passed are of no matter: the memory was whole there
+    uint32_t last = from;
+    for (const uint32_t p : points) last = p <= pos ? std::max(last, p) : last;
+    for (uint32_t row = last; row < pos; ++row) whole = whole && (taken(row) || uint64_t(row) + window < to);
+    const auto after = std::ranges::upper_bound(points, pos);
+    if (after != points.end() && *after <= to) whole = true;   // a point between: whole there again
+    CHECK_EQ(mqb::prefill::takes_point(to, from, pos, points, end, window), whole);
+    ++(whole ? yes : no);
+  }
+  CHECK(yes > 1000 && no > 1000);
+}
+
 void every_value() {
   mqb::prefill::Cut base;
   base.rows = {{0, 2048}}, base.lanes = 2, base.multiple = 64, base.runs = 8;
@@ -560,6 +589,7 @@ int main() {
   start_calls();
   shared_calls();
   every_plan();
+  late_points();
   every_value();
   qwen38_one();
   qwen38_points();

@@ -59,25 +59,35 @@ struct Server {
     bool word_boxes = false;                // the family's crossing (Options::word_boxes)
     bool projects = false;                  // the drafter's (SmallDrafter::Options)
     bool recompute = false;                 // no answer's rows are taken up again (--deterministic)
+    std::function<std::unique_ptr<mqb::mnemosyne::PrefixSlots>(mqb::mnemosyne::PlaceEngine&, size_t, mqb::mnemosyne::HostAlloc&)> watched{};   // the store as the test sees it
+    bool int8_pass = false;                 // the prompts are read by the int8 pass (Options::int8_pass)
+    bool first_keeps = true;                // the settings' choices.shared_prompt
+    mqb::mnemosyne::MQBCopier::Sizes ring{.buffer = 1 << 20, .part = 1 << 16, .hits = 1 << 20, .saves = 1 << 20};   // the copies'
   };
-  Server(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests, Form f)
-      : form(f), family({.defers = f.defers, .whole_experts = f.whole_experts, .host_experts = f.host_experts, .far = f.far, .word_boxes = f.word_boxes, .tree_kernels = f.tree_kernels}), model(f.kv), kind({.kv = f.kv, .window = 512, .projects = f.projects}) {
+  // `memory`: the store's (null: the heap's)
+  Server(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests, Form f, mqb::mnemosyne::HostAlloc* memory = nullptr)
+      : form(f), family({.defers = f.defers, .whole_experts = f.whole_experts, .host_experts = f.host_experts, .int8_pass = f.int8_pass, .far = f.far, .word_boxes = f.word_boxes, .tree_kernels = f.tree_kernels}), model(f.kv), kind({.kv = f.kv, .window = 512, .projects = f.projects}) {
     const model::CopyAsk ask = model::settled(family.info(), {.max_len = f.length, .requests = requests,
                                               .pool_pages = f.pages != 0 ? f.pages : 2 * requests + 2, .kv = f.kv,
-                                              .draft_trees = f.trees, .deterministic = false, .media = true}, cards);
+                                              .pass = f.int8_pass ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0, .draft_trees = f.trees, .deterministic = false, .media = true}, cards);
     model::CheckpointFacts facts{};
     facts.hidden = kHidden;
+    settings = *family.info().settings;
+    for (auto& x : settings.choices.shared_prompt.v)
+      if (x) x->first_keeps = f.first_keeps;
     for (uint32_t c = 0; c < f.copies_of_it; ++c) {
-      served.push_back(std::make_unique<mqb::serve::MqbServed>(all.subspan(c * cards, cards), family, small::kSettings.value,
+      served.push_back(std::make_unique<mqb::serve::MqbServed>(all.subspan(c * cards, cards), family, settings,
                                                         facts, ask));
       served.back()->copy().conductor().set_bounds_ms(2000);
+      served.back()->copy().conductor().copier().sizes(f.ring);
       const std::array drafter{mqb::serve::MqbServed::Drafter{.kind = &kind}};
       served.back()->draft_with(f.drafts ? std::span(drafter) : std::span(drafter).first(0), f.copies);
       if (f.warm) served.back()->warm();
       copies.push_back(served.back().get());
     }
     places = std::make_unique<mqb::serve::Places>(copies);
-    if (f.cache) store = std::make_unique<mqb::mnemosyne::PrefixSlots>(*places, f.store, heap, nullptr, f.recompute);
+    if (f.watched) store = f.watched(*places, f.store, heap);
+    else if (f.cache) store = std::make_unique<mqb::mnemosyne::PrefixSlots>(*places, f.store, memory ? *memory : heap, nullptr, f.recompute);
     mqb::scheduler::SchedulerOptions o;
     o.queue_depth = f.queue;
     o.eos_ids = {kEos};
@@ -121,13 +131,19 @@ struct Server {
         continue;
       }
       std::this_thread::sleep_for(std::chrono::microseconds(100));
-      CHECK(++idle < 100'000);   // a request nothing moves any more
+      if (++idle < 100'000) continue;
+      const mqb::serve::ServedCopy::Pages p = copies[0]->pages();   // a request nothing moves any more
+      std::fprintf(stderr, "%zu requests hold a place and %zu wait, and none goes on: %u of %u pages are free, %u of those read for the store\n",
+                   sched->active(), sched->waiting(), p.free, p.now, p.leaving);
+      std::exit(1);
     }
     while (!done && sched->tick()) {
     }
   }
   std::vector<uint32_t> alone(const std::vector<uint32_t>& prompt, uint32_t n) const {
-    std::vector<uint32_t> all = model.write(prompt, n);
+    using model::ProductKind;
+    const small::SmallText int8(form.kv, uint32_t(prompt.size()), model::Forms<ProductKind>(ProductKind::MixerIn, ProductKind::Experts));   // the text of a prompt the int8 pass reads
+    std::vector<uint32_t> all = (form.int8_pass ? int8 : model).write(prompt, n);
     return {all.begin() + std::ptrdiff_t(prompt.size()), all.end()};
   }
   static void same(const std::vector<uint32_t>& out, const std::vector<uint32_t>& want, const char* what) {
@@ -156,6 +172,7 @@ struct Server {
   static constexpr uint32_t kHidden = small::kTapHidden;   // the values of a file's row
   Form form;
   small::SmallFamily family;
+  model::Settings settings{};   // the family's, as the form asks for them
   small::SmallText model;
   small::SmallDrafter kind;
   Heap heap;

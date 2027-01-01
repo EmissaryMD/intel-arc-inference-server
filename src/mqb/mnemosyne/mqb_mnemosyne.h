@@ -37,6 +37,7 @@
 // Below the pool: the chats' side, which knows where a chat lies and gives a chat's place away.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -69,10 +70,10 @@ class MQBMnemosyne {
     // the request holds is 0, which no kernel reads.
     std::function<void(uint32_t seq, uint32_t index, std::span<const uint32_t> entries)> table;
   };
-  // The copies to host memory that read pages (snapshots, a session's rows on their way to the store): whether all of
-  // them have ended, and the wait for them.
+  // The copies that read pages (snapshots, a session's rows on their way to the store), by number: up to which one no card
+  // reads any more, and the wait for all of them, which gives up those that have not started.
   struct Copies {
-    std::function<bool()> ended;
+    std::function<uint64_t()> ended;
     std::function<void()> wait;
   };
 
@@ -86,7 +87,7 @@ class MQBMnemosyne {
   MQBMnemosyne& operator=(const MQBMnemosyne&) = delete("an engine's cards hold a pointer to it");
 
   void add_card(Card c) { cards_.push_back(std::move(c)); }
-  void add_copies(Copies c) { copies_.push_back(std::move(c)); }
+  void set_copies(Copies c) { copies_ = std::move(c); }
   // An engine nobody grows from outside (no scheduler over it): need() asks for more pages before it refuses. True
   // when pages joined (the engine called grow).
   void set_borrow(std::function<bool()> borrow) { borrow_ = std::move(borrow); }
@@ -107,7 +108,7 @@ class MQBMnemosyne {
     };
     uint32_t need = fresh_pages();
     if (need == 0) return true;
-    if (reads_ != 0) {   // copies that have ended keep no row from a write
+    if (!reads_.empty()) {   // copies that have ended keep no row from a write
       settle();
       need = fresh_pages();
       if (need == 0) return true;
@@ -120,7 +121,7 @@ class MQBMnemosyne {
       settle();
       need = fresh_pages();
     }
-    if (need > pool_.pages_free() && reads_ != 0) {   // the copies' pages: leaving ones, and those they keep from a write
+    if (need > pool_.pages_free() && !reads_.empty()) {   // the copies' pages: leaving ones, and those they keep from a write
       settle_now();
       need = fresh_pages();
     }
@@ -181,27 +182,25 @@ class MQBMnemosyne {
   void wrote(uint32_t seq, uint32_t end) { written_.at(seq) = std::max(written_.at(seq), end); }
   uint32_t written(uint32_t seq) const { return written_.at(seq); }
 
-  // A copy to host memory that reads `seq`'s positions [0, end) was started: until the copies have ended those rows
-  // stay as they are (a write there goes to a fresh page, a page that leaves its tables is leaving).
-  void reading(uint32_t seq, uint32_t end) {
+  // Copy `number` reads `seq`'s positions [begin, end) from now on: until it has ended those rows stay as they are (a write
+  // there goes to a fresh page, a page that leaves its tables is leaving).
+  void reading(uint32_t seq, uint32_t begin, uint32_t end, uint64_t number) {
     const std::vector<uint32_t>& t = pool_.pages_of(seq);
-    for (uint32_t i = 0; i < t.size() && i * kKvPage < end; ++i) {
-      reads_ += read_[t[i]] == 0;
-      read_[t[i]] = std::max(read_[t[i]], std::min(end - i * kKvPage, kKvPage));
+    for (uint32_t i = begin / kKvPage; i < t.size() && i * kKvPage < end; ++i) {
+      reads_.push_back({number, t[i], std::min(end - i * kKvPage, kKvPage)});
+      read_[t[i]] = std::max(read_[t[i]], reads_.back().rows);
     }
   }
-  // Once the copies have ended, the leaving pages are zeroed and free and no row is kept for a copy; no wait.
+  // What copies that have ended read is no longer kept: their leaving pages are zeroed and free, each as its own last copy
+  // ends; no wait.
   void settle() {
-    if (reads_ == 0 && leaving_.empty()) return;
-    for (const Copies& c : copies_)
-      if (!c.ended()) return;
-    free_leaving();
+    if (!reads_.empty()) settle_to(copies_.ended());
   }
 
   // Before an engine zeroes a request's rows itself (one request's buffers at its reset): the copies that read rows
   // have ended.
   void finish_copies() {
-    if (reads_ != 0 || !leaving_.empty()) settle_now();
+    if (!reads_.empty()) settle_now();
   }
 
   // `seq` keeps the pages of positions [0, upto) and gives the rest back (upto 0: all of them). A page no table holds
@@ -210,7 +209,7 @@ class MQBMnemosyne {
     const uint32_t have = held(seq), keep = kv_pages(upto);
     const uint32_t bound = uint32_t(std::min<uint64_t>(written_.at(seq), uint64_t(have) * kKvPage));
     if (keep >= have) return void(written_[seq] = bound);
-    if (keeps_order() && reads_ != 0) settle_now();   // its pages go back in order: the copies first
+    if (keeps_order() && !reads_.empty()) settle_now();   // its pages go back in order: the copies first
     settle();
     std::vector<KvPool::Zero> now;
     for (const KvPool::Zero& z : pool_.release(seq, bound, keep, true)) {
@@ -295,6 +294,7 @@ class MQBMnemosyne {
 
   // The same figures for any thread, as of the last call that changed them.
   uint32_t free_now() const { return free_now_.load(std::memory_order_relaxed); }
+  uint32_t leaving_now() const { return leaving_now_.load(std::memory_order_relaxed); }   // of the free ones
   uint32_t total_now() const { return total_now_.load(std::memory_order_relaxed); }
   uint32_t held_now(uint32_t seq) const { return held_now_[seq].load(std::memory_order_relaxed); }
   uint32_t borrowed_now() const { return total_now() - pool_.pages_base(); }   // the pages past those it was made with
@@ -318,34 +318,43 @@ class MQBMnemosyne {
     return read_[pool_.pages_of(seq)[index]] > (from > index * kKvPage ? from - index * kKvPage : 0);
   }
   void settle_now() {
-    for (const Copies& c : copies_) c.wait();
-    free_leaving();
+    copies_.wait();
+    settle_to(UINT64_MAX);
   }
-  void free_leaving() {
-    zero(leaving_);
-    for (const KvPool::Zero& z : leaving_) pool_.free_held(z.page);
-    leaving_.clear();
+  void settle_to(uint64_t ended) {
+    if (std::erase_if(reads_, [&](const Read& r) { return r.number <= ended; }) == 0) return;
     std::fill(read_.begin(), read_.end(), 0u);
-    reads_ = 0;
+    for (const Read& r : reads_) read_[r.page] = std::max(read_[r.page], r.rows);
+    const auto free = std::ranges::partition(leaving_, [&](const KvPool::Zero& z) { return read_[z.page] != 0; });
+    if (free.empty()) return;
+    const std::vector<KvPool::Zero> now(free.begin(), free.end());
+    leaving_.erase(free.begin(), free.end());
+    zero(now);
+    for (const KvPool::Zero& z : now) pool_.free_held(z.page);
     publish();
   }
   void publish() {
     free_now_.store(pages_free(), std::memory_order_relaxed);
+    leaving_now_.store(pages_leaving(), std::memory_order_relaxed);
     total_now_.store(pool_.pages_total(), std::memory_order_relaxed);
     for (uint32_t s = 0; s < pool_.seqs(); ++s) held_now_[s].store(held(s), std::memory_order_relaxed);
   }
 
   KvPool pool_;
   std::vector<Card> cards_;
-  std::vector<Copies> copies_;
+  Copies copies_;
   std::function<bool()> borrow_;
   std::vector<uint32_t> written_;       // per request
   std::vector<uint32_t> read_;          // per page: its rows [0, n) a copy to host memory may still read
-  uint32_t reads_ = 0;                  // the pages with such rows
+  struct Read {
+    uint64_t number;
+    uint32_t page, rows;
+  };
+  std::vector<Read> reads_;             // ... and the copies that do
   std::vector<KvPool::Zero> leaving_;   // of them those out of every table, and their rows to zero
   std::vector<uint32_t> entries_;
   std::vector<KvPool::Zero> rows_;
-  std::atomic<uint32_t> free_now_{0}, total_now_{0};
+  std::atomic<uint32_t> free_now_{0}, leaving_now_{0}, total_now_{0};
   std::unique_ptr<std::atomic<uint32_t>[]> held_now_;
 };
 
@@ -358,6 +367,9 @@ class MQBMnemosyne {
 // says which cards a place is on (card_of), and pages are mapped only between places of the same cards. Device-free:
 // the cards are behind PlaceEngine, which the request engines and the tests' stand-in implement.
 namespace mqb::mnemosyne {
+
+// The longest anybody waits for copies to the store of which nothing moves: the machine has taken the store's memory away.
+inline constexpr double kStillS = 0.5;
 
 // The cards as the chats' side sees them: the places (one a request), their rows saved and loaded, their pages cut,
 // mapped and freed. One copy of the model numbers its places from 0 (mqb::serve::ServedCopy); mqb::serve::Places numbers those
@@ -381,18 +393,25 @@ struct PlaceEngine {
   // load_head(), behind load_state and load_kv at that position, hands the image back.
   virtual size_t head_bytes() = 0;
   virtual void load_head(uint32_t slot, const void* host) = 0;
-  // A save starts its copies and returns: they run beside the cards' next work, and what they read stays as it is until
-  // they end. saved(): whether all of them have; save_wait(): waits for them. Both throw where one failed.
+  virtual void save_head(uint32_t slot, std::vector<uint8_t> head, void*) = 0;
+  // A save starts its copies and returns (MQBCopier): they run beside the cards' next work. A state is copied off its card
+  // now, or left out where save_room() says there is no room for it; rows go as room comes, and are left out where their
+  // pages are needed before.
+  virtual bool save_room(uint32_t /*slot*/) { return true; }
+  virtual void saves_start() {}   // before the first: what the copies need of the host is made now
   virtual void save_state(uint32_t slot, void*) = 0;
   // ... of the state a prompt call that runs kept at its snapshot point `at`.
   virtual void save_snapshot(uint32_t slot, uint32_t at, void*) = 0;
   virtual void save_kv(uint32_t slot, uint32_t, uint32_t, void*) = 0;
-  virtual bool saved() = 0;
-  virtual void save_wait() = 0;
-  // The number of the last save on the cards of `slot`, and whether the saves there behind number `after` up to `upto`
-  // have ended, while others may still run. An engine that does not number them answers for all.
-  virtual uint64_t saves(uint32_t /*slot*/) { return 0; }
-  virtual bool saves_ended(uint32_t /*slot*/, uint64_t /*after*/, uint64_t /*upto*/) { return saved(); }
+  // The number of the last save on the cards of `slot`, and of the saves there behind number `after` up to `upto`: what
+  // became of them (throws where one failed), and whether the cards still read for one. saves_still: for how many seconds
+  // nothing of any save there has moved while some are on their way.
+  using Saves = MQBCopier::Saves;
+  virtual uint64_t saves(uint32_t slot) = 0;
+  virtual Saves saves_ended(uint32_t slot, uint64_t after, uint64_t upto) = 0;
+  virtual bool saves_read(uint32_t slot, uint64_t after, uint64_t upto) = 0;
+  virtual double saves_still(uint32_t /*slot*/) { return 0; }
+  virtual void save_wait() = 0;   // every save has ended; throws where one failed
   virtual void load_state(uint32_t slot, const void*, uint32_t pos) = 0;
   virtual void load_kv(uint32_t slot, uint32_t, uint32_t, const void*) = 0;
   // Between restore_beside(slot, true) and restore_beside(slot, false) load_state and load_kv return with their copies
@@ -402,10 +421,17 @@ struct PlaceEngine {
   virtual void restore_beside(uint32_t slot, bool on) = 0;
   virtual bool restore_done(uint32_t slot) = 0;
   virtual void restore_wait(uint32_t slot) = 0;
+  // The place's restore is given up: no card writes the place for it any more. restores_dropped(): nothing reads host memory
+  // for a restore given up any more, on any place.
+  virtual void restore_drop(uint32_t slot) = 0;
+  virtual bool restores_dropped() = 0;
   // The place keeps the rows below `upto` and gives the pages behind them back; its state is unknown until one is
   // loaded. share_page: page `index` of the place is the one of place `from`, read-only until one of them writes there.
   virtual void keep_pages(uint32_t slot, uint32_t upto) = 0;
   virtual bool share_page(uint32_t slot, uint32_t index, uint32_t from) = 0;
+  // The place, which holds no page, stands at `upto` as place `from` of its copy does between two of its calls: that one's pages
+  // mapped, its state copied on the cards.
+  virtual void take_start(uint32_t slot, uint32_t from, uint32_t upto) = 0;
 };
 
 // Per slot: the scheduler's prefix-cache calls. PrefixSlots is the implementation
@@ -434,6 +460,19 @@ struct SlotCacheIface {
   // (PlaceEngine::restore_beside); the slot gets no call before filling(slot) says false.
   virtual uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt, bool whole = false,
                          bool beside = false) = 0;
+  // Of a prompt that place `from` is reading and `prompt`, which waits: how many ids both begin with, and the last point of
+  // them at which `prompt` may go on behind that place's rows and state (0: none). It is on the restore grid, and the id
+  // behind it is shared too: a drafter's row pairs a position with the next one's id. Compares the ids from `same` on, which
+  // the caller knows both to share: asked once for two prompts.
+  struct Shared {
+    uint32_t same = 0, at = 0;
+  };
+  virtual Shared shared(uint32_t /*from*/, const std::vector<uint32_t>& /*prompt*/, uint32_t /*same*/) { return {}; }
+  // Others wait for the prompt read at `slot` up to `at`: a snapshot is stored there, for those of them who find no place
+  // while the prompt stands at it, and for whoever comes later with the same start.
+  virtual void keeps(uint32_t /*slot*/, uint32_t /*at*/) {}
+  // begin() of a prompt that goes on behind shared()'s point `at`, where place `from` stands now. The slot holds no page.
+  virtual void go_on(uint32_t /*slot*/, const std::vector<uint32_t>& /*prompt*/, uint32_t /*from*/, uint32_t /*at*/) {}
   // True while the restore begin() started for the slot still runs; `wait`: waits for it. Throws where it failed: the
   // slot's session is then unknown.
   virtual bool filling(uint32_t /*slot*/, bool /*wait*/ = false) { return false; }
@@ -444,10 +483,10 @@ struct SlotCacheIface {
   // stored so; the points a longer prompt restores from are stored either way.
   virtual void* prompt_end(uint32_t /*slot*/, bool /*alone*/) { return nullptr; }
   // After begin(): the prompt's first `system` ids are its chat's system prompt and tools. Returns the snapshot point
-  // at their end that the prompt pass stops at (mqb::prefill::system_point; 0: none, also when no earlier request had them),
-  // where prefilled() stores a snapshot;
-  // one the store already has counts as used.
-  virtual uint32_t system_point(uint32_t /*slot*/, uint32_t /*system*/, uint32_t /*pass_end*/) { return 0; }
+  // at their end that the prompt pass stops at (mqb::prefill::system_point; 0: none), where prefilled()
+  // stores a snapshot; one the store already has counts as used. `first`: also when no earlier chat had them. Such a snapshot is
+  // the first the store gives up once its chat's request has ended and no second chat has come.
+  virtual uint32_t system_point(uint32_t /*slot*/, uint32_t /*system*/, uint32_t /*pass_end*/, bool /*first*/) { return 0; }
   // After a prefill call: the slot holds prompt[0:end); `last` when the prompt is in. `pass_end`: where the prompt
   // pass ends (len, or len - 1 under --prefix-split-last), whose grid point is a snapshot point.
   virtual void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) = 0;
@@ -455,10 +494,12 @@ struct SlotCacheIface {
   // prefilled() at a snapshot point inside a prompt call that runs, whose later rows run on beside the copies.
   virtual void passing(uint32_t slot, uint32_t end, uint32_t pass_end) { prefilled(slot, end, false, pass_end); }
   virtual void end(uint32_t slot) = 0;   // request end: snapshot the slot's final state
-  // The snapshots whose copies run beside the cards' next work are waited for and become restorable; settle_ended: only once they have ended, no wait. The scheduler calls that after each step and
-  // prompt call, settle() before it sleeps.
+  // The snapshots whose copies run beside the cards' next work become restorable: settle_ended() those whose copies have
+  // ended, settle() all, waited for. The scheduler calls the first after each step and prompt call and never waits; while
+  // settling() says that something is on its way it looks again soon.
   virtual void settle() {}
   virtual void settle_ended() { settle(); }
+  virtual bool settling() { return false; }
   virtual void fail(uint32_t slot) = 0;  // the slot's session is unknown after an error
   // positions the slot's resident session holds (what a grant there would evict);
   // the grant prefers, among equal matches, the slot that holds least.
@@ -472,9 +513,12 @@ struct SlotCacheIface {
   virtual void leaving(uint32_t /*slot*/, uint32_t /*upto*/) {}
   // Asked before the slot is given to a request that continues the first `upto` ids of its session, while other
   // requests can step meanwhile: what the store still needs of the session's rows starts on its way now (as leaving
-  // does), beside the engine's work. True while copies that read the slot's state or rows still run: given away now,
-  // the slot's next call and the pages its session gives back would wait for them.
+  // does), beside the engine's work. True while the cards still read the slot's state or rows for it, and it moves: given
+  // away now, what they have not started to read would be left out of the store.
   virtual bool vacating(uint32_t /*slot*/, uint32_t /*upto*/) { return false; }
+  // True while a line on its way to the store reaches a quarter of a block further into `prompt` than what the slot and the
+  // store hold, and moves: a prompt that begins now does not restore from it.
+  virtual bool coming(uint32_t /*slot*/, const std::vector<uint32_t>& /*prompt*/) { return false; }
   // the slot's idle session leaves the card (its KV pages went back to the pool). Its entries in the host
   // store - stored when its request ended - stay until it comes back (as many held sessions as slots, the oldest let
   // go first). Returns the positions its next turn can restore from them (0: none - it prefills again). Given up for
@@ -485,9 +529,16 @@ struct SlotCacheIface {
   }
   // The slot's request pauses: its state and every KV row as the card holds them now go to host memory, whoever wrote
   // them, until unpark() puts them back into a slot - the next step there computes what it would have here - or drop()
-  // gives them up. Returns the handle (0: no memory for it; the slot is as it was).
+  // gives them up. Returns the handle (0: no memory for it; the slot is as it was). The copies run on: parked() says when
+  // they have ended, or that they did not take everything (the session is gone then). park_waits(): the state finds no room
+  // for its copy now, and soon will. unpark()'s copies run beside the engine's work as begin()'s do (filling); a slot whose
+  // unpark() still runs is parked again at once.
   virtual uint64_t park(uint32_t /*slot*/) { return 0; }
+  virtual bool park_waits(uint32_t /*slot*/) { return false; }
+  enum class Parked : uint8_t { Coming, Whole, Lost };
+  virtual Parked parked(uint64_t /*handle*/) { return Parked::Whole; }
   virtual void unpark(uint32_t /*slot*/, uint64_t /*handle*/) {}
+  virtual bool unparking(uint32_t /*slot*/) { return false; }
   virtual void drop(uint64_t /*handle*/) {}
   // Between two calls of the engine: parts of the store go back to a machine short of host memory (PrefixCache::ease).
   virtual void ease() {}
@@ -526,22 +577,30 @@ class PrefixSlots : public SlotCacheIface {
   Known known(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt, bool whole = false, bool beside = false) override;
   void* prompt_end(uint32_t slot, bool alone) override;
-  uint32_t system_point(uint32_t slot, uint32_t system, uint32_t pass_end) override;
+  uint32_t system_point(uint32_t slot, uint32_t system, uint32_t pass_end, bool first) override;
   void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) override;
   void passing(uint32_t slot, uint32_t end, uint32_t pass_end) override;
   void fed(uint32_t slot, uint32_t id) override;
   void end(uint32_t slot) override;
   void settle() override;   // never throws: a copy that failed is said, its slot's session given up
   void settle_ended() override;
+  bool settling() override;
   void fail(uint32_t slot) override;
   uint32_t held(uint32_t slot) override;
   uint32_t turn_from(uint32_t slot) override;
   uint32_t evict(uint32_t slot, uint32_t upto) override;
   void leaving(uint32_t slot, uint32_t upto) override;
   bool vacating(uint32_t slot, uint32_t upto) override;
+  bool coming(uint32_t slot, const std::vector<uint32_t>& prompt) override;
+  Shared shared(uint32_t from, const std::vector<uint32_t>& prompt, uint32_t same) override;
+  void keeps(uint32_t slot, uint32_t at) override { slots_.at(slot).kept_at.push_back(at); }
+  void go_on(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t from, uint32_t at) override;
   bool filling(uint32_t slot, bool wait = false) override;
   uint64_t park(uint32_t slot) override;
+  bool park_waits(uint32_t slot) override;
+  SlotCacheIface::Parked parked(uint64_t handle) override;
   void unpark(uint32_t slot, uint64_t handle) override;
+  bool unparking(uint32_t slot) override { return slots_.at(slot).aside.state != nullptr; }
   void drop(uint64_t handle) override;
   void ease() override;
 
@@ -549,6 +608,8 @@ class PrefixSlots : public SlotCacheIface {
   PrefixCache::Plan::Kind last_kind(uint32_t slot) const { return slots_.at(slot).report.kind; }
   // the slot's last begin(), and the time its snapshots took since
   const PrefixReport& report(uint32_t slot) const { return slots_.at(slot).report; }
+  // the snapshots the store went without because their copies found no room, or had to give their pages up
+  uint64_t left_out() const { return left_all_; }
 
  private:
   struct Slot {
@@ -558,13 +619,18 @@ class PrefixSlots : public SlotCacheIface {
     bool decoded = false;             // decode wrote the resident session's last rows
     bool left = false;                // leaving() has copied what the store needs: begin() copies nothing more
     bool filling = false;             // begin()'s restore is still on its way: no page of it is shared, nothing stored
+    std::chrono::steady_clock::time_point fills{};   // ... since then
     uint64_t session = 0;             // counts the sessions the place has held (evict, a begin that does not continue)
     uint32_t pass_end = 0;            // resident[0:pass_end) the prompt pass wrote
     uint32_t system_at = 0;           // system_point's
+    bool system_first = false;        // ... and no earlier chat had it
+    std::vector<uint32_t> kept_at;    // keeps()'s
     PrefixReport report;
     bool again = false;               // the prompt was seen before (seen_)
     bool whole = false;               // prompt_end's: the prompt's end is stored with its head image
-    void* head = nullptr;             // ... which the prefill call leaves here (head_bytes() of the store's allocator)
+    std::vector<uint8_t> head;        // ... which the prefill call leaves here
+    uint32_t owed = 0;                // its session ended here and the state found no room for its copy: it still may
+    PrefixCache::Aside aside;         // unpark()'s: what the slot's restore reads
   };
   // evicted sessions' ids and their held entries (PrefixCache::keep), oldest first, as many as slots.
   struct Held {
@@ -572,26 +638,52 @@ class PrefixSlots : public SlotCacheIface {
     uint64_t handle = 0;
   };
   std::deque<Held> held_;
+  void keep(const std::vector<uint32_t>& ids, uint32_t end, uint32_t* restore_at = nullptr);   // ... one more
+  // Copies to the store by number: those of place `slot` behind `after`, up to `upto` (PlaceEngine::saves).
+  struct Copies {
+    uint32_t slot = 0;
+    uint64_t after = 0, upto = 0;
+  };
   // paused requests' sessions by handle (park)
-  struct Parked {
+  struct Away {
     Slot slot;
     uint32_t pos = 0;
     PrefixCache::Aside aside;
+    Copies copies;
   };
-  std::map<uint64_t, Parked> parked_;
+  std::map<uint64_t, Away> parked_;
+  // Memory given up while copies may still write or read there: free once they have ended.
+  struct Last {
+    PrefixCache::Aside aside;
+    Copies copies;
+  };
+  std::vector<Last> last_;
   uint64_t next_park_ = 0;
   // snapshots whose copies run beside the engine's next work: reserved in the store, committed by settle()
   struct Open {
-    uint32_t slot = 0, end = 0;
-    PrefixCache::Slot entries;
+    uint32_t end = 0;
+    PrefixCache::Slot entries{};
     bool request_end = false;
     uint64_t session = 0;        // the place's session then (Slot::session): by settle() another chat may hold the place
-    std::vector<uint32_t> ids;   // a request end's: the line stored, for a prompt that asks once the session has left
-    uint64_t after = 0, upto = 0;   // its copies' numbers: behind `after`, up to `upto` (PlaceEngine::saves)
+    std::vector<uint32_t> ids{};   // a request end's: the line stored, for a prompt that asks once the session has left
+    Copies copies{};
+    bool keep = false;           // the session has left its card: its entries are held once they are there (held_)
+    bool failed = false;         // the calls that started the copies threw
   };
-  std::vector<Open> open_;       // in their order
-  bool copied(const Open& o) { return engine_.saves_ended(o.slot, o.after, o.upto); }
-  void close(size_t n, bool done);   // the first `n`: committed, or given up where a copy failed
+  std::deque<Open> open_;        // in their order
+  void asked(Slot& s, const std::vector<uint32_t>& prompt);   // the prompt starts in the slot: whether it was seen, whose held entries go
+  void close(Open o, bool whole);   // committed, or given up where bytes are missing
+  bool moves(uint32_t slot) { return engine_.saves_still(slot) < kStillS; }
+  void late(uint32_t slot);         // the state owed (Slot::owed), once it finds room
+  void leave_out();
+  void forgo(Slot& s);
+  void say_left();
+  uint64_t left_all_ = 0;
+  uint32_t left_ = 0;               // the snapshots the store goes without that nobody was told of yet, the first at since_
+  std::chrono::steady_clock::time_point since_{};
+  bool run(const Copies& c);
+  void drop_restore(uint32_t slot);
+  bool dropping_ = false;           // host memory may still be read for a restore given up
   void stored(uint32_t slot, uint32_t end) const;   // says so when the request end is not in the store
   void release_plan();
   uint32_t filling_ = 0;            // the slots whose restore is on its way: the store's entries they read stay pinned
@@ -599,7 +691,6 @@ class PrefixSlots : public SlotCacheIface {
   // The copies may run on beside the engine's next work (then open_ holds the entries). `head`: the prompt's end, with
   // its head image.
   void store(uint32_t slot, uint32_t end, bool anywhere, bool request_end, bool head = false, bool fill = false);
-  void ended() noexcept;          // every copy to the store has ended, whatever became of it
   void to_store(uint32_t slot);   // a session about to leave its card: the rows of its hollow blocks go to the store
   bool passing_ = false;   // passing()'s store: the state is the running call's at its snapshot point
   int donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const;
@@ -607,7 +698,6 @@ class PrefixSlots : public SlotCacheIface {
   PlaceEngine& engine_;
   bool recompute_;
   PrefixCache cache_;
-  void* heads_ = nullptr;   // the slots' head images, slot after slot (prompt_end)
   static constexpr size_t kSeen = 256;
   std::deque<size_t> seen_;   // the last kSeen different prompts, hashed, the latest first
   std::vector<Slot> slots_;

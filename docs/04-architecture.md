@@ -61,12 +61,16 @@ granted, the scheduler asks how much of the prompt the engine already holds, in 
 conversation. Each round it hands the requests of a copy to MQBAndermatt and passes on what each got. A request that is
 cancelled leaves at the next round and never stalls the others.
 
+**Requests with the same start** share its reading. While a prompt is read, a request that begins with the same ids waits in the
+queue and goes on behind them: it needs no place and no memory meanwhile, and requests with other prompts are served as if it
+were not there. How that works is under [Prefix cache](#requests-that-start-alike).
+
 The rules that depend on a request's text run inside the round, between the model's answer and what the request keeps:
 the end-of-sequence token, stop strings, the length limit and the ids the server writes itself. What a request's state
 holds afterwards is exactly the prompt and the ids it wrote.
 
 With several copies each one steps on a thread of its own. A new request goes to the copy with a free place that holds
-the longest start of it, else to the least busy one.
+the longest start of it, else to the least busy one. Each copy reads a start that several of its requests share once.
 
 ### MQBAndermatt
 
@@ -92,6 +96,7 @@ the parts below it through a few plain interfaces (`src/mqb/andermatt/parts.h`) 
 - **Prompts beside answers.** Beside a writing request a call takes as many prompt rows as fit 200 ms, or more where a
   call that short would read the prompt at less than a share of the best speed that the model's settings name
   (`choices.prompt_share`). It takes 400 ms at most, so the answer waits about half a second at most. One decode round goes between two calls.
+- **A prompt others wait for** ends its call where they go on, and the next prompts take the rows left of the call.
 
 A plan changes how fast tokens come and never which.
 
@@ -183,8 +188,8 @@ place away, which first saves what the prefix cache still needs of its rows, the
   write is replaced by a page of its own with the rows below its position copied.
 - **A page that goes back** is zeroed below the rows its request wrote before another request gets it.
 - **A copy to host memory** (a snapshot, a session on its way to the prefix cache) keeps the rows it reads as they
-  are until it has ended: a write there goes to another page, and a page that leaves its request meanwhile is handed
-  out only after the copy.
+  are until the cards have read them: a write there goes to another page, and a page that leaves its request meanwhile is
+  handed out once the last copy that reads it has.
 - **In order.** A request gets the page behind its last one when that is free, else the start of the longest run of
   free pages. While its pages follow each other, its rows can be read without its page table, by the contiguous
   kernel binaries over the same bytes the paged ones read. One request alone in its pool is always in order, and its
@@ -316,9 +321,10 @@ pages of its context. Each request has its own recurrent state and drafter memor
 - **A full pool.** A running request that needs a page takes it from an idle conversation first, then from memory the
   model can lend. With none left, the newest request pauses, whether it writes or its prompt is still being read. Where
   that is the only one that writes, a prompt that came before it gives way once; after that the answer waits for it. The
-  state and KV rows of the paused request are copied to the prefix cache's host memory as they are, and put back when
-  pages free: a prompt is read on where it stood, and an answer's next id goes through the decode step, so the pause does
-  not change it. Without room there a prompt is read on from its last snapshot, which the prefix cache holds until then.
+  state and KV rows of the paused request are copied to the prefix cache's host memory as they are, beside the steps of
+  the others, and put back when pages free: a prompt is read on where it stood, and an answer's next id goes through the
+  decode step, so the pause does not change it. Without room there a prompt is read on from its last snapshot, which the
+  prefix cache holds until then.
   A request that is alone on the cards and gets no page ends with an error that names the full pool; `finish_reason`
   `length` always means the request's own limit
 - **Shared starts.** Requests that begin with the same text share those pages, read-only, on every model. A request
@@ -380,11 +386,12 @@ The prefix cache skips the part of a prompt the engine has already read.
 A request that continues a resident session goes on from it. Otherwise the engine restores the deepest snapshot whose
 token ids are a prefix of the prompt and reads only the rest. Entries are keyed by exact token ids. Attention layers can
 be cut at any position; the recurrent state of the delta-net layers can not, so snapshots are taken at block ends, near
-the end of every prompt, at the end of every request and, on every model but Muse Glimmer 1.5, at the end of a system
-prompt and tools that a second chat brings, where the next chats with them start.
+the end of every prompt, at the end of every request and at the end of the system prompt and tools, where the next chats
+with them start: by the first chat that has them, or by the second where the model's settings say so
+(`choices.shared_prompt`, `first_keeps`).
 
-A full RAM tier first drops the earlier snapshots of its chats that nothing starts from, those unused for longest first:
-a chat goes on from its last ones. Next it takes the rows of KV blocks whose session a card holds: such a chat goes on
+A full RAM tier first drops the snapshots at the end of a system prompt that no second chat has brought, then the earlier
+snapshots of its chats that nothing starts from, those unused for longest first: a chat goes on from its last ones. Next it takes the rows of KV blocks whose session a card holds: such a chat goes on
 from its snapshot's state on that card, and its rows are copied back to the RAM tier before the session leaves the card
 for another chat. That copy (127 to 150 ms for 1.3 to 1.6 GB, a Qwen3.8-27B chat of 20,000 to 25,000 ids on one card)
 runs beside the steps of the running requests, on one card and on two: the request that takes the chat's place asks
@@ -399,23 +406,58 @@ The RAM tier is pinned in pieces of 2 GiB, and an entry's allocations each lie i
 rows, a snapshot's state, its head image where it keeps one (the prompt end's logits and first id) and the rows behind
 its last block. A state is the same size with and without a head image, so the room a dropped snapshot leaves holds
 the next one's. Where no free run is long enough for a new allocation although the tier's size allows it, the entry
-that goes is the first in the order above whose room holds it: one entry for one allocation. The head images the
-requests' prompt ends are written to count in the tier's size.
+that goes is the first in the order above whose room holds it: one entry for one allocation.
 
 A chat that comes back to the cards is restored beside the steps as well: its state and its KV rows come from host
 memory on a copy engine while the running requests step, and its request goes on to its prompt pass, or to its first id
 where the whole prompt was restored, once they are there. Until then nobody reads or shares the pages they fill, the
 store's entries they read stay where they are, and a cancelled request or a failed copy gives the place back clean: the
 request is then read once more from the start. A restore that ends within 5 ms is waited for, so that the prompt is read
-in the same step; with no request running every restore is.
+in the same step.
+
+### Requests that start alike
+
+Subagents that start together carry the same system prompt and tools. One of them reads the shared part, and the others go on
+from there on the cards:
+
+1. MQBMnemosyne compares a waiting prompt with each prompt that is being read on the copy, once for each pair, and names the last
+   point both share: a position a state may be kept at, with the next token shared too, since a drafter's row pairs a position
+   with the token behind it. Images count through their digests.
+2. The request waits where that saves at least the number of tokens the model's settings name (`choices.shared_prompt`) over what
+   it could restore now. The reader is read with the rank of the oldest request that waits for it, and its call ends at the
+   point.
+3. Before the reader's next call each waiting request takes a place. The whole KV pages are mapped, so they exist once; the last
+   part page and the recurrent state, the drafters' memory with it, are copied on each card. Each request then reads its own rest.
+4. The point is stored in the prefix cache as well. Requests that find no place or no pages at that moment start from there.
+
+A request that comes alone is read at once, often whole in one call, and others may arrive while that call runs. They start from
+the snapshot it leaves at the end of its system prompt.
+
+Nobody waits for a reader that is gone. When it is cancelled, the oldest waiting request goes on from the rows that were read; when
+its call fails or it is paused for memory, that request starts from the last stored point, and the others wait for it. The
+answers are those each prompt gets alone. With the prefix cache off (`--prefix-cache-gb 0`) every request reads its whole prompt.
+
+### Copies between the cards and host memory
 
 Every copy of a chat between the cards and host memory, both ways, is made by one copier (`mqb::mnemosyne::MQBCopier`,
 `src/mqb/mnemosyne/mqb_copier.h`) for every model and any number of cards. A model only describes where a chat's state and
 KV rows lie on its cards and in the stored image, as pieces (a run of bytes, rows with a stride on the card and in the
-image, or zeros); the copier owns the lists the copies run on, their order and their waits. Inside a prompt pass a
-snapshot's rows run beside the next chunks, and a state the pass has copied aside first is held back from the pass
-until its copy to host memory has read it. Rows that lie 4 GiB or more into their allocation go through a small
-allocation on the card, a slice a copy.
+image, or zeros); the copier owns the lists the copies run on, their order and their waits. Rows that lie 4 GiB or more
+into their allocation go through a small allocation on the card, a slice a copy.
+
+The RAM tier is ordinary memory of the server's process, which a machine short of memory may move to swap. The cards never
+touch it. Their copies go through a ring, 0.7 GiB a copy of the model of memory the cards and the process both reach, and
+threads of the copier's own carry the bytes between the ring and the tier, 2 MiB at a time:
+
+- **A save** is over for the cards once its bytes lie in the ring. That is all a request's next step, a page's next holder
+  or a prompt pass that writes a state's copy again waits for. The entry can be restored once the threads have carried it
+  on. A state goes into the ring at once; where the ring is full it is left out of the prefix cache, and the state at a
+  request's end is tried again as long as its place is free. Rows stay on their pages until there is room.
+- **A restore** has a part of the ring and threads that no save takes. A thread fills a part and starts its copy to the
+  cards, so many parts are under way at once.
+- **A step never waits for the RAM tier**, however long the machine takes for it. Requests that wait are those that need
+  its bytes: a prompt that is restored, one that goes on from a line still on its way there, and a paused request. A
+  request that needs a place or pages the cards still read for a save waits while those copies move.
 
 When the machine runs short of memory the RAM tier gives its memory back in pieces, the entries used longest ago first,
 and grows again later ([host memory](17-running-models.md#host-memory)).

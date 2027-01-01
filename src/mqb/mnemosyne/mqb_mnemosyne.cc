@@ -14,6 +14,7 @@
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -38,6 +39,7 @@ PrefixSlots::PrefixSlots(PlaceEngine& engine, size_t budget_bytes, HostAlloc& al
              engine.block(), alloc, /*hash=*/{}, store_root(engine.kv_form(), engine.drafter_key()),
              engine.head_bytes(), engine.restore_grid()),
       slots_(engine.slots()) {
+  engine_.saves_start();
   cache_.prompt_pass_only(recompute_);
   if (disk != nullptr) cache_.enable_disk(*disk);
 }
@@ -74,7 +76,7 @@ SlotCacheIface::Known PrefixSlots::known(uint32_t slot, const std::vector<uint32
 
 // Every pin of the store goes at once: none while copies to the store run, or a restore still reads its entries.
 void PrefixSlots::release_plan() {
-  if (open_.empty() && filling_ == 0) cache_.release();
+  if (open_.empty() && filling_ == 0 && !dropping_) cache_.release();
 }
 
 void PrefixSlots::filled(uint32_t slot) {
@@ -82,14 +84,18 @@ void PrefixSlots::filled(uint32_t slot) {
   if (!s.filling) return;
   s.filling = false;
   --filling_;
+  PrefixCache::Aside aside = std::exchange(s.aside, {});
   try {
     engine_.restore_wait(slot);
   } catch (...) {
     s.valid = false;
+    cache_.free_aside(&aside);
     cache_.on_card(slot, {}, 0);
     release_plan();
     throw;
   }
+  s.report.restore_ms = ms_since(s.fills);
+  cache_.free_aside(&aside);
   release_plan();
 }
 
@@ -107,18 +113,42 @@ bool PrefixSlots::filling(uint32_t slot, bool wait) {
   return !done;
 }
 
+void PrefixSlots::asked(Slot& s, const std::vector<uint32_t>& prompt) {
+  const size_t ids = std::hash<std::string_view>{}(
+      {reinterpret_cast<const char*>(prompt.data()), prompt.size() * sizeof(uint32_t)});
+  const auto known = std::ranges::find(seen_, ids);
+  s.again = known != seen_.end();
+  if (s.again) seen_.erase(known);
+  seen_.push_front(ids);
+  if (seen_.size() > kSeen) seen_.pop_back();
+  s.whole = false;
+  s.system_at = 0;
+  s.system_first = false;
+  s.kept_at.clear();
+  // an evicted session's entries are held no longer once it comes back (plan() pinned what it restores).
+  for (auto it = held_.begin(); it != held_.end();) {
+    const bool back = it->ids.size() <= prompt.size() && std::equal(it->ids.begin(), it->ids.end(), prompt.begin());
+    if (!back) {
+      ++it;
+      continue;
+    }
+    cache_.unkeep(it->handle);
+    it = held_.erase(it);
+  }
+}
+
 uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, bool whole, bool beside) {
   filled(slot);
-  // Copies that still run stay beside the steps: their rows are kept on the cards until they end (MQBMnemosyne), and
-  // the store's entries stay reserved. A prompt waits for them only where it would restore from them (below).
+  // Copies that still run stay beside the steps: their rows are kept on the cards until they are read (MQBMnemosyne), and
+  // the store's entries stay reserved. A prompt that would restore from them waits before it begins (coming).
   settle_ended();
   Slot& s = slots_.at(slot);
   s.report = {};
   // another chat takes the place: this one's may come back (after leaving() its last pages may be gone from the card)
   if (!std::exchange(s.left, false) && s.valid && match(slot, prompt) < turn_from(slot)) {
     to_store(slot);
-    settle();
   }
+  forgo(s);   // the state goes on from here, or goes
   const auto t_plan = std::chrono::steady_clock::now();
   const auto make_plan = [&] {
     // a resident prompt alone (no id fed) off the grid is not continued: the prompt restores its grid snapshot instead;
@@ -139,32 +169,8 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
     }
     return plan;
   };
-  PrefixCache::Plan plan = make_plan();
-  // A line still on its way to the store that reaches a block or more past the plan's restore point: the prompt waits
-  // for those copies and restores from them, the chat that left and comes back as a chat with the same start.
-  if (!open_.empty()) {
-    uint32_t reach = 0;
-    for (const Open& o : open_) {
-      const Slot& from = slots_[o.slot];
-      const std::vector<uint32_t>& line = from.session == o.session ? from.resident : o.ids;
-      const size_t n = std::min({line.size(), prompt.size(), size_t(o.end)});
-      uint32_t lcp = 0;
-      while (lcp < n && prompt[lcp] == line[lcp]) ++lcp;
-      reach = std::max(reach, lcp);
-    }
-    if (reach >= uint64_t(plan.restart) + cache_.block()) {
-      settle();   // commits their entries and releases the plan's pins
-      plan = make_plan();
-    }
-  }
-  const size_t ids = std::hash<std::string_view>{}(
-      {reinterpret_cast<const char*>(prompt.data()), prompt.size() * sizeof(uint32_t)});
-  const auto known = std::ranges::find(seen_, ids);
-  s.again = known != seen_.end();
-  if (s.again) seen_.erase(known);
-  seen_.push_front(ids);
-  if (seen_.size() > kSeen) seen_.pop_back();
-  s.whole = false;
+  const PrefixCache::Plan plan = make_plan();
+  asked(s, prompt);
   if (plan.kind != PrefixCache::Plan::Continue) ++s.session;   // another session takes the place
   s.report.kind = plan.kind;
   s.report.restart = plan.restart;
@@ -176,16 +182,6 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
   if (plan.disk_entries != 0)
     std::print(stderr, "prefix: slot {:d} read {:d} entries ({:.1f} MB) back from disk in {:.1f} ms\n", slot,
                plan.disk_entries, plan.disk_bytes / 1e6, plan.disk_ms);
-  // an evicted session's entries are held no longer once it comes back (plan() pinned what it restores).
-  for (auto it = held_.begin(); it != held_.end();) {
-    const bool back = it->ids.size() <= prompt.size() && std::equal(it->ids.begin(), it->ids.end(), prompt.begin());
-    if (!back) {
-      ++it;
-      continue;
-    }
-    cache_.unkeep(it->handle);
-    it = held_.erase(it);
-  }
   s.valid = false;
   bool fills = false;   // the copies from host memory run on beside the other slots' steps
   try {
@@ -225,10 +221,7 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
   } catch (...) {
     if (fills) {   // copies may still read the store's entries
       engine_.restore_beside(slot, false);
-      try {
-        engine_.restore_wait(slot);
-      } catch (...) {
-      }
+      drop_restore(slot);
     }
     cache_.on_card(slot, {}, 0);   // its pages are cut and its state is part written: the next prompt starts from none
     release_plan();
@@ -236,6 +229,7 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
   }
   if (fills) {
     s.filling = true;
+    s.fills = t_restore;
     ++filling_;
   }
   release_plan();
@@ -245,16 +239,47 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
   s.valid = true;
   s.decoded = false;
   s.pass_end = plan.restart;
-  s.system_at = 0;
   cache_.on_card(slot, s.resident, plan.restart);
   return plan.restart;
 }
 
-uint32_t PrefixSlots::system_point(uint32_t slot, uint32_t system, uint32_t pass_end) {
+SlotCacheIface::Shared PrefixSlots::shared(uint32_t from, const std::vector<uint32_t>& prompt, uint32_t same) {
+  const std::vector<uint32_t>& read = slots_.at(from).prompt;
+  const uint32_t g = cache_.grid();
+  same = uint32_t(std::mismatch(read.begin() + same, read.end(), prompt.begin() + same, prompt.end()).first - read.begin());
+  return {.same = same, .at = same != 0 ? (same - 1) / g * g : 0};
+}
+
+void PrefixSlots::go_on(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t from, uint32_t at) {
+  filled(slot);
+  settle_ended();
+  Slot& s = slots_.at(slot);
+  s.report = {};
+  s.left = false;
+  forgo(s);
+  asked(s, prompt);
+  ++s.session;
+  s.valid = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  engine_.take_start(slot, from, at);
+  s.report.kind = PrefixCache::Plan::Restore;
+  s.report.restart = at;
+  s.report.restore_ms = ms_since(t0);
+  s.resident.assign(prompt.begin(), prompt.begin() + at);
+  s.prompt = prompt;
+  s.valid = true;
+  s.decoded = false;
+  s.pass_end = at;
+  cache_.on_card(slot, s.resident, at);
+}
+
+uint32_t PrefixSlots::system_point(uint32_t slot, uint32_t system, uint32_t pass_end, bool first) {
   Slot& s = slots_.at(slot);
   const uint32_t at = prefill::system_end_point(system, cache_.block(), cache_.grid());
-  const bool again = cache_.used(s.prompt, at);   // an earlier chat had this system prompt and these tools
-  s.system_at = again ? prefill::system_point(at, uint32_t(s.resident.size()), pass_end, cache_.block(), cache_.grid()) : 0;
+  const uint32_t has = uint32_t(s.resident.size());
+  const bool again = cache_.used(s.prompt, at, /*other=*/has <= at);   // an earlier chat had this system prompt and these tools
+  s.system_at = again || first ? prefill::system_point(at, has, pass_end, cache_.block(), cache_.grid()) : 0;
+  s.system_first = s.system_at != 0 && !again;
   return s.system_at;
 }
 
@@ -263,11 +288,8 @@ void* PrefixSlots::prompt_end(uint32_t slot, bool alone) {
   const size_t bytes = engine_.head_bytes();
   s.whole = bytes != 0 && s.valid && (alone || s.again);
   if (!s.whole) return nullptr;
-  // every slot's head image in one allocation of the store's, inside its budget
-  if (heads_ == nullptr) heads_ = cache_.hold(slots_.size() * bytes);
-  s.head = heads_ ? static_cast<uint8_t*>(heads_) + slot * bytes : nullptr;
-  s.whole = s.head != nullptr;
-  return s.head;
+  s.head.resize(bytes);
+  return s.head.data();
 }
 
 // a slot other than `slot` whose resident session holds prompt[0:upto] (-1: none).
@@ -294,7 +316,8 @@ void PrefixSlots::prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pas
   // restored there wherever it sits), and the prompt's end with its head image (prompt_end); without one a prompt end
   // off the grid is never a restore point, so it is not stored
   const bool split_end = last && end != s.prompt.size(), head = s.whole && end == s.prompt.size();
-  if (end % cache_.block() == 0 || end == prefill::restore_grid_point(pass_end, g) || end == s.system_at || split_end || head)
+  if (end % cache_.block() == 0 || end == prefill::restore_grid_point(pass_end, g) || end == s.system_at || split_end || head ||
+      std::ranges::contains(s.kept_at, end))
     store(slot, end, split_end && !recompute_, /*request_end=*/false, head);
 }
 
@@ -320,6 +343,7 @@ void PrefixSlots::fed(uint32_t slot, uint32_t id) {
 void PrefixSlots::end(uint32_t slot) {
   filled(slot);
   Slot& s = slots_.at(slot);
+  if (std::exchange(s.system_first, false)) cache_.spare(s.prompt, s.system_at);
   if (!s.valid) return;
   const uint32_t pos = engine_.pos(slot);   // the engine's pos is the truth
   if (s.resident.size() > pos) s.resident.resize(pos);
@@ -331,48 +355,110 @@ void PrefixSlots::end(uint32_t slot) {
   }
   if (recompute_ && s.decoded) return;   // the prompt pass's snapshots are stored already; decode's rows never are
   store(slot, pos, s.decoded, /*request_end=*/true);
-  if (open_.empty() || open_.back().slot != slot) stored(slot, pos);   // else settle() says it
+  if (s.owed == 0 && (open_.empty() || open_.back().copies.slot != slot)) stored(slot, pos);   // else close() says it
 }
 
 void PrefixSlots::settle() {
-  if (open_.empty()) return;
-  bool done = true;
   try {
-    engine_.save_wait();
-  } catch (const std::exception& e) {
-    done = false;
-    std::print(stderr, "prefix cache: {:d} snapshots not stored: {}\n", open_.size(), e.what());
+    if (!open_.empty() || !last_.empty()) engine_.save_wait();
+  } catch (const std::exception&) {   // settle_ended() says it
   }
-  close(open_.size(), done);
+  settle_ended();
 }
 
-void PrefixSlots::close(size_t n, bool done) {
-  const auto end = open_.begin() + ptrdiff_t(n);
-  const std::vector<Open> open(std::make_move_iterator(open_.begin()), std::make_move_iterator(end));
-  open_.erase(open_.begin(), end);
-  for (const Open& o : open) {
-    if (done) {
-      cache_.commit(o.entries, /*past_queue=*/!o.request_end);
-    } else {   // a copy may still write there: no other entry gets that memory
-      cache_.abandon(o.entries);
-      if (slots_[o.slot].session == o.session) slots_[o.slot].valid = false;   // (another chat's session there stays)
-    }
-  }
-  release_plan();
-  if (done)
-    for (const Open& o : open)
-      if (o.request_end && slots_[o.slot].session == o.session) stored(o.slot, o.end);
+bool PrefixSlots::settling() {
+  return !open_.empty() || !last_.empty() || dropping_ ||
+         std::ranges::any_of(parked_, [&](const auto& p) { return run(p.second.copies); }) ||
+         std::ranges::any_of(slots_, [](const Slot& s) { return s.owed != 0; });
 }
 
 void PrefixSlots::settle_ended() {
   // In their order: an entry may stand on the blocks of one stored before it.
-  size_t n = 0;
-  try {
-    while (n < open_.size() && copied(open_[n])) ++n;
-  } catch (const std::exception&) {
-    return settle();   // says it
+  while (!open_.empty()) {
+    const Copies& c = open_.front().copies;
+    bool whole = false;
+    try {
+      const PlaceEngine::Saves now = engine_.saves_ended(c.slot, c.after, c.upto);
+      if (now == PlaceEngine::Saves::Run) break;
+      whole = now == PlaceEngine::Saves::Whole && !open_.front().failed;
+      if (!whole) leave_out();
+    } catch (const std::exception& e) {
+      std::print(stderr, "prefix cache: a snapshot was not stored: {}\n", e.what());
+      if (slots_[c.slot].session == open_.front().session) slots_[c.slot].valid = false;   // (another chat's session stays)
+    }
+    Open o = std::move(open_.front());
+    open_.pop_front();
+    close(std::move(o), whole);
   }
-  if (n != 0) close(n, true);
+  if (dropping_ && engine_.restores_dropped()) {
+    dropping_ = false;
+    release_plan();
+  }
+  if (!dropping_)
+    std::erase_if(last_, [&](Last& l) {
+      if (run(l.copies)) return false;
+      cache_.free_aside(&l.aside);
+      return true;
+    });
+  for (uint32_t slot = 0; slot < slots_.size(); ++slot) late(slot);
+  say_left();
+}
+
+void PrefixSlots::close(Open o, bool whole) {
+  whole ? cache_.commit(o.entries, /*past_queue=*/!o.request_end) : cache_.discard(o.entries);
+  if (whole && o.keep) keep(o.ids, o.end);
+  release_plan();
+  if (whole && o.request_end && slots_[o.copies.slot].session == o.session) stored(o.copies.slot, o.end);
+}
+
+void PrefixSlots::leave_out() {
+  if (left_++ == 0) since_ = std::chrono::steady_clock::now();
+  ++left_all_;
+}
+
+// The state owed is not saved any more.
+void PrefixSlots::forgo(Slot& s) {
+  if (std::exchange(s.owed, 0) != 0) leave_out();
+}
+
+// One line for all of a while: they come many at a time.
+void PrefixSlots::say_left() {
+  if (left_ == 0 || std::chrono::steady_clock::now() - since_ < std::chrono::seconds(2)) return;
+  std::print(stderr, "prefix cache: {:d} snapshots left out, the host memory took the copies before them too slowly; their chats "
+                     "restore at an earlier point\n", std::exchange(left_, 0u));
+}
+
+bool PrefixSlots::run(const Copies& c) {
+  try {
+    return engine_.saves_ended(c.slot, c.after, c.upto) == PlaceEngine::Saves::Run;
+  } catch (const std::exception&) {   // ended, whatever became of them
+    return false;
+  }
+}
+
+void PrefixSlots::late(uint32_t slot) {
+  Slot& s = slots_[slot];
+  if (s.owed == 0) return;
+  if (!s.valid || s.filling || s.resident.size() != s.owed || engine_.pos(slot) != s.owed) {
+    s.owed = 0;
+    return;
+  }
+  if (!engine_.save_room(slot)) return;
+  const uint32_t end = std::exchange(s.owed, 0);
+  try {
+    store(slot, end, s.decoded, /*request_end=*/true);
+  } catch (const std::exception& e) {
+    std::print(stderr, "prefix cache: slot {:d}'s request end was not stored: {}\n", slot, e.what());
+  }
+}
+
+// `ids`' entries up to `end` are held (PrefixCache::keep) as an evicted session's.
+void PrefixSlots::keep(const std::vector<uint32_t>& ids, uint32_t end, uint32_t* restore_at) {
+  if (const uint64_t h = cache_.keep(ids, end, restore_at); h != 0) held_.push_back({ids, h});
+  if (held_.size() > slots_.size()) {   // bounded: as many held sessions as slots, the oldest let go first
+    cache_.unkeep(held_.front().handle);
+    held_.pop_front();
+  }
 }
 
 void PrefixSlots::stored(uint32_t slot, uint32_t pos) const {
@@ -388,11 +474,15 @@ void PrefixSlots::stored(uint32_t slot, uint32_t pos) const {
 }
 
 void PrefixSlots::fail(uint32_t slot) {
-  try {
-    filled(slot);
-  } catch (const std::exception&) {   // the session is unknown either way
+  Slot& s = slots_.at(slot);
+  if (std::exchange(s.filling, false)) {   // nobody waits for the rest of its restore
+    --filling_;
+    drop_restore(slot);
+    if (s.aside.state) last_.push_back({std::exchange(s.aside, {}), {.slot = slot}});
+    release_plan();
   }
-  slots_.at(slot).valid = false;
+  s.valid = false;
+  s.owed = 0;
   cache_.on_card(slot, {}, 0);
 }
 
@@ -410,20 +500,24 @@ uint32_t PrefixSlots::evict(uint32_t slot, uint32_t upto) {
     const uint32_t blocks = cache_.holds(s.resident, uint32_t(s.resident.size()), &snap);
     // a prompt whose reading stopped between two snapshots goes on from the last one
     const uint32_t end = snap || s.decoded ? uint32_t(s.resident.size()) : cache_.restores(s.resident).at;
-    const uint64_t h = cache_.keep(s.resident, end, &restore_at);
-    if (h != 0) held_.push_back({s.resident, h});
+    const auto open = std::ranges::find_if(open_.rbegin(), open_.rend(), [&](const Open& o) {
+      return o.copies.slot == slot && o.session == s.session && o.request_end && o.end == s.resident.size() && o.entries.state && !o.failed;
+    });
+    if (open != open_.rend()) {   // still on its way there: held once it has come
+      open->keep = true;
+      restore_at = open->end;
+    } else {
+      keep(s.resident, end, &restore_at);
+    }
     if (restore_at == 0) {   // what the store has of it instead
       std::print(stderr, "prefix cache: slot {:d}'s session ({:d} ids): {:d} of its {:d} blocks stored, no snapshot at "
                          "its end; the store has {:d} entries, {:.2f} of {:.2f} GB\n",
                  slot, s.resident.size(), blocks, s.resident.size() / cache_.block(), cache_.entries(),
                  cache_.bytes_used() / 1e9, cache_.budget() / 1e9);
     }
-    if (held_.size() > slots_.size()) {   // bounded: as many held sessions as slots, the oldest let go first
-      cache_.unkeep(held_.front().handle);
-      held_.pop_front();
-    }
   }
   s.valid = false;
+  forgo(s);
   ++s.session;
   cache_.on_card(slot, {}, 0);
   return restore_at;
@@ -442,79 +536,138 @@ bool PrefixSlots::vacating(uint32_t slot, uint32_t upto) {
   settle_ended();
   // the place's own copies alone: another chat's may run on, also those that were started before
   const auto reads = [&] {
-    return std::ranges::any_of(open_, [&](const Open& o) { return o.slot == slot && !copied(o); });
+    return std::ranges::any_of(open_, [&](const Open& o) {
+      return o.copies.slot == slot && engine_.saves_read(slot, o.copies.after, o.copies.upto);
+    });
   };
   if (!reads() && slots_.at(slot).valid && upto < turn_from(slot)) to_store(slot);
-  return reads();
+  return (reads() || (slots_[slot].owed != 0 && upto < turn_from(slot))) && moves(slot);
+}
+
+bool PrefixSlots::coming(uint32_t slot, const std::vector<uint32_t>& prompt) {
+  settle_ended();
+  uint32_t reach = 0;
+  bool moving = false;
+  for (const Open& o : open_) {
+    const Slot& from = slots_[o.copies.slot];
+    const std::vector<uint32_t>& line = from.session == o.session ? from.resident : o.ids;
+    const size_t n = std::min({line.size(), prompt.size(), size_t(o.end)});
+    uint32_t lcp = 0;
+    while (lcp < n && prompt[lcp] == line[lcp]) ++lcp;
+    if (lcp < o.end || o.end <= reach || !o.entries.state) continue;   // it restores at its end alone
+    reach = o.end;
+    moving = moves(o.copies.slot);
+  }
+  if (!moving) return false;
+  const uint32_t here = match(slot, prompt);
+  const uint32_t has = std::max(here == held(slot) ? here : 0, cache_.restores(prompt).at);
+  return reach >= uint64_t(has) + cache_.block() / 4;   // what a system prompt's end is worth a point for (prefill::system_point)
 }
 
 PrefixSlots::~PrefixSlots() {
-  for (uint32_t slot = 0; slot < slots_.size(); ++slot) {
-    try {
-      filled(slot);
-    } catch (const std::exception&) {
-    }
-  }
+  for (uint32_t slot = 0; slot < slots_.size(); ++slot) fail(slot);
+  for (auto& [handle, p] : parked_) last_.push_back({std::move(p.aside), p.copies});
+  while (dropping_ && !engine_.restores_dropped()) std::this_thread::sleep_for(std::chrono::microseconds(200));
   settle();
-  if (heads_) cache_.unhold(heads_, slots_.size() * engine_.head_bytes());
-  for (auto& [handle, p] : parked_) cache_.free_aside(&p.aside);
+}
+
+bool PrefixSlots::park_waits(uint32_t slot) {
+  return !slots_.at(slot).filling && !engine_.save_room(slot) && moves(slot);
 }
 
 uint64_t PrefixSlots::park(uint32_t slot) {
-  filled(slot);
-  settle();
+  settle_ended();
   Slot& s = slots_.at(slot);
-  Parked p;
+  Away p;
   p.pos = engine_.pos(slot);   // the engine's pos is the truth
-  if (cache_.aside_bytes(p.pos) > cache_.budget()) return 0;
-  while (!cache_.set_aside(p.pos, &p.aside)) {   // the idle sessions held (evict) make room, the oldest first
-    if (held_.empty()) return 0;
-    cache_.unkeep(held_.front().handle);
-    held_.pop_front();
-  }
-  try {
-    engine_.save_state(slot, p.aside.state);   // every copy at once, waited for together
-    for (const PrefixCache::Piece& k : p.aside.kv) engine_.save_kv(slot, k.begin, k.end, k.host);
-    engine_.save_wait();
-  } catch (...) {   // copies may run: nothing is freed before they end
-    ended();
-    cache_.free_aside(&p.aside);
-    throw;
+  if (unparking(slot)) {       // what it is made of is still there
+    s.filling = false;
+    --filling_;
+    drop_restore(slot);
+    p.aside = std::exchange(s.aside, {});
+    p.copies.slot = slot;
+  } else {
+    if (cache_.aside_bytes(p.pos) > cache_.budget() || !engine_.save_room(slot)) return 0;
+    while (!cache_.set_aside(p.pos, &p.aside)) {   // the idle sessions held (evict) make room, the oldest first
+      if (held_.empty()) return 0;
+      cache_.unkeep(held_.front().handle);
+      held_.pop_front();
+    }
+    p.copies = {.slot = slot, .after = engine_.saves(slot)};
+    try {
+      engine_.save_state(slot, p.aside.state);
+      for (const PrefixCache::Piece& k : p.aside.kv) engine_.save_kv(slot, k.begin, k.end, k.host);
+    } catch (...) {   // copies may run: their memory is free once they have ended
+      p.copies.upto = engine_.saves(slot);
+      last_.push_back({std::move(p.aside), p.copies});
+      throw;
+    }
+    p.copies.upto = engine_.saves(slot);
   }
   p.slot = std::move(s);
   s = {};
   cache_.on_card(slot, {}, 0);
-  s.head = std::exchange(p.slot.head, nullptr);   // the slot's own memory
   if (p.slot.resident.size() > p.pos) p.slot.resident.resize(p.pos);
   if (p.slot.resident.size() != p.pos) p.slot.valid = false;
   parked_.emplace(++next_park_, std::move(p));
+  release_plan();
   return next_park_;
 }
 
+SlotCacheIface::Parked PrefixSlots::parked(uint64_t handle) {
+  const Copies& c = parked_.at(handle).copies;
+  try {
+    switch (engine_.saves_ended(c.slot, c.after, c.upto)) {
+      case PlaceEngine::Saves::Run: return Parked::Coming;
+      case PlaceEngine::Saves::Whole: return Parked::Whole;
+      case PlaceEngine::Saves::Left: break;
+    }
+  } catch (const std::exception& e) {
+    std::print(stderr, "prefix cache: a paused request's session was not saved: {}\n", e.what());
+  }
+  return Parked::Lost;
+}
+
+// Of a session whose copies have ended (parked). Its memory is free once the slot is filled.
 void PrefixSlots::unpark(uint32_t slot, uint64_t handle) {
   filled(slot);
-  settle();
-  Parked p = std::move(parked_.extract(handle).mapped());
+  settle_ended();
+  Away p = std::move(parked_.extract(handle).mapped());
   Slot& s = slots_.at(slot);
   s.valid = false;
+  s.owed = 0;
+  engine_.restore_beside(slot, true);
   try {
     engine_.reset(slot);
     engine_.load_state(slot, p.aside.state, p.pos);
     for (const PrefixCache::Piece& k : p.aside.kv) engine_.load_kv(slot, k.begin, k.end, k.host);
   } catch (...) {
-    cache_.free_aside(&p.aside);
+    engine_.restore_beside(slot, false);
+    drop_restore(slot);
+    last_.push_back({std::move(p.aside), {.slot = slot}});
     throw;
   }
-  cache_.free_aside(&p.aside);
-  p.slot.head = s.head;
+  engine_.restore_beside(slot, false);
+  const uint64_t session = s.session + 1;
   s = std::move(p.slot);
+  s.session = session;
+  s.aside = std::move(p.aside);
+  s.filling = true;
+  s.fills = std::chrono::steady_clock::now();
+  ++filling_;
+}
+
+void PrefixSlots::drop_restore(uint32_t slot) {
+  engine_.restore_drop(slot);
+  dropping_ = true;
 }
 
 void PrefixSlots::drop(uint64_t handle) {
   const auto it = parked_.find(handle);
   if (it == parked_.end()) return;
-  cache_.free_aside(&it->second.aside);
+  last_.push_back({std::move(it->second.aside), it->second.copies});
   parked_.erase(it);
+  settle_ended();
 }
 
 void PrefixSlots::ease() {
@@ -537,8 +690,8 @@ uint32_t PrefixSlots::turn_from(uint32_t slot) {
 
 // Where a full store took the memory of the session's blocks while the card held their rows (PrefixCache::on_card),
 // nothing of it restores once the card holds them no more: the rows go to the store first. The copies run beside the
-// next steps: the engine keeps the rows they read as they are until they end (their pages are handed out after them),
-// and a request waits for them only when the pool has no other free page, or on an engine of one request.
+// next steps: the engine keeps the rows they read as they are until the cards have read them (their pages are handed out after
+// that), and a request that needs the place or the pages waits in the queue meanwhile (vacating).
 void PrefixSlots::to_store(uint32_t slot) {
   Slot& s = slots_.at(slot);
   // recompute_answers: the prompt pass's rows alone
@@ -555,45 +708,45 @@ void PrefixSlots::to_store(uint32_t slot) {
 void PrefixSlots::store(uint32_t slot, uint32_t end, bool anywhere, bool request_end, bool head, bool fill) {
   Slot& s = slots_.at(slot);
   const auto t0 = std::chrono::steady_clock::now();
-  bool copies = false;
+  Open o{.end = end, .request_end = request_end, .session = s.session, .copies = {.slot = slot, .after = engine_.saves(slot)}};
+  const auto on_its_way = [&] {
+    o.copies.upto = engine_.saves(slot);
+    // a request end's line is kept: the session may have left the place when the next prompt asks
+    if (request_end) o.ids.assign(s.resident.begin(), s.resident.begin() + end);
+    open_.push_back(std::move(o));
+  };
   try {
-    PrefixCache::Slot r =
-        cache_.reserve(s.resident, end, end % cache_.block() == 0, head, anywhere, fill,
-                       /*rows_only=*/end < s.resident.size());   // the state is the session's end's
+    bool rows_only = end < s.resident.size();   // the state is the session's end's
+    if (!rows_only && !engine_.save_room(slot)) {
+      bool there = false;
+      (void)cache_.holds(s.resident, end, &there);
+      if (!there) {   // the rows alone, and the state of a request's end once it finds room while the card has it
+        rows_only = true;
+        if (request_end) s.owed = end;
+        else leave_out();
+      }
+    }
+    o.entries = cache_.reserve(s.resident, end, end % cache_.block() == 0, head, anywhere, fill, rows_only);
+    PrefixCache::Slot& r = o.entries;
     if (fill && !r.kv.empty())
       std::print(stderr, "prefix cache: slot {:d}'s session leaves the card: the rows of {:d} blocks ({:.1f} MB) go to "
                          "the store first\n", slot, r.kv.size(), r.kv.size() * engine_.kv_bytes(cache_.block()) / 1e6);
     cache_.on_card(slot, s.resident, end);   // the card holds these rows
     if (!r.empty()) {
-      if (r.head) std::memcpy(r.head, s.head, engine_.head_bytes());
-      copies = true;
-      const uint64_t after = engine_.saves(slot);
       if (r.state) passing_ ? engine_.save_snapshot(slot, end, r.state) : engine_.save_state(slot, r.state);
+      if (r.head) engine_.save_head(slot, std::move(s.head), r.head);
       for (const auto& p : r.kv) engine_.save_kv(slot, p.begin, p.end, p.host);
-      // a request end's line is kept: the session may have left the place when the next prompt asks
-      open_.push_back({slot, end, std::move(r), request_end, s.session,
-                       request_end ? std::vector<uint32_t>(s.resident.begin(), s.resident.begin() + end)
-                                   : std::vector<uint32_t>{},
-                       after, engine_.saves(slot)});
-      s.report.store_ms += ms_since(t0);
-      return;
+      on_its_way();
     }
-  } catch (...) {
-    if (copies) ended();   // copies of this one may run: nothing is freed before they end
-    settle();
+  } catch (...) {   // copies of this one may run: nothing is freed before they end
+    o.failed = true;
     s.valid = false;
+    if (!o.entries.empty()) on_its_way();
     release_plan();
     throw;
   }
-  release_plan();   // with copies open settle() does
+  release_plan();   // with copies open close() does
   s.report.store_ms += ms_since(t0);
-}
-
-void PrefixSlots::ended() noexcept {
-  try {
-    engine_.save_wait();
-  } catch (const std::exception&) {   // the error that led here is the one thrown on
-  }
 }
 
 // ---- a place given away ---------------------------------------------------------------------

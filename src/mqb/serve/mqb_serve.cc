@@ -76,8 +76,8 @@ void check_tokenizer(const std::string& path, const model::FamilyInfo& info) {
                                          "ships the model's own", path, info.name, info.tokenizer_text));
 }
 
-// The copies of a start: the cards of each, in rank order. All are views of the first card's Level Zero context, so the
-// prefix cache's pinned host memory is device-visible to every card.
+// The copies of a start: the cards of each, in rank order. All are views of the first card's Level Zero context, so host
+// memory of one card's is device-visible to every card.
 struct Copies {
   cli::Parallel mode = cli::Parallel::One;
   std::vector<std::unique_ptr<l0::Context>> all{};
@@ -356,8 +356,12 @@ int serve(Start& s) {
   options.routes = routes.get();
   options.route_width = checkpoint.facts().hidden;
   // sized once the model and the tower are loaded: "available" then excludes the process's own load
-  std::unique_ptr<PinnedAlloc> prefix;
-  if (info.writes) prefix = cli::serve::prefix_cache(*cards.all[0], s.prefix_auto, s.prefix_cache_gb, later, options);
+  std::unique_ptr<CacheMemory> prefix;
+  if (info.writes) {
+    // the copies between it and the cards go through memory of their own
+    for (const auto& m : served) later += mnemosyne::MQBCopier::ring_bytes({}, m->state_bytes());
+    prefix = cli::serve::prefix_cache(s.prefix_auto, s.prefix_cache_gb, later, options);
+  }
   if (info.writes)
     for (const auto& m : served) m->settle_memory();
 

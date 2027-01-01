@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <span>
+
+#include "common/cpus.h"
 
 namespace mqb::experts::cpu {
 
@@ -17,7 +20,10 @@ Pool::Pool(unsigned threads, std::vector<int> cpus) : n_(threads ? threads : 1) 
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
   };
   const bool pin = cpus.size() >= n_;
-  if (pin) pin_to(cpus[0]);
+  if (pin) {
+    pin_to(cpus[0]);
+    common::pinned_to(std::span(cpus).first(n_));
+  }
   for (unsigned t = 1; t < n_; ++t) workers_.emplace_back([this, t, pin, cpu = pin ? cpus[t] : 0, pin_to] {
     if (pin) pin_to(cpu);
     worker(t);

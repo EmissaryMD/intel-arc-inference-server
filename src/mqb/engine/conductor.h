@@ -109,6 +109,9 @@ class Conductor {
   // the request's next call waits for that save as for a save of its state.
   void snapshot_in_place(uint32_t request, bool in_place) { in_place_.at(request) = in_place; }
   void load_state(uint32_t request, const void* host, uint32_t pos);
+  // The request, without pages, becomes request `from`'s first `pos` positions, where that one stands between two calls: its
+  // pages mapped (the first write into one copies it, MQBMnemosyne::take), its state and the drafters' copied on each card.
+  void take_start(uint32_t request, uint32_t from, uint32_t pos);
   void save_kv(uint32_t request, uint32_t begin, uint32_t end, void* host);
   void load_kv(uint32_t request, uint32_t begin, uint32_t end, const void* host);
 
@@ -156,7 +159,12 @@ class Conductor {
   // their further blocks. The first id of every row is appended to `ids`.
   void join(std::span<Candidates> h, std::vector<uint32_t>& ids, const char* what);
   // The cards idle, a failed call put right: before work that may only be done so.
-  void idle();
+  void free();
+  // ... and what the cards' parts put off for such a moment goes on a piece (FamilyCard::idle).
+  void idle(bool rests = false);
+  // No request runs: what the parts put off goes on a little. False: nothing is left of it, or the copy is broken. True:
+  // the caller asks again soon.
+  bool rest();
   // Every card's lists of the model's with an event a launch from their next use on (`on`), or without: between two
   // steps. What they took is card(r).ran()'s after each.
   void profile(bool on);

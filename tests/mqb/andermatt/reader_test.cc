@@ -4,6 +4,7 @@
 // takes; prompts with nothing beside them end together, and as a burst they start one after the other and are done as
 // early.
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <vector>
 
@@ -266,6 +267,42 @@ void test_turns() {
   CHECK_EQ(next.prompt[0], 0u);
 }
 
+// A prompt others wait for (Reading::stop): its call ends at that point, beside answers and without, in a burst and alone; the
+// next prompt has the rows left of it. Without one nothing changes.
+void test_stop() {
+  const std::vector<uint32_t> ids(20000, 1), other(19000, 1), points{2048, 3008, 4096, 6144};
+  const std::vector<Writing> none, w{{.request = 5}};
+  uint32_t filled = 0;
+  for (const uint32_t burst : {0u, 1u})
+    for (const auto& writing : {none, w})
+      for (const uint32_t from : {0u, 2048u, 2944u}) {
+        const auto call = [&](uint32_t stop) {
+          Rig r;
+          const Reading p[] = {{.request = 0, .ids = std::span(ids).subspan(from), .points = points, .stop = stop, .burst = burst},
+                               {.request = 1, .ids = other, .burst = burst}};
+          const uint32_t pos[] = {from, 0};
+          uint32_t at = from, calls = 0;
+          Reader::Call c;
+          do {   // the calls up to one that reads the first prompt
+            c = r.reader.plan(p, pos, writing);
+          } while (!std::ranges::contains(c.prompt, 0u) && ++calls < 3);
+          const size_t k = size_t(std::ranges::find(c.prompt, 0u) - c.prompt.begin());
+          at += uint32_t(c.runs[k].ids.size());
+          CHECK(!c.runs[k].last);
+          return std::array<size_t, 3>{at, c.runs.size(), k};
+        };
+        const auto [at, runs, k] = call(3008);
+        CHECK(at <= 3008 && at > from);
+        if (writing.empty() && burst == 1 && k == 0) {
+          CHECK(at == 3008 && runs == 2);
+          ++filled;
+        }
+        CHECK(call(UINT32_MAX) == call(20000));
+      }
+  CHECK(filled > 0);
+  std::printf("a prompt that others wait for ends its call where they go on\n");
+}
+
 }  // namespace
 
 int main() {
@@ -275,5 +312,6 @@ int main() {
   test_burst();
   test_short();
   test_turns();
+  test_stop();
   std::printf("andermatt reader_test: ok\n");
 }

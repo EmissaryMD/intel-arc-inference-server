@@ -71,6 +71,10 @@ void Card::restored(uint32_t r, uint32_t pos, std::span<const uint8_t> image) {
                  static_cast<const uint8_t*>(request(r).buffers.ple_ids_ring()), kPleRing)();
 }
 
+void Card::taken(uint32_t r, uint32_t from) {   // the host's copy of the id history
+  if (rank() == 0 && !copy_->rows.empty()) copy_->rows[r].stage->take_ring(*copy_->rows[from].stage);
+}
+
 size_t Card::state_bytes() const { return state_snapshot_bytes(one(), model().head); }
 uint64_t Card::kv_key() const {
   // the rows' form, the head's rows among them, and the cards: a run's bytes lie card after card

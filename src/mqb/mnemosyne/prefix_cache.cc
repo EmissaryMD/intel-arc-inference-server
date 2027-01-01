@@ -54,12 +54,13 @@ struct PrefixCache::Entry {
   std::string file;
   // A snapshot's: the end of a system prompt and tools that a second chat brought (used()).
   bool system = false;
+  bool spare = false;                    // spare()'s
   // A snapshot's place among the resident ones of its line, as mark_old() last found it.
   Entry* next = nullptr;                 // a restore point that follows it with none between
   uint32_t lines = 0;                    // how many such there are: above 1 chats part here
   uint32_t behind = 0;                   // the restore points behind it on its longest line
   bool pass_behind = false;              // one of them is the prompt pass's
-  int old = 0;                           // 0: kept until the least recently used goes; 2 goes before 1
+  int old = 0;                           // 0: kept until the least recently used goes; 3 goes before 2, 2 before 1
 };
 
 namespace {
@@ -232,7 +233,8 @@ bool PrefixCache::evictable(const Entry& e) const {
 // starts its next turn from the last of them. The last two of every line are kept, a snapshot where chats part, the end
 // of a system prompt and tools that a second chat brought, and one used since the point behind it was (a chat that goes
 // on from it has stored none of its own yet). Of those that go, the one before the last prompt's own points goes last
-// (`old` 1): a turn that rewrites the end of its last message starts there. The KV blocks stay, the later points need
+// (`old` 1): a turn that rewrites the end of its last message starts there. Before all of them goes one kept for chats that did
+// not come (`old` 3: spare()), where none starts from it. The KV blocks stay, the later points need
 // them.
 // One walk over the tree, each snapshot's ids compared with those of the ones open before it.
 void PrefixCache::mark_old() {
@@ -261,7 +263,9 @@ void PrefixCache::mark_old() {
   walk(*root_);
   for (const auto& [e, before] : found | std::views::reverse) {   // what is behind a snapshot is done before it
     const bool point = e->anywhere ? !prompt_pass_only_ : e->end % grid_ == 0;   // plan(): a longer prompt starts there
-    if (e->lines == 1 && !e->system && e->lru < e->next->lru)
+    if (e->spare && e->lines <= 1)
+      e->old = 3;
+    else if (e->lines == 1 && !e->system && e->lru < e->next->lru)
       e->old = !point || e->next->pass_behind ? 2 : e->behind > 1 ? 1 : 0;
     if (before == nullptr) continue;
     if (point) {
@@ -408,7 +412,7 @@ bool PrefixCache::ease() {
   const auto now = std::chrono::steady_clock::now();
   if (!look_ && now < next_look_) return false;
   if (alloc_.moving()) return false;   // what the last look did is not in the numbers yet
-  const common::HostMemory m = look_ ? look_() : common::host_memory(alloc_.held_bytes());
+  const common::HostMemory m = look_ ? look_() : common::host_memory();
   const bool low = pressure_.look(m, look_ ? common::HostSwap{} : common::host_swap());
   next_look_ = now + (low ? std::chrono::milliseconds(100) : std::chrono::seconds(1));
   if (!low) {
@@ -450,17 +454,6 @@ bool PrefixCache::evict_unpinned(size_t bytes) {
   while (used_ + bytes > budget_)
     if (!evict_one()) return false;
   return true;
-}
-
-void* PrefixCache::hold(size_t bytes) {
-  void* const p = alloc(bytes);
-  if (p) used_ += bytes;
-  return p;
-}
-
-void PrefixCache::unhold(void* p, size_t bytes) {
-  alloc_.free(p, bytes);
-  used_ -= bytes;
 }
 
 void* PrefixCache::alloc(size_t bytes) {
@@ -575,8 +568,7 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
   e->bytes = e->state_alloc + kv;
   if (!take(*e)) return slot;
   e->anywhere = anywhere;
-  e->system = std::ranges::any_of(
-      systems_, [&](const System& s) { return s.again && s.end == end && s.hash == hash(end, ids.data(), end); });
+  e->system = shared_system(ids, end);
   e->lru = ++clock_;
   add_child(node, e.get());
   ++node->res_kids;
@@ -593,6 +585,7 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
 void PrefixCache::commit(const Slot& slot, bool past_queue) {
   for (Entry* e : slot.entries) {
     e->ready = true;
+    if (e->dead) continue;   // it stands on one that was given up
     e->hollow = false;
     maybe_write(e, past_queue);
   }
@@ -725,26 +718,44 @@ void PrefixCache::free_aside(Aside* aside) {
   *aside = {};
 }
 
-bool PrefixCache::used(const std::vector<uint32_t>& ids, uint32_t end) {
+bool PrefixCache::used(const std::vector<uint32_t>& ids, uint32_t end, bool other) {
   if (end == 0) return false;
   const uint64_t h = hash(end, ids.data(), end);
   const auto it = std::ranges::find(systems_, h, &System::hash);
-  const bool known = it != systems_.end();
+  const bool known = it != systems_.end(), again = known && (it->again || other);
   if (known) systems_.erase(it);
-  systems_.push_front({h, end, known});
+  systems_.push_front({h, end, again});
   if (systems_.size() > kSystems) systems_.pop_back();
-  Entry* node = root_.get();
-  while (node->end + block_ <= end) {
-    Entry* b = find_block(node, ids.data() + node->end);
-    if (b == nullptr) return known;
-    node = b;
-  }
-  if (Entry* s = find_snap(node, ids.data() + node->end, end); s != nullptr && s->ready) {
+  if (Entry* s = snap_at(ids, end); s != nullptr) {
     s->lru = ++clock_;
-    s->system |= known;
+    s->system |= again;
+    s->spare = s->spare && !again;
     touch(s);
   }
   return known;
+}
+
+void PrefixCache::spare(const std::vector<uint32_t>& ids, uint32_t end) {
+  Entry* const s = snap_at(ids, end);
+  if (s == nullptr) return;
+  // a second chat may have named it while its copy was on its way
+  s->system = s->system || shared_system(ids, end);
+  s->spare = !s->system;
+}
+
+bool PrefixCache::shared_system(const std::vector<uint32_t>& ids, uint32_t end) const {
+  return std::ranges::any_of(systems_, [&](const System& s) { return s.again && s.end == end && s.hash == hash(end, ids.data(), end); });
+}
+
+PrefixCache::Entry* PrefixCache::snap_at(const std::vector<uint32_t>& ids, uint32_t end) {
+  Entry* node = root_.get();
+  while (node->end + block_ <= end) {
+    Entry* b = find_block(node, ids.data() + node->end);
+    if (b == nullptr) return nullptr;
+    node = b;
+  }
+  Entry* s = end != 0 ? find_snap(node, ids.data() + node->end, end) : nullptr;
+  return s != nullptr && s->ready ? s : nullptr;
 }
 
 PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
@@ -994,11 +1005,11 @@ void PrefixCache::maybe_write(Entry* e, bool past_queue) {
   by_file_[name] = e;
 }
 
-void PrefixCache::abandon(const Slot& slot) {
+void PrefixCache::discard(const Slot& slot) {
   for (Entry* e : slot.entries) {
+    if (e->hollow) continue;             // its rows did not come back: release() takes its memory again
     mark_dead(e);
-    e->ready = true;                     // release() drops what was reserved and never committed
-    ++e->pins;                           // for good: nothing says when the copies end
+    e->ready = true;
   }
 }
 

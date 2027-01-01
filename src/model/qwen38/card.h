@@ -52,6 +52,7 @@ class Card final : public FamilyCard {
                     std::vector<mqb::mnemosyne::CopyPiece>& out) override;
   std::vector<mqb::speculation::CardRows> kv_tensors() const override;
   void restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image) override;
+  void taken(uint32_t request, uint32_t from) override;
   size_t state_bytes() const override;
   uint64_t kv_key() const override;
   void placed(uint32_t request, uint32_t pos, uint32_t pending) override;

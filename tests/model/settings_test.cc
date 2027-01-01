@@ -56,6 +56,19 @@ consteval bool prompt_shares() {
   return true;
 }
 static_assert(prompt_shares());
+// the ids worth waiting for another request's read of them: a value for every number of cards; a model that writes nothing waits for
+// none, and keeps no state for others
+consteval bool shared_prompts() {
+  for (const Settings* s : model::kAllSettings)
+    for (const uint32_t split : model::kSplits) {
+      const model::SharedPrompt* const p = s->choices.shared_prompt.find(split);
+      if ((s->splits.find(split) != nullptr) != (p != nullptr)) return false;
+      if (p && p->rows.has_value() != (s != &model::kD1)) return false;
+      if (p && p->first_keeps && !p->rows) return false;
+    }
+  return true;
+}
+static_assert(shared_prompts());
 constexpr bool share_read(std::string_view text) { return common::jsonc::read<model::PlainShare>("share", text).ok; }
 static_assert(share_read(R"({"share": 0, "source": {"basis": "estimate"}})") &&
               share_read(R"({"share": 1, "source": {"basis": "estimate"}})") &&
@@ -331,8 +344,9 @@ int main(int argc, char** argv) {
   // up to a position on one card; and the kinds of products of the int8 pass on each number of cards (twenty-five);
   // and how Muse and Qwen3.8 read a chunk's keys, and Muse and Inkling 2 Mini those of a step of few rows (twelve);
   // and the rows whose blocks the Qwen4 family chooses in two launches (four); and how many images of a state wait, for the five
-  // models that write over it, and the rows up to which Inkling 2 Mini unpacks all of a weight's columns (six)
-  CHECK_EQ(values, 182u);
+  // models that write over it, and the rows up to which Inkling 2 Mini unpacks all of a weight's columns (six);
+  // and the fewest ids a request saves by waiting for a start another one reads, for every model (eleven)
+  CHECK_EQ(values, 193u);
   CHECK(measured > 0 && measured < values);
   // at run time a split without a value throws with the split in the text
   bool threw = false;

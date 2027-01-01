@@ -176,6 +176,10 @@ class Card {
   // once they have ended.
   void restoring(uint32_t request, uint32_t pos);
   void restored(uint32_t request, uint32_t pos, std::span<const uint8_t> image);
+  // The request's state becomes request `from`'s, which stands at `pos` with no row of a step kept beside it: `mine` and
+  // `theirs` are the pieces a load of each at `pos` writes, every card's (this card takes its own). Waited for.
+  void take_state(uint32_t request, uint32_t from, uint32_t pos, std::span<const mnemosyne::CopyPiece> mine,
+                  std::span<const mnemosyne::CopyPiece> theirs);
 
   // Rows [row0, row0 + n) of the last step's list as this card holds them: `host` is n whole logits rows of
   // `width` floats and the card writes its columns of each (a card that holds the head whole writes them all,
@@ -190,7 +194,7 @@ class Card {
   void engine_free();
   // Host work of the model's that needs the copy's cards idle, a held draft ended first.
   bool wants_idle() const { return share_.wants_idle(); }
-  void idle() { share_.idle(); }
+  void idle(bool rests) { share_.idle(rests); }
 
   uint32_t requests() const { return uint32_t(reqs_.size()); }
   l0::Context& context() { return ctx_; }

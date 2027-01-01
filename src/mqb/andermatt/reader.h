@@ -11,8 +11,10 @@
 //   prompt's own burst (the prompts that waited together when the first of them was granted) wait for whole calls.
 // - Without a burst and with nothing that writes, the prompts share the call and end together.
 // A prompt is cut at fixed points of its own (Reading::points), however many rows a call takes: a run holds whole cuts
-// or lies inside one.
+// or lies inside one. Where others wait for a prompt's rows up to one of its points (Reading::stop), its run ends there and
+// the next prompts take the rows left of the call.
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -40,12 +42,13 @@ struct Writing {
 // A prompt that waits for its rows: the ids left of it and its burst. `points`: its cuts behind the position `from`
 // at which its reading started, rising, up to its end; its state is kept at each of them. `head`: where the whole row
 // of its first id goes, with the prompt's end (empty: nobody keeps it). `text` is given that id at once, before the
-// answers' round.
+// answers' round. `stop`: the point of it where the call ends at the latest.
 struct Reading {
   Request request = 0;
   std::span<const uint32_t> ids{};
   uint32_t from = 0;
   std::span<const uint32_t> points{};
+  uint32_t stop = std::numeric_limits<uint32_t>::max();
   Sampler* sampler = nullptr;   // of its first id; null: greedy
   uint32_t burst = 0;
   std::span<float> head{};
@@ -73,6 +76,7 @@ class Reader {
     std::vector<uint32_t> prompt;   // of each run: its place among the prompts given
     uint32_t rows = 0, deepest = 0;
     bool owed = false;              // an answer that is owed short calls waits for it
+    bool through = false;           // the last run ends its prompt, or where the prompt is to stop
   };
   // The next call. `pos[i]`: where prompt i stands.
   Call plan(std::span<const Reading> prompts, std::span<const uint32_t> pos, std::span<const Writing> writing);

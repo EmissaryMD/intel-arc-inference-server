@@ -688,6 +688,29 @@ void test_system_prompt() {
               "other tools and a short system prompt start cold OK\n", at, uint32_t(b.prompt_ids.size()));
 }
 
+// Chats with the same system prompt where the first one keeps its state at the end of it: the second starts there.
+void test_first_keeps() {
+  constexpr uint32_t kGrid = 8;
+  Fixture on(kStore, false, "", kGrid, /*recompute=*/true), off(0, false, "", kGrid, /*recompute=*/true);
+  on.tmpl.chatml = off.tmpl.chatml = true;
+  on.slots.copy().keeps = true;
+  const auto both = [&](const std::string& user) {
+    const json conv = json::array({msg("system", words("sys", 100)), msg("user", words(user, 12))});
+    const auto a = on.chat(conv, 6), b = off.chat(conv, 6);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(a.out_ids == b.out_ids);
+    return a;
+  };
+  const auto a = both("alpha");
+  const uint32_t end = uint32_t(std::find(a.prompt_ids.begin() + 1, a.prompt_ids.end(), on.tok.id_of("<|im_start|>")) - a.prompt_ids.begin());
+  const uint32_t at = end / kGrid * kGrid;
+  CHECK_EQ(std::ranges::count(on.slots.copy().stops, at), 1);
+  CHECK_EQ(both("omega").cached, at);
+  CHECK_EQ(both("beta").cached, at);
+  CHECK_EQ(std::ranges::count(on.slots.copy().stops, at), 1);
+  std::printf("a first chat that keeps its state at the end of its system prompt: the second starts at %u OK\n", at);
+}
+
 // The end of the system prompt a grid step before the prompt's own point: the first alone parts the pass, and the chat's
 // next turn is a hit there, answered as the server without a cache.
 void test_close_points() {
@@ -802,7 +825,7 @@ void test_place_after_copies() {
   CHECK_EQ(t.chat(ask("b"), 4).status, 200);
   const double free_ms = duration<double, std::milli>(steady_clock::now() - t0).count();
   CHECK(writes);
-  CHECK(free_ms < 1000 * mqb::scheduler::kPlaceWaitS / 2);
+  CHECK(free_ms < 1000 * mqb::mnemosyne::kStillS / 2);
   copying = 3;
   CHECK_EQ(t.chat(ask("c"), 4).status, 200);   // its own copies run on behind it
   const size_t before = t.slots.copy().expected().size();
@@ -812,7 +835,7 @@ void test_place_after_copies() {
     answered = true;
   });
   while (t.slots.copy().expected().size() == before) std::this_thread::sleep_for(milliseconds(1));   // it waits
-  std::this_thread::sleep_for(milliseconds(int(1000 * mqb::scheduler::kPlaceWaitS / 3)));
+  std::this_thread::sleep_for(milliseconds(int(1000 * mqb::mnemosyne::kStillS / 3)));
   CHECK(!answered && writes);
   copying = 1;
   next.join();
@@ -846,7 +869,7 @@ void test_places_that_copy() {
     if (cached) *cached = r.cached;
     return duration<double, std::milli>(steady_clock::now() - t0).count();
   };
-  const double wait_ms = 1000 * mqb::scheduler::kPlaceWaitS, soon_ms = wait_ms / 2;
+  const double wait_ms = 1000 * mqb::mnemosyne::kStillS, soon_ms = wait_ms / 2;
   for (const char* const stem : {"b", "c", "d"}) CHECK(timed(ask(stem)) < soon_ms);   // the places three and four
   json next = ask("a", 8);
   next.push_back(msg("assistant", a.content));
@@ -887,6 +910,7 @@ int main() {
   test_close_points();
   test_waiting_prompt();
   test_system_end();
+  test_first_keeps();
   test_system_prompt();
   test_conversation();
   test_failure();

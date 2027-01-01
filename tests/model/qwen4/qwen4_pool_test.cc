@@ -95,13 +95,15 @@ int main(int argc, char** argv) {
                       now.s.pool.borrow, now.s.pool.segment, now.s.prompt_rows, now.off, was.off, now.trees ? ", trees" : "");
           for (const uint32_t ram : {32u, 64u, 128u, 256u}) {   // the table's place, of a machine that has eight ninths of it free
             const model::HostTable t = model.host_table(checkpoint.facts(), start.ask, start.spare);
-            const common::HostMemory host = common::parse_meminfo(std::format("MemTotal: {} kB\nMemAvailable: {} kB\n", ram << 20, (ram - ram / 9) << 20));
+            common::HostMemory host = common::parse_meminfo(std::format("MemTotal: {} kB\nMemAvailable: {} kB\n", ram << 20, (ram - ram / 9) << 20));
+            host.driver = host.total / 2;   // the driver's own default
             const mqb::serve::TablePlace place = mqb::serve::table_place(t, cards, t.beside, host, size_t(16) << 30, {.on = true});
             std::printf("  %3u GiB of RAM, %.1f GB in it beside the table: %s\n", ram, double(t.beside) / 1e9, place.line.c_str());
             if (cards == 1 || ram == 32) CHECK(!place.in_memory || !t.from_drive);
             if (cards > 1 && ram == 256) CHECK(place.in_memory);
-            // on 128 GB the experts of 16 requests leave Flash-Next's table no room, those of fewer do
-            if (cards > 1 && ram == 128 && kv == model::KvForm::Bf16) CHECK_EQ(place.in_memory, t.bytes < size_t(40e9) || requests < 16);
+            // on 128 GB Flash-Next's table may lie there only where the driver keeps it in place with the experts beside it
+            if (cards > 1 && ram == 128 && kv == model::KvForm::Bf16)
+              CHECK(t.bytes < size_t(40e9) ? place.in_memory : !place.in_memory || t.bytes + t.beside + mqb::serve::kDriverRest <= host.driver);
           }
           std::fflush(stdout);
           ++starts;

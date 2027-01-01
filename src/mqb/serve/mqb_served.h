@@ -64,6 +64,9 @@ class MqbServed final : public ServedCopy {
   uint32_t next_point(uint32_t pos, uint32_t end) override {
     return prefill::next_point(copy_->prompt().facts(), pos, end);
   }
+  uint32_t shared_prompt() override { return settings_.choices.shared_prompt.at(copy_->cards()).rows.value_or(0); }
+  bool first_keeps() override { return settings_.choices.shared_prompt.at(copy_->cards()).first_keeps; }
+  uint32_t window() override { return copy_->prompt_copy().window(); }
   std::shared_ptr<void> expect(std::span<const uint32_t> prompt, uint32_t from) override {
     return copy_->prompt().expect(prompt, from);
   }
@@ -74,6 +77,7 @@ class MqbServed final : public ServedCopy {
   bool give_back_pages() override { return conductor().give_back_pages(); }
   uint32_t pages_in_last(uint32_t r) override { return conductor().pages_in_last(r); }
   std::string_view lender() override { return lends_.from; }
+  bool rest() override { return conductor().rest(); }
   bool state_lost(uint32_t r) override { return conductor().lost(r); }
   void set_media(uint32_t r, std::shared_ptr<const media_tower::Placed> rows) override;
   std::span<const float> head(uint32_t r) override { return heads_.at(r); }
@@ -90,13 +94,19 @@ class MqbServed final : public ServedCopy {
   uint64_t drafter_key() override { return copy_->drafters().key(); }
   size_t head_bytes() override { return size_t(vocab()) * sizeof(float); }
   void load_head(uint32_t r, const void* host) override;
+  void save_head(uint32_t r, std::vector<uint8_t> head, void* host) override {
+    conductor().copier().save_host(r, std::move(head), host);
+  }
+  void saves_start() override { conductor().copier().start(state_bytes()); }
+  bool save_room(uint32_t) override { return conductor().copier().room(state_bytes()); }
   void save_state(uint32_t r, void* host) override { conductor().save_state(r, host); }
   void save_snapshot(uint32_t r, uint32_t at, void* host) override { conductor().save_snapshot(r, at, host); }
   void save_kv(uint32_t r, uint32_t begin, uint32_t end, void* host) override { conductor().save_kv(r, begin, end, host); }
-  bool saved() override { return conductor().copier().saved(); }
   void save_wait() override { conductor().copier().save_wait(); }
   uint64_t saves(uint32_t) override { return conductor().copier().saves(); }
-  bool saves_ended(uint32_t, uint64_t after, uint64_t upto) override { return conductor().copier().saved(after, upto); }
+  Saves saves_ended(uint32_t, uint64_t after, uint64_t upto) override { return conductor().copier().ended(after, upto); }
+  bool saves_read(uint32_t, uint64_t after, uint64_t upto) override { return conductor().copier().reads(after, upto); }
+  double saves_still(uint32_t) override { return conductor().copier().still(); }
   void load_state(uint32_t r, const void* host, uint32_t pos) override { conductor().load_state(r, host, pos); }
   void load_kv(uint32_t r, uint32_t begin, uint32_t end, const void* host) override {
     conductor().load_kv(r, begin, end, host);
@@ -104,8 +114,11 @@ class MqbServed final : public ServedCopy {
   void restore_beside(uint32_t, bool on) override { conductor().copier().restore_beside(on); }
   bool restore_done(uint32_t r) override { return conductor().copier().restored(r); }
   void restore_wait(uint32_t r) override { conductor().copier().restore_wait(r); }
+  void restore_drop(uint32_t r) override { conductor().copier().restore_drop(r); }
+  bool restores_dropped() override { return conductor().copier().dropped_over(); }
   void keep_pages(uint32_t r, uint32_t upto) override { conductor().keep_pages(r, upto); }
   bool share_page(uint32_t r, uint32_t index, uint32_t from) override { return conductor().share_page(r, index, from); }
+  void take_start(uint32_t r, uint32_t from, uint32_t upto) override { conductor().take_start(r, from, upto); }
 
  private:
   struct Clock final : andermatt::Clock {

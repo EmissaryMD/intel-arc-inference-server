@@ -10,7 +10,7 @@
 // the user ends the turn, so a call must come before it - and a row inside a header may not complete the recipient "self"
 // (HeaderRules), with a reasoning budget of 0 behind it. tool_choice required writes nothing: until a message to a tool
 // has ended no row may end the turn, address the user or close a header without a recipient; with one tool to call it is
-// that tool named. The prompt pass stores snapshots on its own grid, so the format names no end of the system prompt.
+// that tool named.
 #include "mqb/chat/format.h"
 
 namespace model::muse {

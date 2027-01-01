@@ -71,7 +71,7 @@ struct Flags {
   [[=Help("", "draft repeated text from earlier recordings and tracked files added with b70-lookup.\n"
               "Works with or without --session-record, where the drafter supports prompt lookup.")]]
   bool session_lookup = false;
-  [[=Help("auto|N", "the prefix cache in SYSTEM RAM (pinned host memory), GiB. auto:\n"
+  [[=Help("auto|N", "the prefix cache in SYSTEM RAM, GiB. auto:\n"
                     "min(32, half the RAM, available - 8), off below 4; 0 = off.")]]
   std::string prefix_cache_gb = "auto";   // (cli/prefix_cache_size.h)
   [[=Help("DIR", "also keep the prefix cache's entries in DIR: they outlive their eviction from RAM and a restart\n"
