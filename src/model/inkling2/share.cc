@@ -21,7 +21,7 @@
 #include "mqb/blocks/row_moves.h"
 #include "mqb/loader/load.h"
 #include "mqb/mnemosyne/kv_form.h"
-#include "mqb/serve/memory_plan.h"
+#include "mqb/serve/rooms.h"
 #include "mqb/speculation/speculation_engine.h"
 
 namespace model::inkling2 {
@@ -29,12 +29,13 @@ namespace {
 using common::ExpertFpFormat;
 using mqb::blocks::allocate, mqb::blocks::gpu_state::bytes, mqb::blocks::zero;
 
-// One expert's gate and up as s4 blocks (experts/prompt_int8_shared.cl): a 136-word tile a 16 columns and 64 k, then the outer scale.
-size_t s4_expert_bytes(const Part& part) {
-  return (size_t(2 * part.inter() / 16) * (D::hidden / 64) * 136 + 1) * kWord;
+// One expert's gate and up, `inter` of its width, as s4 blocks (experts/prompt_int8_shared.cl): a 136-word tile a 16 columns and
+// 64 k, then the outer scale.
+size_t s4_expert_bytes(uint32_t inter) {
+  return (size_t(2 * inter / 16) * (D::hidden / 64) * 136 + 1) * kWord;
 }
 
-ScratchOf<size_t> scratch_sizes(const Part& p, size_t m) {
+ScratchOf<size_t> scratch_sizes(const Part& p, uint32_t inter, size_t m) {
   ScratchOf<size_t> s;
   s.residual = m * D::hidden * 6 * kF32;
   s.block_bank = m * D::hidden * (D::layers / D::block_layers + 1) * kF32;
@@ -47,7 +48,7 @@ ScratchOf<size_t> scratch_sizes(const Part& p, size_t m) {
   s.attn_output = m * p.q_n() * kBf16;
   s.routes = m * D::visit_count * 32 * kWord;
   s.expert_union = m * D::top_k * 2 * kWord;
-  s.expert_hidden = m * D::top_k * p.inter() * kBf16;
+  s.expert_hidden = m * D::top_k * inter * kBf16;
   s.expert_output = m * D::top_k * D::hidden * kF32;
   s.pending_conv = m * D::visit_count * 2 * (p.kv_n() + D::hidden) * kF32;
   s.logits = m * D::head_rows * kF32;
@@ -56,7 +57,7 @@ ScratchOf<size_t> scratch_sizes(const Part& p, size_t m) {
   return s;
 }
 
-PromptOf<size_t> prompt_sizes(const D& d, const Part& p, const Shape& shape) {
+PromptOf<size_t> prompt_sizes(const D& d, const Part& p, uint32_t inter, const Shape& shape) {
   const size_t m = shape.prompt_rows, pairs = m * D::top_k;
   // each expert's sorted rows pad to whole tiles
   const size_t sorted = (pairs + D::experts * (kPromptExpertTile - 1) + kPromptExpertTile - 1) / kPromptExpertTile *
@@ -83,9 +84,9 @@ PromptOf<size_t> prompt_sizes(const D& d, const Part& p, const Shape& shape) {
   s.expert_pairs = pairs * kWord;
   s.expert_items = (sorted / kPromptExpertTile) * 4 * kWord;
   s.expert_inputs = sorted * D::hidden * kBf16;
-  s.expert_hidden = sorted * p.inter() * kBf16;
+  s.expert_hidden = sorted * inter * kBf16;
   s.expert_output = sorted * D::hidden * kF32;
-  if (shape.int8_pass) {
+  if (shape.forms.int8(ProductKind::Attention)) {
     using namespace mqb::prefill;
     // where the glue writes its streams' rows itself, the three of them lie one after another
     const bool glue = fp32_op(kInkMix, !p.split()) || fp32_op(kInkCtrl, !p.split());
@@ -113,19 +114,15 @@ StateLayout::StateLayout(const D& d, const Part& part, uint32_t cards) {
 }
 
 Shape shape_of(const CopyAsk& ask, uint32_t cards) {
-  if (ask.pass == mqb::prefill::Pass::L0Int8 && ask.kv != KvForm::Int8)
-    throw std::invalid_argument("Inkling 2 Mini: the int8 prompt pass runs on the int8 K/V cache");
-  if (!ask.taps.layers.empty() && !std::ranges::equal(ask.taps.layers, kTapVisits))
-    throw std::invalid_argument("Inkling 2 Mini: its lists leave the rows behind visits 5, 23, 41 and 48 for a drafter; "
-                                "this one reads others");
   const bool own = ask.drafter == mqb::speculation::kDSpark;
-  const Lists lists = lists_of(ask, cards);
+  const Lists lists = lists_of(ask.kv == KvForm::Int8, mqb::andermatt::lists_ask(ask, kInkling2, cards));
   mqb::prefill::Cut cut = mqb::prefill::cut_of(kInkling2, cards, ask.pass, ask.deterministic);
   return {.requests = ask.requests, .max_len = ask.max_len, .pool_pages = ask.pool_pages,
           .lanes = cut.lanes,
           .prompt_rows = ask.chunk_rows, .kv8 = ask.kv == KvForm::Int8,
-          .int8_pass = ask.pass == mqb::prefill::Pass::L0Int8, .taps = own || !ask.taps.layers.empty(), .own_drafter = own,
-          .trees = lists.keep_tree != UINT32_MAX, .step_rows = most_rows(lists.table.rows), .cut = std::move(cut)};
+          .forms = mqb::blocks::PromptForms::of(kInkling2, cards, ask.pass, ask.deterministic),
+          .taps = own || !ask.taps.layers.empty(), .own_drafter = own,
+          .trees = lists.has(Form::KeepTree), .step_rows = most_rows(lists.rows), .cut = std::move(cut)};
 }
 
 static mqb::speculation::TapRows tap_rows(const Shape& shape) {
@@ -140,7 +137,7 @@ mqb::speculation::TappedPrompts::Facts prompt_taps(const Shape& shape) {
   return {.rows = tap_rows(shape), .cut = shape.cut, .room = Units::room_of(shape), .every_row = true};
 }
 
-bool trees_built(const Part& p, bool kv8) {
+bool trees_built(const Part& p, bool kv8, const std::function<bool(const std::string&)>& built) {
   using common::ExpertFpFormat;
   const std::string rows = "_ROWS";
   std::vector<std::string> of{std::string(kernels::residual::kConvMix) + rows, std::string(p.split() ?
@@ -158,9 +155,9 @@ bool trees_built(const Part& p, bool kv8) {
     of.push_back(kernels::linear::o_proj_conv_rows(m));
     for (const ExpertFpFormat f : {ExpertFpFormat::Nvfp4, ExpertFpFormat::Mxfp8}) of.push_back(kernels::experts::fp4_rows(m, f));
   }
-  return mqb::blocks::RowMover::built() &&
-         std::ranges::all_of(kTreeRows, [&](uint32_t m) { return mqb::blocks::KernelSet::built(far_attention(p, m, kv8, true)); }) &&
-         std::ranges::all_of(of, [](const std::string& name) { return mqb::blocks::KernelSet::built(name + kTreeForm); });
+  return built(mqb::blocks::RowMover::kKernel) &&
+         std::ranges::all_of(kTreeRows, [&](uint32_t m) { return built(far_attention(p, m, kv8, true)); }) &&
+         std::ranges::all_of(of, [&](const std::string& name) { return built(name + kTreeForm); });
 }
 
 std::array<Int8Linear, 6> int8_linears(const Part& p) {
@@ -172,19 +169,27 @@ std::array<Int8Linear, 6> int8_linears(const Part& p) {
            {"attn.wr_du.weight", D::hidden, p.rel_n()}}};
 }
 
+mqb::mnemosyne::PoolRows pool_layout(const D& d, const Shape& shape, const Part& part) {
+  using mqb::mnemosyne::RowOf;
+  const size_t row = part.kv_n() * (shape.kv8 ? 1 : kBf16), scale = shape.kv8 ? part.kv_heads() * kBf16 : 0;
+  return {shape.pool_pages * mqb::mnemosyne::kKvPage,
+          {{.layers = d.full_visits, .tensors = {{RowOf::K, row}, {RowOf::V, row}, {RowOf::KScales, scale}, {RowOf::VScales, scale}}}},
+          {{.holds = {RowOf::K}}, {.holds = {RowOf::V}}, {.holds = {RowOf::KScales}}, {.holds = {RowOf::VScales}}}};
+}
+
 Sizes sizes(const D& d, size_t loaded, const Shape& shape, const Part& part) {
   Sizes out;
+  const mqb::experts::Facts experts = routed_of(d, shape.forms.int8(ProductKind::Experts));
+  const uint32_t inter = mqb::experts::widest(experts, part.cards);
   out.lanes = shape.lanes;
-  out.loaded = loaded;
-  if (shape.int8_pass) {
+  if (shape.forms.int8(ProductKind::Attention))
     for (const Int8Linear& w : int8_linears(part)) out.weights.prompt_int8 += D::layers * w.bytes();
-    if (part.split())
-      for (const ExpertFpFormat f : d.expert_format)
-        if (f == ExpertFpFormat::Nvfp4) out.weights.prompt_experts += D::experts * s4_expert_bytes(part);
-  }
-  const size_t full = size_t(d.full_visits) * shape.pool_pages * mqb::mnemosyne::kKvPage;
-  out.kv.full_k = out.kv.full_v = full * part.kv_n() * (shape.kv8 ? 1 : kBf16);
-  if (shape.kv8) out.kv.full_k_scale = out.kv.full_v_scale = full * part.kv_heads() * kBf16;
+  if (shape.forms.int8(ProductKind::Experts))
+    for (uint32_t l = 0; l < D::layers; ++l)
+      if (d.expert_format[l] == ExpertFpFormat::Nvfp4 && mqb::experts::lies(experts, l, part.cards).on(part.rank))
+        out.weights.prompt_experts += D::experts * s4_expert_bytes(mqb::experts::widths(experts, l, part.cards).inter);
+  const mqb::mnemosyne::PoolRows full = pool_layout(d, shape, part);
+  out.kv = {full.bytes(0), full.bytes(1), full.bytes(2), full.bytes(3)};
   StateOf<size_t>& s = out.state;
   const size_t n = shape.requests;
   s.ring_k = s.ring_v = n * d.window_visits * kRing * part.kv_n() * kBf16;
@@ -192,23 +197,24 @@ Sizes sizes(const D& d, size_t loaded, const Shape& shape, const Part& part) {
   s.conv_attn = s.conv_mlp = n * D::visit_count * kHistory * D::hidden * kF32;
   s.page_table = n * mqb::mnemosyne::kv_pages(shape.max_len) * kWord;
   s.words = sizeof(Words);
-  out.scratch = scratch_sizes(part, shape.step_rows);
+  out.scratch = scratch_sizes(part, inter, shape.step_rows);
   out.scratch.last_rows = shape.requests * D::hidden * kBf16;
   if (shape.own_drafter) {
     out.scratch.own_draft = own_draft_bytes(shape.max_len);
     own_draft_state(s, d, shape, part);
   }
-  out.prompt = prompt_sizes(d, part, shape);
-  out.taps = mqb::speculation::TappedSteps::bytes(step_taps(shape)) + mqb::speculation::TappedPrompts::bytes(prompt_taps(shape));
+  out.prompt = prompt_sizes(d, part, inter, shape);
+  using Group = mqb::serve::Rooms::Group;
+  out.all = mqb::serve::Rooms(kInkling2, part.cards, shape.requests, shape.max_len, shape.pool_pages)
+                .weights(loaded + bytes(out.weights))
+                .once(Group::Kv, out.kv)
+                .once(Group::State, out.state)
+                .once(Group::Scratch, out.scratch)
+                .each_lane(Group::Scratch, out.prompt)
+                .taps(step_taps(shape), prompt_taps(shape))
+                .memory();
+  out.all.int8 = shape.forms.kinds;
   return out;
-}
-
-FamilyCard::Memory Sizes::memory() const {
-  std::vector<std::string_view> int8;
-  if (weights.prompt_int8 != 0) int8.push_back(kInt8Attention);
-  if (weights.prompt_experts != 0) int8.push_back(kInt8Experts);
-  return {.weights = bytes(weights) + loaded, .kv = bytes(kv), .state = bytes(state),
-          .scratch = bytes(scratch) + lanes * bytes(prompt) + taps, .int8 = std::move(int8)};
 }
 
 std::string far_attention(const Part& part, uint32_t rows, bool kv8, bool tree) {
@@ -216,11 +222,12 @@ std::string far_attention(const Part& part, uint32_t rows, bool kv8, bool tree) 
 }
 
 Share::Share(l0::Context& c, const D& d, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const Shape& s, const Part& p)
-    : ctx(c), desc(d), shape(s), part(p),
-      to_load_(table_of(loaded_, d, s.own_drafter, {p.rank, p.cards}, std::move(checkpoint))),
+    : ctx(c), desc(d), shape(s), part(p), full(pool_layout(d, s, p)),
+      to_load_(table_of(loaded_, d, s.own_drafter, mqb::experts::residence(routed_of(d, false), p.rank, p.cards), {p.rank, p.cards}, std::move(checkpoint))),
       size(sizes(d, to_load_->bytes(mqb::loader::Place::Card), s, p)),
       weights(allocate<WeightsOf>(c, size.weights)), kv(allocate<KvOf>(c, size.kv)),
-      state(allocate<StateOf>(c, size.state)), scratch(allocate<ScratchOf>(c, size.scratch)) {
+      state(allocate<StateOf>(c, size.state)), scratch(allocate<ScratchOf>(c, size.scratch)),
+      experts(routed_of(d, s.forms.int8(ProductKind::Experts)), {p.rank, p.cards}) {
   mqb::loader::allocate(*to_load_, ctx);
   for (auto& [name, at] : to_load_->places()) {
     const std::string_view of = name;
@@ -253,20 +260,12 @@ View Share::view(uint32_t request) const {
           state.page_table->as<uint32_t>() + size_t(request) * pages_a_request()};
 }
 
-Share::Cache Share::cache(const Inkling2Visit& v, const View& view) const {
-  if (v.window) {
-    const size_t off = view.ring + size_t(v.kv_slot) * kRing * part.kv_n() * kBf16;
-    return {at(state.ring_k, off), at(state.ring_v, off), nullptr, nullptr};
-  }
-  const size_t rows = size_t(v.kv_slot) * kv_rows(), off = rows * part.kv_n() * (shape.kv8 ? 1 : kBf16);
-  Cache c{at(kv.full_k, off), at(kv.full_v, off), nullptr, nullptr};
-  if (shape.kv8) {
-    c.ks = at(kv.full_k_scale, rows * part.kv_heads() * kBf16);
-    c.vs = at(kv.full_v_scale, rows * part.kv_heads() * kBf16);
-  }
-  return c;
+mqb::blocks::CacheRows Share::cache(const Inkling2Visit& v, const View& view) const {
+  if (!v.window) return mqb::blocks::cache_rows(full.layer(full_at(), 0, v.kv_slot));
+  const size_t off = view.ring + size_t(v.kv_slot) * kRing * part.kv_n() * kBf16;
+  return {at(state.ring_k, off), at(state.ring_v, off)};
 }
-size_t Share::kv_rows() const { return size_t(shape.pool_pages) * mqb::mnemosyne::kKvPage; }
+std::array<void*, 4> Share::full_at() const { return {at(kv.full_k), at(kv.full_v), at(kv.full_k_scale), at(kv.full_v_scale)}; }
 
 mqb::blocks::BestId Share::best_id(uint32_t rows) {
   const std::string argmax = kernels::head::argmax_rows(rows);
@@ -287,16 +286,20 @@ mqb::blocks::Matrix Share::matrix(const std::string& name) const {
 }
 
 void Share::linear(const Into& into, const std::string& name, uint32_t rows, const void* input, void* output) {
-  mqb::blocks::StepLinear linear{.w = matrix(name), .tiling = kernels::linear::bf16_tiling(tensor(name).N)};
+  using mqb::blocks::StepFacts;
+  const mqb::blocks::Matrix w = matrix(name);
   // The full visits' 64-column tap projections take the one-row kernel at every width, their K split.
-  if (linear.w.N == kernels::linear::kTapColumns) linear.one_row = true, linear.input_split = kernels::linear::kTapKSplit;
-  linear.record(kernels, into, rows, input, output);
+  const StepFacts::OneRow taps{.always = StepFacts::kEveryList, .input_split = kernels::linear::kTapKSplit};
+  mqb::blocks::StepProduct{.w = w, .facts = {.one_row = w.N == kernels::linear::kTapColumns ? taps : StepFacts::OneRow{},
+                                             .tiling = kernels::linear::bf16_tiling(w.N)}, .list = {.rows = rows}}
+      .record(kernels, into, input, output);
 }
 
 void Share::loaded() {
   to_load_.reset();
-  if (shape.int8_pass) rotate_linears();
+  if (weights.prompt_int8) rotate_linears();
   if (weights.prompt_experts) rotate_experts();
+  place_experts();
   if (shape.own_drafter) upload_own_draft(*this);
 }
 
@@ -312,15 +315,28 @@ void Share::rotate_linears() {
       contract_assert(tensor(name).K == w.K && tensor(name).N == w.N && tensor(name).scales != nullptr);
       launch(into, "linear_prompt_int8_rot256_K" + std::to_string(w.K), "linear_prompt_int8_rot256_weight", 16, w.N, 1, weight(name), scales(name), to,
              to + size_t(w.K) * w.columns(), w.columns());
-      rotated.emplace(name, Rotated{to, w.K, w.N, w.columns()});
+      using mqb::blocks::Matrix;
+      turned.emplace(name, Matrix{.form = Matrix::Form::Words, .K = w.K, .N = w.N, .data = to, .scales = to + size_t(w.K) * w.columns(),
+                                  .of = w.columns(), .hadamard = mqb::blocks::RotatedRows::kShort});
       to += w.bytes();
     }
 }
 
-mqb::blocks::ExpertWeights Share::experts(uint32_t l) const {
-  const std::string at = inkling2_layer_prefix(l) + "mlp.experts.";
-  return {.up = weight(at + "w13_weight"), .down = weight(at + "w2_weight"), .format = &expert_form(desc.expert_format[l]),
-          .up8 = s4_experts[l]};
+mqb::experts::Facts routed_of(const D& d, bool int8) {
+  mqb::experts::Facts of{.experts = D::experts, .chosen = D::top_k, .hidden = D::hidden, .inter = D::inter, .int8 = int8};
+  for (const ExpertFpFormat f : d.expert_format) of.layers.push_back(&expert_form(f));
+  return of;
+}
+
+void Share::place_experts() {
+  std::vector<mqb::experts::Routed::Slots> layers;
+  for (uint32_t l = 0; l < D::layers; ++l) {
+    const std::string mlp = inkling2_layer_prefix(l) + "mlp.";
+    const bool here = experts.here(l);
+    layers.push_back({.up = here ? weight(mlp + "experts.w13_weight") : nullptr, .down = here ? weight(mlp + "experts.w2_weight") : nullptr,
+                      .up8 = s4_experts[l], .bias = weight(mlp + "gate.bias")});
+  }
+  experts.placed(ctx, {}, layers);
 }
 
 // The NVFP4 layers' gate and up rotated and quantised to s4 (a step every kPrefillExpertS4Step k), from the blocks the
@@ -330,11 +346,12 @@ void Share::rotate_experts() {
   const Into into{list};
   auto* to = weights.prompt_experts->as<std::byte>();
   for (uint32_t l = 0; l < D::layers; ++l) {
-    if (desc.expert_format[l] != ExpertFpFormat::Nvfp4) continue;
-    launch(into, "linear_prompt_int8_rot256_K" + std::to_string(D::hidden), "linear_prompt_int8_rot256_weight_int4", 16, 2 * part.inter(), D::experts,
-           weight(inkling2_layer_prefix(l) + "mlp.experts.w13_weight"), to, 2 * part.inter(), kernels::experts::kPromptSharedS4Step);
+    if (desc.expert_format[l] != ExpertFpFormat::Nvfp4 || !experts.here(l)) continue;
+    const uint32_t inter = experts.widths(l).inter;
+    launch(into, "linear_prompt_int8_rot256_K" + std::to_string(D::hidden), "linear_prompt_int8_rot256_weight_int4", 16, 2 * inter, D::experts,
+           weight(inkling2_layer_prefix(l) + "mlp.experts.w13_weight"), to, 2 * inter, kernels::experts::kPromptSharedS4Step);
     s4_experts[l] = to;
-    to += size_t(D::experts) * s4_expert_bytes(part);
+    to += size_t(D::experts) * s4_expert_bytes(inter);
   }
 }
 

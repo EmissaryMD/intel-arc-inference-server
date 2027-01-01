@@ -20,12 +20,12 @@ namespace model {
 
 enum class Limit {
   Rows, RowsInt8, Lanes, Runs, Requests, Waits, SumsL0, SumsL0Int8, SplitL0, SplitL0Int8, Tile, Back, Last,
-  Joined, Trees, Drafters, LinearInputs, Activation, Sum,
+  Joined, Trees, Drafters, LinearInputs, Activation, Sum, Int8Kinds, SpanRows, ReadGroups, SliceRows,
 };
 struct Takes {
   Limit limit;
 };
-enum class Read { ChoiceRows, ChoiceTops, DeltaBlocks, LaidRows, FarSteps, ShortHead };
+enum class Read { ChoiceRows, ChoiceTops, DeltaBlocks, LaidRows, FarSteps, ShortHead, KeySpans, ReadLaunches, ReadGroups, ChoiceSlices };
 struct ReadBy {
   Read what;
 };

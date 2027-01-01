@@ -41,9 +41,8 @@ std::shared_ptr<void> DraftHead::head(const mqb::speculation::StepList& list, l0
 
 // The step's normed rows, as the head's share of every card reads them.
 DraftHead::Handed DraftHead::handed(const mqb::speculation::StepList& list) const {
-  if (card_.cards() == 1) return {};
   const CardSeat::Landing& l = card_.landing(card_.crossings().head_at());
-  const Qwen4ExpBuffers& b = list.rows == 1 ? card_.request(list.requests[0]).buffers : card_.stage(kWideRows);
+  const Qwen4ExpBuffers& b = card_.buffers(list.requests[0], list.requests.size(), kWideRows);
   return {.rows = b.x.ptr(), .bytes = size_t(list.rows) * card_.desc().hidden * 2, .out = l.out, .in = l.in.back(), .event = card_.event(0)};
 }
 
@@ -73,7 +72,7 @@ mqb::engine::Candidates DraftHead::found(const mqb::speculation::StepList& list)
   mqb::engine::Candidates a;
   a.rows = uint32_t(list.requests.size());
   a.ids = ids_.data();
-  if (card_.cards() > 1) a.values = values_.data();
+  a.values = values_.data();
   return a;
 }
 
@@ -130,17 +129,6 @@ const CardSeat::Landing* Tapped::landing(uint32_t rows) const {
   const Crossings& c = card_.crossings();
   if (c.widths.empty() || rows > c.widths.back()) return nullptr;
   return &card_.landing(2 * c.at(rows));
-}
-
-// The drafts' n-gram rows are read from the drive while the step that verifies them is set up. Not beside a head that
-// drafts on several cards: reads from the drive beside its crossings had a card read a chunk's flag before the chunk.
-void Tapped::drafted(mqb::speculation::Request request, uint32_t pos, std::span<const uint32_t> ids) {
-  Copy& copy = card_.copy();
-  if (card_.rank() != 0 || copy.rows.empty() || ids.empty() || (card_.model().head && card_.cards() > 1)) return;
-  std::vector<uint32_t> next{card_.request(request).control->cur_token[0]};
-  next.insert(next.end(), ids.begin(), ids.end());
-  const uint32_t n = std::min(uint32_t(ids.size()), card_.model().request_rows() - 1);
-  copy.rows[request].stage->ahead(pos, next.data(), 1, n);
 }
 
 }  // namespace model::qwen4

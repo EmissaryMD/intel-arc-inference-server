@@ -203,7 +203,7 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
 }
 
 // A dense model's prefill MLP - gate||up by the int4 slab dequant under linear_prompt_bf16_T0's SiLU epilogue (Qwen3.8-27B's
-// linear_l0_silu pair), down by the slabs into the partials, the _S1_NN fold (one card's: under tp the crossing's fold
+// pair), down by the slabs into the partials, the _S1_NN fold (one card's: under tp the crossing's fold
 // is residual::tp_pf_fold_variant's, `fold` false). `c` the card's descriptor under tp, `sh` the model's shape set.
 inline std::vector<std::string> pf_dense_variants(const model::Qwen4ExpDesc& c, unsigned C, bool fold = true,
                                                   const ShapeSet& sh = kFlashNext) {

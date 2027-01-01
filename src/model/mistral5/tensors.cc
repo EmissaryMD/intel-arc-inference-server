@@ -150,10 +150,10 @@ consteval auto shared_lines(std::string_view p, std::string_view experts, bool c
        .dims = [](const Of& o) { return Sizes{.K = o.d->experts.shared_inter, .N = {o.d->hidden}}; }, .when = kMoe},
       {.to = &BlockWeights::expert_up, .from = name(experts, "{e}.w1.weight"), .ways = kExperts, .split = rows,
        .dims = [](const Of& o) { return Sizes{.K = o.d->experts.hidden, .N = {o.d->experts.inter}, .items = o.d->experts.count}; },
-       .aside = cut ? &BlockWeights::expert_host : nullptr, .when = kMoe},
+       .aside = cut ? &BlockWeights::expert_host : nullptr, .experts = cut, .when = kMoe},
       {.to = &BlockWeights::expert_down, .from = name(experts, "{e}.w2.weight"), .ways = kExperts, .split = inputs,
        .dims = [](const Of& o) { return Sizes{.K = o.d->experts.inter, .N = {o.d->experts.hidden}, .items = o.d->experts.count}; },
-       .aside = cut ? &BlockWeights::expert_host : nullptr, .when = kMoe},
+       .aside = cut ? &BlockWeights::expert_host : nullptr, .experts = cut, .when = kMoe},
   });
 }
 
@@ -253,7 +253,7 @@ std::string table_name(const std::map<uint32_t, uint32_t>& block_of, const Mistr
 
 }  // namespace
 
-mqb::loader::Table table_of(Weights& w, const Mistral5Desc& d, bool draft, const mqb::experts::Tier& tier, mqb::loader::Share at,
+mqb::loader::Table table_of(Weights& w, const Mistral5Desc& d, bool draft, const mqb::loader::Residence& experts, mqb::loader::Share at,
                             std::shared_ptr<const mqb::loader::Checkpoint> checkpoint) {
   std::map<uint32_t, uint32_t> block_of;
   for (uint32_t b = 0; b < d.blocks.size(); ++b) {
@@ -261,7 +261,6 @@ mqb::loader::Table table_of(Weights& w, const Mistral5Desc& d, bool draft, const
     if (d.blocks[b].feed != Feed::None) block_of.emplace(d.blocks[b].feed_layer, b);
   }
   Of of{.d = &d, .holds_embedding = at.rank == 0};
-  const mqb::loader::Residence residence{.on_card = tier.vram, .items = d.experts.count};
   mqb::loader::Table t(std::move(checkpoint), at);
   t.rename([&](std::string_view n) { return table_name(block_of, d, n); });
   for (const char* const tower : {"vision_encoder.*", "patch_merger.*", "pre_mm_projector_norm.*", "vision_language_adapter.*"})
@@ -276,7 +275,7 @@ mqb::loader::Table table_of(Weights& w, const Mistral5Desc& d, bool draft, const
     if (block.mixer == Mixer::Sparse && !of.sparse_here) t.skip(std::format("blocks.{}.attention.*", b), "a sparse attention, on the other card");
     t.add(w.blocks[b], kCommon, of, b);
     t.add(w.blocks[b], kOwn, of, b);
-    t.add(w.blocks[b], kRouted, of, block.feed_at, &residence);
+    t.add(w.blocks[b], kRouted, of, block.feed_at, &experts);
   }
   if (draft && at.rank == mqb::fiber::UbersMeerFiber::drafter_card(at.cards)) {
     w.draft = std::make_unique<DraftWeights>();

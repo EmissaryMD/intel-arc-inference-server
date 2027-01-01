@@ -77,18 +77,18 @@ int main(int argc, char** argv) {
     CHECK(!copy.read({.runs = {&run, 1}}).lost);
     return copy.prompt().head(0);
   };
-  const std::vector<mqb::berghain::ListFacts>& lists = batch.facts().lists;
-  const auto plain = std::ranges::find_if(lists, [](const mqb::berghain::ListFacts& l) { return l.rows == 1 && !l.trees; });
+  const std::vector<mqb::andermatt::ListFacts>& lists = batch.facts().lists;
+  const auto plain = std::ranges::find_if(lists, [](const mqb::andermatt::ListFacts& l) { return l.rows == 1 && !l.trees; });
   CHECK(plain != lists.end());
   const auto generate = [&](uint32_t id) {
     Run r;
     const uint32_t whole[] = {0};
     for (uint32_t s = 0; s < kSteps; ++s) {
-      const mqb::berghain::Run run{0, {&id, 1}, {}};
+      const mqb::andermatt::Run run{0, {&id, 1}, {}};
       const uint32_t next = batch.verify(uint32_t(plain - lists.begin()), {&run, 1}, whole)[0];
       r.logits.emplace_back(family->info().vocab);
       batch.read_row(0, r.logits.back());
-      const mqb::berghain::Keep keep{0, 0, next, {}};
+      const mqb::andermatt::Keep keep{0, 0, next, {}};
       batch.commit({&keep, 1});
       r.ids.push_back(id = next);
     }

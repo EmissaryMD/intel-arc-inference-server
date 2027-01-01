@@ -19,6 +19,7 @@
 #include "l0/ze_null.h"
 #include "model/small_family/small_kernels.h"
 #include "mqb/blocks/control.h"
+#include "mqb/fiber/tp_protocol.h"
 #include "mqb/speculation/dflash/dflash_control.h"
 #include "mqb/speculation/dflash/pair_scores.h"
 #include "mqb/speculation/kinds/dflash/drafter.h"
@@ -29,6 +30,7 @@ namespace {
 using mqb::speculation::dflash::DraftBind;
 using mqb::speculation::dflash::FollowBind;
 using mqb::speculation::dflash::Left;
+using mqb::speculation::dflash::ProjectBind;
 using mqb::speculation::dflash::PromptBind;
 using mqb::speculation::dflash::Ring;
 using Readout = mqb::speculation::dflash::DFlashDraftOut;
@@ -37,6 +39,9 @@ using Ctl = mqb::speculation::dflash::DFlashCtl;
 constexpr uint32_t kBlocks = 4, kRows = 32, kBlockRows = 8;
 constexpr uint32_t kTopK = mqb::speculation::dflash::kWidth, kRank = 16;
 std::atomic<uint32_t> wrong_from{UINT32_MAX};
+std::atomic<uint32_t> late_ms{0};
+Pause late;
+constexpr uint32_t kProjected = 16;   // rows of a step a projection holds
 
 // A launch's constants.
 struct Shape {
@@ -189,6 +194,19 @@ bool follow_rows(const ze_null::Launch& l) {
             get<Tap>(l.ptr(0) + (blocks[z].row0 + j) * sizeof(Tap)));
   return true;
 }
+// project(taps, projection, landing of the first other card, the card's failure words): what is projected is the taps'
+// own bytes
+bool project_rows(const ze_null::Launch& l) {
+  if (const uint32_t ms = late_ms; ms != 0 && l.ptr(3) && get<uint32_t>(l.ptr(3) + 4 * mqb::fiber::tp::kStatus) != mqb::fiber::tp::kOk) {
+    if (!late.over(l, ms)) return false;
+    late_ms = 0;
+    leave_words(l.ptr(2));
+  }
+  std::array<uint8_t, kProjected * sizeof(Tap)> rows;
+  ze_null::read(l.ptr(0), rows.data(), rows.size());
+  ze_null::write(l.ptr(1), rows.data(), rows.size());
+  return true;
+}
 // prompt(taps, K, V, shape, position of the first, rows)
 bool prompt_rows(const ze_null::Launch& l) {
   const Shape s = l.value<Shape>(3);
@@ -207,6 +225,10 @@ mqb::speculation::dflash::Values values_of(const SmallDrafter::Options& o, uint3
   v.key = 0x5B10C0000ull + o.window;
   v.drafts = {{kBlockRows, 1, 1, kBlockRows, true}, {kRows, kBlocks, kBlocks, kBlockRows, false}};
   v.follows = {{kBlockRows, 1, true}, {kMaxRows, kBlocks, false}};
+  if (o.projects) {
+    v.projects = {kProjected};
+    for (auto& f : v.follows) f.stride = kProjected;
+  }
   v.rows = std::max({kRows, kMaxRows, kBlockRows});
   v.shares = cards > 1 || o.host_walks;
   v.stages = v.shares && !o.host_walks ? 2 : 1;
@@ -224,7 +246,8 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
         module_(ctx.module(module_file())),
         landing_(taps.landing(1)),
         codebook_(ctx, l0::MemKind::Device, size_t(kVocab) * kRank * 2),
-        hid_(ctx, l0::MemKind::Device, size_t(kRows) * kRank * 4) {
+        hid_(ctx, l0::MemKind::Device, size_t(kRows) * kRank * 4),
+        ahead_(ctx, l0::MemKind::Device, 2 * kProjected * sizeof(Tap)) {
     const std::vector<uint8_t> zeros(std::max(codebook_.size(), hid_.size()));
     ze_null::write(codebook_.as<uint8_t>(), zeros.data(), codebook_.size());
     ze_null::write(hid_.as<uint8_t>(), zeros.data(), hid_.size());
@@ -240,7 +263,7 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
     return {codebook_.ptr(), codebook_.ptr()};
   }
   size_t bytes() const override {
-    size_t n = codebook_.size() + hid_.size();
+    size_t n = codebook_.size() + hid_.size() + ahead_.size();
     for (const Place& p : places_) n += p.sums.size() + p.ids.size() + p.scores.size();
     return n;
   }
@@ -280,10 +303,17 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
   void follow(const FollowBind& b, l0::CmdList& into) override {
     Shape s = shape_;
     s.rows = b.list.rows, s.blocks = b.list.blocks, s.lone = b.list.lone;
-    auto* const taps = static_cast<uint8_t*>(const_cast<void*>(b.taps)) + b.row0 * sizeof(Tap);
+    auto* const taps = (b.projected != 0 ? ahead(b.projected) : static_cast<uint8_t*>(const_cast<void*>(b.taps))) + b.row0 * sizeof(Tap);
     l0::Kernel k = kernel("small_block_follow", {taps, const_cast<void*>(b.table), const_cast<void*>(b.dctl)});
     k.arg(3, s);
     for (uint32_t z = 0; z < s.blocks; ++z) k.arg_ptr(4 + z, b.rings[z].k), k.arg_ptr(8 + z, b.rings[z].v);
+    into.launch(k, 1);
+  }
+  void project(const ProjectBind& b, l0::CmdList& into) override {
+    auto* const taps = static_cast<uint8_t*>(const_cast<void*>(b.taps)) + b.row0 * sizeof(Tap);
+    l0::Kernel k = kernel("small_block_project", {taps, ahead(b.turn) + b.row0 * sizeof(Tap)});
+    k.arg_ptr(2, landing_ ? landing_->out[0] : nullptr);
+    k.arg_ptr(3, landing_ ? landing_->state : nullptr);
     into.launch(k, 1);
   }
   void prompt(const PromptBind& b, l0::CmdList& into) override {
@@ -306,16 +336,19 @@ class SmallRecorder final : public mqb::speculation::dflash::Recorder {
     return k;
   }
 
+  uint8_t* ahead(uint64_t turn) { return ahead_.as<uint8_t>() + (turn - 1) * kProjected * sizeof(Tap); }
+
   const mqb::speculation::dflash::Values values_;
   const Shape shape_;
   std::shared_ptr<l0::Module> module_;
   const model::CardSeat::Landing* const landing_;   // the model's own: null on one card
-  l0::Mem codebook_, hid_;
+  l0::Mem codebook_, hid_, ahead_;
   std::vector<Place> places_;
 };
 }  // namespace
 
 void drafts_wrong_from(uint32_t depth) { wrong_from = depth; }
+void late_words(uint32_t ms) { late_ms = ms; }
 
 SmallDrafter::SmallDrafter(Options options) : options_(options) {
   ze_null::kernel("small_block_check", check_rings);
@@ -323,6 +356,7 @@ SmallDrafter::SmallDrafter(Options options) : options_(options) {
   ze_null::kernel("small_block_walk", walk);
   ze_null::kernel("small_block_follow", follow_rows);
   ze_null::kernel("small_block_prompt", prompt_rows);
+  ze_null::kernel("small_block_project", project_rows);
 }
 bool SmallDrafter::fits(std::span<mqb::speculation::Taps* const> cards, const mqb::speculation::Load& load,
                         std::string* why) const {
@@ -336,7 +370,7 @@ std::vector<size_t> SmallDrafter::plan(std::span<mqb::speculation::Taps* const> 
   const uint32_t n = uint32_t(cards.size());
   const mqb::speculation::dflash::Values v = values_of(options_, n, load);
   const uint32_t places = mqb::speculation::dflash::places(v.drafts, cards[0]->requests());
-  const size_t own = size_t(kVocab) * kRank * 2 + size_t(kRows) * kRank * 4 +
+  const size_t own = size_t(kVocab) * kRank * 2 + size_t(kRows) * kRank * 4 + 2 * kProjected * sizeof(Tap) +
                      places * (kMaxRows * 4 + 2 * size_t(kRows) * kTopK * 4);
   std::vector<size_t> bytes;
   for (uint32_t r = 0; r < n; ++r)

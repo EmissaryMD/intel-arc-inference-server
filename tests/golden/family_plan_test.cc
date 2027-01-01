@@ -14,7 +14,7 @@
 //     a page more costs every card its K/V and, beside it, at most the requests' tables of pages; a model that does
 //     not write has no pages and no K/V
 //   - the plan of every card, at every length, holds the int8 weights of the products the model names for the pass, no
-//     others and none missing (FamilyInfo::int8_products)
+//     others and none missing (prompt.int8_products)
 //   - a prompt chunk's width that takes its room from the pool leaves a request as many positions
 //   - the prompt pass starts on every K/V form the model has, asked for by its flag, but for a form its settings bind the
 //     int8 pass away from: that start is refused by their reason
@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
                   std::printf("  %s, card %u: weights %zu, K/V %zu, state %zu, scratch %zu, host %zu, later %zu", a == &ask ? "settled" : "whole",
                               r, m.weights, m.kv, m.state, m.scratch, m.host, m.later);
                   if (a == &ask) std::printf(", spare %zu", start[0].spare.at(r));
-                  for (const std::string_view p : m.int8) std::printf(" %.*s", int(p.size()), p.data());
+                  for (const std::string_view p : model::names(m.int8)) std::printf(" %.*s", int(p.size()), p.data());
                   std::printf("\n");
                 }
             }
@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
                                             more = info.writes ? at(info.trained_context, all + 1) : whole;
             page = more.kv - whole.kv;
             for (const model::FamilyCard::Memory* const m : {&here, &whole, &more})
-              if (m->int8 != model::int8_products(info, pass, cards)) {
+              if (m->int8 != info.settings->prompt.int8_kinds(int8, cards)) {
                 std::printf("[card %u: other products in int8 than the model names] ", r);
                 ok = false;
               }

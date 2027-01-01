@@ -20,6 +20,7 @@ struct Tier {
   std::string source;           // how the residents were chosen (printed at startup)
   std::vector<uint16_t> rank;   // [layer][i]: the fill's order (the profile's, ties to the lower id); empty for a
                                 // placement a test gave
+  std::vector<uint8_t> away{};  // [layer]: 1 = its experts lie on another card, and none of them is missing here; empty: none
   size_t ahead = 0;             // the read ahead's memory where the chunks stand apart (Budget::apart); 0: kAheadBuffers
                                 // places for the misses there are
   bool resident(uint32_t l, uint32_t e) const { return vram[size_t(l) * experts + e] != 0; }
@@ -28,7 +29,7 @@ struct Tier {
   // The pinned mirrors: the non-resident experts' blocks. `bytes(l)`: one expert's of layer l.
   size_t host_bytes(std::function_ref<size_t(uint32_t)> bytes) const;
   // The share of the routes `profile` counts ([layer][expert]; empty: every expert as often) that find their expert on
-  // the card.
+  // the card, over the layers it has.
   double share(std::span<const uint32_t> profile) const;
 };
 Tier whole(uint32_t layers, uint32_t experts);
@@ -37,7 +38,7 @@ Tier whole(uint32_t layers, uint32_t experts);
 // are held whole first where the room takes them all, and the others share the rest.
 struct Room {
   size_t bytes = 0;
-  size_t each = 0;       // one expert in every layer
+  size_t each = 0;       // one expert in every layer the card has; 0: it has none
   size_t whole = 0;      // of these, one in every layer that is held whole first
   size_t largest = 0;    // one expert of the largest layer
 };
@@ -63,6 +64,8 @@ struct Budget {
     size_t ahead = 0;      // that memory: kAheadBuffers places, or kAheadPlaces (`apart`)
     size_t segments = 0;   // the K/V pool's segments out of the room (with_segments)
     bool fits = true;      // the card takes the rest of the plan and the read ahead; with no expert beside them the room is 0
+    std::vector<uint8_t> away{};              // Tier::away
+    size_t read_routed = 0, read_other = 0;   // what a token reads on it: of the routed experts, of all else
   };
   uint32_t experts = 0;          // a layer's
   std::vector<uint8_t> first;    // [layer]: 1 = held whole first (Room::whole)
@@ -71,10 +74,9 @@ struct Budget {
   // the further ones push no more than one in a hundred of a layer's experts off the card. Said before add().
   bool apart = false;
   std::vector<Card> cards;
-  size_t read_routed = 0, read_other = 0;   // what a token reads on a card: of the routed experts, of all else
   uint32_t layers() const { return uint32_t(first.size()); }
   // A card of `capacity` bytes whose plan takes `other` without them; `each`, `whole` and `largest` as in Room.
-  void add(size_t capacity, size_t other, size_t each, size_t whole, size_t largest);
+  Card& add(size_t capacity, size_t other, size_t each, size_t whole, size_t largest);
 };
 // Whether every card holds every expert.
 bool all_held(const Budget& b);

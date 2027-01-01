@@ -21,7 +21,7 @@ PromptCopy::PromptCopy(Conductor& conductor, std::span<l0::Context* const> ctx,
     c.units = &shares[r]->prompt_units({&c.compute, &c.copy});
     lists_->bind(r, &c.compute, &c.copy);
   }
-  const mqb::prefill::PromptUnits::Crossings x = cards_[0]->units->crossings();
+  const mqb::prefill::PromptUnits::Crossings x = c_.cards() == 1 ? mqb::prefill::PromptUnits::Crossings{} : cards_[0]->units->crossings();
   const fiber::UbersMeerFiber::Shape s{c_.cards(), std::max(shape.lanes, 1u), x.points, x.groups, shape.joined};
   exchange_ = std::make_unique<fiber::UbersMeerFiber::Exchange>(
       s, *lists_, [this](uint32_t card, uint32_t lane, uint32_t buffer) { return cards_[card]->units->buffer(lane, buffer); });

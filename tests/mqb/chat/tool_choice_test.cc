@@ -5,8 +5,9 @@
 //   2. a banned id is never drawn, greedy or sampled, and the candidate rows are not used while one is banned;
 //   3. tool_choice as both APIs send it, and the refusals;
 //   4. the server over a made-up model, one request and two at once, with drafts and without: the forced ids land right
-//      after the reasoning's end (or first, with thinking off), the reply holds the forced call; with none the call
-//      opener is never drawn, wherever it would stand in a run;
+//      after the reasoning's end (or first, with thinking off), the reply holds the forced call; with none, and in a
+//      request of either API that offers no tools, the call opener is never drawn, wherever it would stand in a run, and a
+//      greedy request reads no other row for it; a client whose own text shows the opener gets it;
 //   5. a call the thinking ends in, never closed: a call with auto, reasoning with none.
 #include <algorithm>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include "mqb/chat/dialects/qwen_xml.h"
 #include "mqb/chat/format.h"
 #include "mqb/chat/opener.h"
+#include "mqb/scheduler/row_sampler.h"
 #include "mqb/speculation/spec_accept.h"
 #include "server/anthropic.h"
 #include "server/engine_slots.h"
@@ -144,17 +146,22 @@ void banned_never_drawn() {
   row[3] = 5.0f;
   const std::vector<uint32_t> ban{7};
   server::Sampling greedy;
-  greedy.ban(ban);
-  CHECK(!greedy.greedy);
-  CHECK_EQ(greedy.top_k, 1u);
-  CHECK(!mqb::speculation::top_rows_exact(greedy, 64));
-  const mqb::speculation::FilteredProbs g = mqb::speculation::filter_probs(row.data(), uint32_t(row.size()), greedy);
-  CHECK(g.ids == std::vector<uint32_t>{3});
+  greedy.ban(ban, /*asked=*/false);
+  CHECK(greedy.greedy);   // it takes the cards' best ids, and only a refused one's row is drawn from
+  mqb::scheduler::RowSampler held(greedy, uint32_t(row.size()));
+  CHECK(held.by_best() && held.takes(3) && !held.takes(7) && !held.keeps_rows());
+  CHECK_EQ(held.temperature(), 0.f);
+  held.at(5, std::nullopt);
+  CHECK_EQ(held.draw_whole(row), 3u);
+  server::Sampling none;
+  none.ban(ban, /*asked=*/true);
+  CHECK(mqb::scheduler::RowSampler(none, uint32_t(row.size())).keeps_rows());
   server::Sampling sampled;
   sampled.greedy = false;
   sampled.top_k = 0;
   sampled.top_p = 1.0f;
-  sampled.ban(ban);
+  sampled.ban(ban, /*asked=*/true);
+  CHECK(!mqb::scheduler::RowSampler(sampled, uint32_t(row.size())).by_best());
   CHECK(!sampled.greedy);
   CHECK_EQ(sampled.top_k, 0u);
   const mqb::speculation::FilteredProbs s = mqb::speculation::filter_probs(row.data(), uint32_t(row.size()), sampled);
@@ -391,17 +398,74 @@ void banned_in_the_answer(uint32_t places, uint32_t mtp) {
     std::vector<uint32_t> script = f.tok.encode("Plan it. </think> a b c d e f g h i j");
     script[at] = f.tok.id_of("<tool_call>");
     std::vector<uint32_t> want = script;
-    want[at] = f.engine.masked_alt = f.tok.id_of("instead");
+    want[at] = f.engine.masked_alt = f.other.masked_alt = f.tok.id_of("instead");
     f.engine.script = f.other.script = script;   // the second request may take the other place
     const json reply = f.post("/v1/chat/completions", chat_body("none"));
     CHECK(reply.at("choices")[0].at("token_ids").get<std::vector<uint32_t>>() == want);
     CHECK(!reply.at("choices")[0].at("message").contains("tool_calls"));
     if (mtp) CHECK(f.engine.drafts > 1);
+    CHECK_EQ(f.engine.offers + f.other.offers, size_t(1));   // greedy: the refused id's row is the one that is read
+    // no tools offered, greedy and sampled, also behind a call in the history
+    json past = kHi;
+    past.push_back({{"role", "assistant"}, {"content", "one moment"},
+                    {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                                                 {"function", {{"name", "get_time"}, {"arguments", "{}"}}}}})}});
+    past.push_back({{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "noon"}});
+    for (const json& messages : {kHi, past})
+      for (const double temperature : {0.0, 1.0}) {
+        const json plain = f.post("/v1/chat/completions", {{"messages", messages}, {"temperature", temperature}, {"seed", 7},
+                                                           {"max_tokens", 200}, {"return_token_ids", true}});
+        CHECK(plain.at("choices")[0].at("token_ids").get<std::vector<uint32_t>>() == want);
+        CHECK_EQ(plain.at("choices")[0].at("finish_reason"), json("stop"));
+      }
+    const json message = f.post("/v1/messages", {{"max_tokens", 200}, {"messages", kHi}});
+    CHECK(!message.dump().contains("<tool_call>"));
+    if (at > 2) CHECK(message.dump().contains("instead"));   // in the answer
     const json own = f.post("/v1/chat/completions", chat_body("auto"));
     CHECK(own.at("choices")[0].at("token_ids").get<std::vector<uint32_t>>() == script);
   }
-  std::printf("none (%u places%s): <tool_call> at 9 positions gives way to the row's second best id\n", places,
+  std::printf("none and no tools (%u places%s): <tool_call> at 9 positions gives way to the row's second best id\n", places,
               mtp ? ", with drafts" : "");
+}
+
+// A client that writes the tools and the calls' format into its own text and offers none reads the calls out of the content: the
+// marker stands then, but for none. Calls the history holds as such, and an assistant's text, do not allow it.
+void shown_by_the_client() {
+  const json how = "Write a call as <tool_call> {\"name\": ...} </tool_call>";
+  const auto user = [](json content) { return json{{"role", "user"}, {"content", std::move(content)}}; };
+  const json call = {{"role", "assistant"}, {"content", "one moment"},
+                     {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                                                  {"function", {{"name", "get_time"}, {"arguments", "{}"}}}}})}};
+  struct Case {
+    json messages;
+    json extra;
+    bool stands;
+  };
+  const std::vector<Case> cases{
+      {json::array({{{"role", "system"}, {"content", how}}, user("hi")}), json::object(), true},
+      {json::array({user(how)}), json::object(), true},
+      {json::array({user("hi"), call, {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", how}}}), json::object(), true},
+      {json::array({{{"role", "system"}, {"content", how}}, user("hi")}), {{"tool_choice", "none"}}, false},
+      {json::array({user("hi"), call, {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "noon"}}}), json::object(), false},
+      {json::array({user("hi"), {{"role", "assistant"}, {"content", how}}, user("go on")}), json::object(), false},
+      {kHi, json::object(), false}};
+  const auto answer = [](Fixture<MockTok>& f, const std::string& path, const json& body) {
+    f.engine.script = f.tok.encode("Plan it. </think> a <tool_call> b");
+    f.engine.masked_alt = f.tok.id_of("instead");
+    return f.post(path, body).dump().contains("<tool_call>");
+  };
+  for (const Case& c : cases) {
+    Fixture<MockTok> f;
+    json body = {{"messages", c.messages}, {"max_tokens", 200}};
+    body.update(c.extra);
+    CHECK_EQ(answer(f, "/v1/chat/completions", body), c.stands);
+  }
+  for (const bool shown : {true, false}) {
+    Fixture<MockTok> f;
+    json body = {{"messages", kHi}, {"max_tokens", 200}, {"system", shown ? how : json("Be brief.")}};
+    CHECK_EQ(answer(f, "/v1/messages", body), shown);
+  }
+  std::printf("no tools offered: the marker stands where the client's own text shows it\n");
 }
 
 // The same prompt twice, its first id banned: the second answer starts from the prompt's stored head, which is drawn
@@ -429,6 +493,7 @@ int main() {
   banned_never_drawn();
   parsing();
   messages();
+  shown_by_the_client();
   for (const uint32_t mtp : {0u, 3u}) {
     for (const uint32_t places : {1u, 2u}) {
       forced(places, mtp);

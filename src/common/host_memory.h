@@ -14,6 +14,7 @@
 #include <fstream>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 
@@ -147,6 +148,11 @@ inline std::string host_memory_advice(const HostMemory& m = host_memory()) {
   return "when the machine runs short of memory, the driver stops a card while it moves the server's host buffers to swap "
          "and back (" + free + "): give the server a smaller --prefix-cache-gb, or stop other programs beside it";
 }
+
+// A call that came late while the machine swapped: the requests in it lost their state to the shortage of host memory.
+struct HostShort : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 
 // What to change where a step or a prompt chunk came too late and cost a request its state (`error`: the call's): the
 // drive of the n-gram table, else the memory whose shortage stops a card.

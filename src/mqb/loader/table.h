@@ -21,11 +21,13 @@
 
 namespace mqb::loader {
 
-// By a group's number and an item's: 1 where the item lies on the card.
+// Where the items of a group lie, by its number: how many of the cards share it, this one's place among them, and, of a
+// line with an `aside`, 1 where an item lies on the card (empty: they all do).
 struct Residence {
-  std::span<const uint8_t> on_card;
+  std::span<const uint8_t> on_card{};
   uint32_t items = 0;
-  bool here(uint32_t number, uint32_t item) const { return on_card[size_t(number) * items + item] != 0; }
+  std::vector<Share> shares{};   // [number], for the lines that say so (Line::experts); no card: the group is not on this one
+  bool here(uint32_t number, uint32_t item) const { return on_card.empty() || on_card[size_t(number) * items + item] != 0; }
 };
 
 // A line of one card: what fills one part of one slot.
@@ -76,7 +78,8 @@ class Table {
     for (const Line<G, D>& l : lines) {
       if (l.when && !l.when(d)) continue;
       Ask a{.slot = &(group.*l.to), .behind = l.behind, .from = l.from, .ways = l.ways, .split = l.split, .fuse = l.fuse,
-            .place = l.place, .align = l.align, .number = number, .residence = l.aside ? residence : nullptr};
+            .place = l.place, .align = l.align, .number = number, .residence = l.aside ? residence : nullptr,
+            .share = l.experts && residence ? residence->shares.at(number) : share_};
       if (l.aside) a.aside = &(group.*l.aside);
       if (l.of) a.of = &(group.*l.of);
       if (l.dims) a.dims = l.dims(d);
@@ -130,6 +133,7 @@ class Table {
     Place place{};
     uint32_t align = 4, number = 0;
     const Residence* residence = nullptr;
+    Share share{};
     Dims dims{};
     std::optional<Cut> cut{};
     size_t made_bytes = 0;

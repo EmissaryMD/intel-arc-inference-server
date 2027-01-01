@@ -106,12 +106,6 @@ size_t q4_shared_down_bytes(const model::Qwen4ExpDesc& d);
 inline size_t q4_expert_bytes(const model::Qwen4ExpDesc& d, uint32_t layer) {
   return q4_gate_up_block_bytes(d, layer) + q4_down_block_bytes(d, layer);
 }
-// The largest expert of any layer (int4's unless every layer is int3) and every layer's experts summed.
-inline size_t q4_expert_bytes_max(const model::Qwen4ExpDesc& d) {
-  size_t m = 0;
-  for (uint32_t l = 0; l < d.layers; ++l) m = q4_expert_bytes(d, l) > m ? q4_expert_bytes(d, l) : m;
-  return m;
-}
 
 // --- a hyper-connection block (one gated residual, or the final mixer: no inject rows) ----------------------
 inline constexpr uint32_t kQ4HcGroup = 32;   // the int8 form's k a scale
@@ -243,26 +237,22 @@ inline size_t q4_mtp_bytes(const model::Qwen4ExpDesc& d) {
   return q4_mtp_layer_bytes(d).total() + q4_mtp_fc_offsets(d).total + q4_final_mixer_bytes(d);
 }
 
-// A device's weights under a placement (the RoPE table excluded): its layers, the final mixer, lm_head and (mtp)
-// the MTP head on the last device. The embedding is host memory (one 5 KB row a token, a prompt chunk's rows).
+// The layers' experts on card `rank` of `cards`, which mqb::experts::lies says: the routed ones (mqb::experts::held_bytes) and
+// the shared one of each layer it has a part of. `one`: the model.
+size_t q4_expert_weights(const model::Qwen4ExpDesc& one, uint32_t rank, uint32_t cards);
+// A device's weights under a placement, the RoPE table and the layers' experts (q4_expert_weights) apart: its layers, the final mixer, lm_head and (mtp) the MTP head on the last device. The embedding is host memory (one 5 KB row a token, a prompt chunk's rows).
 inline size_t q4_device_weight_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                                      bool int8_head, bool mtp) {
   size_t b = 0;
-  for (uint32_t l = 0; l < p.layers; ++l) b += q4_layer_bytes(d, l).total();
+  for (uint32_t l = 0; l < p.layers; ++l) {
+    const Q4LayerBytes x = q4_layer_bytes(d, l);
+    b += x.total() - x.experts() - x.shared();
+  }
   if (dev + 1 == p.devices) {
     b += q4_final_mixer_bytes(d) + q4_lm_head_bytes(d, int8_head);
     if (mtp) b += q4_mtp_bytes(d);
   }
   return b;
-}
-// What ONE decode token reads of layer `layer` (derived; rows): both HCs, the mixer's
-// projections and small block, the router, top_k routed experts' blocks, the shared expert, and on the PLE
-// layer its key||value projection and norms (the 16 table rows are host reads, not counted here).
-inline size_t q4_layer_read_per_token(const model::Qwen4ExpDesc& d, uint32_t layer) {
-  const Q4LayerBytes b = q4_layer_bytes(d, layer);
-  return b.hc_attn + b.hc_mlp + b.gdn_qkvz + b.gdn_ab + b.gdn_out + b.gdn_small + b.qsa_qkvg + b.qsa_idx + b.qsa_o +
-         b.qsa_small + b.router + size_t(d.top_k) * q4_expert_bytes(d, layer) + b.shared() +
-         b.mlp_gate_up + b.mlp_down + b.ple;
 }
 
 }  // namespace model::qwen4

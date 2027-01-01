@@ -45,12 +45,15 @@ inline constexpr bool gdn_defer_built(unsigned gdn_layers, unsigned gdn_k, unsig
 // columns' grid passes one wave of the 256-register file (two 256-lane work-groups an Xe core), else 64. One card's 48
 // heads at 64 columns are 96 work-groups, 1.5 waves; at 128 columns they are 48, one wave. A tp
 // card's 24 heads at 64 columns are 48 work-groups already.
-inline constexpr unsigned gdn_defer_cols(unsigned gdn_v) { return gdn_v * 2 > 2 * kBuiltXeCores ? 128 : 64; }
-static_assert(gdn_defer_cols(48) == 128 && gdn_defer_cols(24) == 64, "src/kernels/CMakeLists.txt's GDN_COLS");
+// The builds whose request keeps one layer's pending rows to a parity (`gdn_layers` 1) run 64 at every head count.
+inline constexpr unsigned gdn_defer_cols(unsigned gdn_v, unsigned gdn_layers = 48) {
+  return gdn_layers != 1 && gdn_v * 2 > 2 * kBuiltXeCores ? 128 : 64;
+}
+static_assert(gdn_defer_cols(48) == 128 && gdn_defer_cols(24) == 64 && gdn_defer_cols(48, 1) == 64, "src/kernels/CMakeLists.txt's GDN_COLS");
 inline std::string gdn_step_defer_variant(unsigned M, unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                           unsigned gdn_v = kRefGdnVHeads) {
-  return "delta_step_defer_M" + std::to_string(M) + (gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers)) +
-         gdn_suffix(gdn_k, gdn_v);
+  const std::string layers = gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers), heads = gdn_suffix(gdn_k, gdn_v);
+  return "delta_step_defer_M" + std::to_string(M) + (gdn_layers == 1 ? heads + layers : layers + heads);
 }
 
 // the 16-row DEFERRED build over a draft tree (delta/step.cl, TREE): its arguments are the DEFERRED build's eight, then
@@ -160,7 +163,7 @@ inline std::string tp_gdn_variant(const ShapeSet& sh = kFlashNext) {
 // MTP under tp: the verify's GDN step at the card's heads - DEFERRED build, layer-major as
 // gdn_defer_variant (one layer's pending rows at 8 / 24 heads a parity): delta_step_defer_M<M>_GK8V24_G1
 inline std::string tp_gdn_defer_variant(unsigned M, const ShapeSet& sh = kFlashNext) {
-  return "delta_step_defer_M" + std::to_string(M) + gdn_suffix(sh.gdn_k_heads / 2, sh.gdn_v_heads / 2) + "_G1";
+  return gdn_step_defer_variant(M, 1, sh.gdn_k_heads / 2, sh.gdn_v_heads / 2);
 }
 static_assert(gdn_pend_layer_bytes(8, 24) == 536576, "src/kernels/CMakeLists.txt's tp PEND_PAR");
 
@@ -187,7 +190,7 @@ inline std::string tp_pf_gdn_scan_variant(const ShapeSet& sh = kFlashNext) {
 // The DEFERRED builds' column work-groups a head: GDN_COLS 64 (src/kernels/CMakeLists.txt), a work-item a state column
 inline constexpr unsigned kGdnDeferChunks = kGdnHd / 64;
 inline std::string gdn_defer_variant(unsigned M, const ShapeSet& sh = kFlashNext) {   // + _GK<k>V<v> off 16 / 48, as tp's
-  return "delta_step_defer_M" + std::to_string(M) + gdn_suffix(sh.gdn_k_heads, sh.gdn_v_heads) + "_G1";
+  return gdn_step_defer_variant(M, 1, sh.gdn_k_heads, sh.gdn_v_heads);
 }
 
 // The list over several requests' verifies: every request's DEFERRED step in one launch (_RUNS4 / _RUNS8, grid z a request, each
@@ -197,13 +200,16 @@ inline std::string gdn_defer_variant(unsigned M, const ShapeSet& sh = kFlashNext
 // 17.8, Flash-Next 43.4 / 40.5), else 64 (8 + 4 + 4 rows 35.6 / 36.9, 21.7 / 23.3, 48.8 / 50.6; 4-row runs level or
 // slower at 128).
 inline constexpr unsigned gdn_runs_cols(unsigned M, unsigned runs) { return M == 8 && runs == 2 ? 128 : 64; }   // kDfRows
+inline std::string gdn_step_defer_runs_variant(unsigned M, unsigned runs, unsigned gdn_layers, unsigned gdn_k, unsigned gdn_v) {
+  return runs_variant(gdn_step_defer_variant(M, gdn_layers, gdn_k, gdn_v), runs) + (gdn_runs_cols(M, runs) == 128 ? "_C128" : "");
+}
 inline std::string gdn_defer_runs_variant(unsigned M, unsigned runs, const ShapeSet& sh = kFlashNext) {
-  return runs_variant(gdn_defer_variant(M, sh), runs) + (gdn_runs_cols(M, runs) == 128 ? "_C128" : "");
+  return gdn_step_defer_runs_variant(M, runs, 1, sh.gdn_k_heads, sh.gdn_v_heads);
 }
 
 // the tp card's list over several requests' verifies (the drafter's runs): their DEFERRED steps in one launch
 inline std::string tp_gdn_defer_runs_variant(unsigned M, unsigned runs, const ShapeSet& sh = kFlashNext) {
-  return runs_variant(tp_gdn_defer_variant(M, sh), runs) + (gdn_runs_cols(M, runs) == 128 ? "_C128" : "");
+  return gdn_step_defer_runs_variant(M, runs, 1, sh.gdn_k_heads / 2, sh.gdn_v_heads / 2);
 }
 static_assert(gdn_pend_layer_bytes(16, 48) == 1073152, "src/kernels/CMakeLists.txt's PEND_PAR (_G1)");
 

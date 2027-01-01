@@ -6,6 +6,7 @@
 // its own part where the box keeps one, and one record of its first failure for all boxes. A card's engine takes
 // its ends of a box while it records a list and binds them to its kernels; the kernels' layout inside a landing is
 // the model's (mqb/fiber/tp_protocol.h, kernels/cards/mail.h). One card has no landing and nothing crosses.
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -39,6 +40,8 @@ class UbersMeerFiber::Mailbox {
       c.mem = std::make_unique<l0::Mem>(*cards[r], l0::MemKind::Device, bytes, kLandingAlign);
       c.state = std::make_unique<l0::Mem>(*cards[r], l0::MemKind::Device, kStateBytes);
       c.state_host = std::make_unique<l0::Mem>(*cards[r], l0::MemKind::Host, kStateBytes);
+      c.copies = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(*cards[r]));
+      if (words()) c.look = std::make_unique<l0::Mem>(*cards[r], l0::MemKind::Host, kLookBytes);
       // the card's memory in box order: the landings (one a sending card, rank order), the two counters, the own part
       size_t at = 0;
       auto* base = c.mem->as<uint8_t>();
@@ -105,6 +108,13 @@ class UbersMeerFiber::Mailbox {
     const Card& c = cards_.at(card);
     list.copy(c.state_host->ptr(), c.state->ptr(), kStateBytes);
   }
+  // ... or now, for lists that have ended without one: started on every card, then waited for.
+  void read_failures() {
+    for (uint32_t r = 0; r < cards_.size(); ++r)
+      if (cards_[r].copies) report(*cards_[r].copies, r);
+    for (Card& c : cards_)
+      if (c.copies) c.copies->host_synchronize();
+  }
   // After the lists have ended: a card's first failure, from the words its last list reported.
   struct Failure {
     uint32_t card = 0, status = 0, flag = 0, stamp = 0, want = 0, chunk = 0, failed = 0, late = 0;
@@ -130,10 +140,30 @@ class UbersMeerFiber::Mailbox {
       std::memset(c.state_host->ptr(), 0, kStateBytes);
     }
   }
+  // Whether a box holds nothing between two calls, and with every card idle the words that lie in such boxes: 0, or the
+  // next call reads old ones.
+  bool words() const { return n_ > 1 && std::ranges::any_of(boxes_, &Box::words); }
+  uint64_t left() {
+    uint64_t n = 0;
+    for (Card& c : cards_)
+      for (uint32_t b = 0; c.look && b < boxes_.size(); ++b) {
+        if (!boxes_[b].words) continue;
+        for (void* const in : c.boxes[b].in)
+          for (size_t at = 0; at < boxes_[b].landing_bytes; at += kLookBytes) {
+            const size_t bytes = std::min(kLookBytes, boxes_[b].landing_bytes - at);
+            c.copies->copy(c.look->ptr(), static_cast<uint8_t*>(in) + at, bytes);
+            c.copies->host_synchronize();
+            const auto* w = c.look->as<uint32_t>();
+            n += uint64_t(bytes / 4) - uint64_t(std::count(w, w + bytes / 4, 0u));
+          }
+      }
+    return n;
+  }
   // A test's: every wait polls this many rounds (0: the kernels' table).
   void set_rounds(uint32_t limit) { limit_ = limit; }
 
   static constexpr size_t kStateBytes = size_t(fiber::tp::kStateWords) * 4;
+  static constexpr size_t kLookBytes = size_t(1) << 20;   // left() reads so much at a time
 
  private:
   struct Slice {   // a card's part of one box
@@ -144,7 +174,9 @@ class UbersMeerFiber::Mailbox {
   };
   struct Card {
     std::unique_ptr<l0::CmdList> imm;   // synchronous: the fills of zero()
-    std::unique_ptr<l0::Mem> mem, state, state_host;
+    // reads while a list may stand at a gate on the compute engine, and where left()'s bytes go (null: no box of words)
+    std::unique_ptr<l0::CmdList> copies;
+    std::unique_ptr<l0::Mem> mem, state, state_host, look;
     std::vector<Slice> boxes;
   };
   std::vector<Box> boxes_;

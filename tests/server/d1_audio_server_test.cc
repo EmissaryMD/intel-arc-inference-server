@@ -191,10 +191,10 @@ int main(int argc, char** argv) {
     return 77;
   }
   const std::string tests = argv[3];
-  const std::string wav = file(tests + "/runtime/d1_tone_3.2s.wav"), wav10 = file(tests + "/runtime/d1_tone_10.03s.wav"),
-                    stereo = file(tests + "/runtime/d1_tone_0.5s_44100_stereo.wav"),
-                    mp3 = file(tests + "/audio/fixtures/tone_44k_stereo.mp3"),
-                    flac = file(tests + "/audio/fixtures/tone_16k.flac");
+  const std::string wav = file(tests + "/model/d1/d1_tone_3.2s.wav"), wav10 = file(tests + "/model/d1/d1_tone_10.03s.wav"),
+                    stereo = file(tests + "/model/d1/d1_tone_0.5s_44100_stereo.wav"),
+                    mp3 = file(tests + "/mqb/media_tower/audio/fixtures/tone_44k_stereo.mp3"),
+                    flac = file(tests + "/mqb/media_tower/audio/fixtures/tone_16k.flac");
   const mqb::media_tower::audio::Clip clip = mqb::media_tower::audio::decode({reinterpret_cast<const uint8_t*>(wav.data()), wav.size()}, mqb::media_tower::audio::Format::Wav, 600);
   CHECK(clip.rate == 16000 && clip.channels == 1);
   const uint32_t rows = uint32_t(mqb::media_tower::audio::rows(*model::kD1.media.audio, clip.samples.size()));

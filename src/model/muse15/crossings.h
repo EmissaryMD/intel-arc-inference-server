@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <span>
 
+#include "mqb/blocks/prompt_product.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 
 namespace model::muse::cross {
@@ -33,7 +34,7 @@ struct Crossings {
   uint32_t hidden = 0;
   uint32_t layers = 0;
   uint32_t lane_rows = 0;   // the rows a lane's buffers hold
-  bool act_int8 = false;    // the pass reads int8 activations
+  mqb::blocks::PromptForms forms{};   // of the activations the products read
   bool sums_int8 = false;   // the partial sums cross packed
 
   uint32_t units() const { return 2 * layers + 1; }
@@ -46,13 +47,17 @@ struct Crossings {
   // form, their group sums in whole 128-row tiles. Until its own post-add a card holds the unit before's activations
   // there.
   S::Crossing finished(uint32_t u, const S& rows) const {
+    using mqb::blocks::Operand;
     S::Crossing c{u, kFinished, rows.plan(S::Kind::Finished), {}, S::Dst::Busy};
-    if (act_int8 && u + 1 < units()) {
-      c.pieces = {{kXqI8, kXqI8, 0, 0, hidden, 0, 0, 1},
-                  {kXs, kXs, 0, 0, 4, 0, 0, 1},
-                  {kXsum, kXsum, 0, 0, size_t(hidden / 256) * 4, 0, 0, 128}};
-    } else {
-      c.pieces = {{kXq, kXq, 0, 0, size_t(hidden) * 2, 0, 0, 1}};
+    // the last unit's rows are the heads', bf16
+    const Operand::Form form = u + 1 == units() ? Operand::Form::Bf16
+                                                : forms.rows_of(ProductKind::Linears, mqb::blocks::Matrix::Form::Packed4, rows.rows());
+    for (const Operand::Crosses& x : Operand::crosses(form, hidden)) {
+      const Buffer from = x.place == Operand::Place::Bf16     ? kXq
+                          : x.place == Operand::Place::Values ? kXqI8
+                          : x.place == Operand::Place::Scales ? kXs
+                                                              : kXsum;
+      c.pieces.push_back({from, from, 0, 0, x.row_bytes, 0, 0, x.tile});
     }
     return c;
   }

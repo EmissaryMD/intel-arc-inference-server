@@ -32,23 +32,18 @@ namespace model::d1 {
 using mqb::prefill::arg_val;
 using mqb::prefill::GemmBatch;
 using mqb::prefill::PtrArg;
+using mqb::blocks::Endings;
+using mqb::blocks::Operand;
 
 namespace {
 uint32_t pad256(uint32_t n) { return (n + 255) / 256 * 256; }
-// W8A8 split-K's int32 slices: at most a 128 x 256 tile a core
-constexpr size_t kSplitKBytes = size_t(kernels::kBuiltXeCores) * 128 * 256 * 4;
 // The rows one launch of the head takes: a request that asks more has further launches.
 constexpr uint32_t kHeadRows = 256;
 }  // namespace
 
-// A layer linear as its launches read it: bf16 [K][ld] (ld = pad256(N)), or the int8 pass's VNNI-4 [Kq / 4][ld] u32 (ld = Np,
-// a multiple of 1024) with its column scales.
-struct Card::Lin {
-  uint32_t K = 0, N = 0, ld = 0;
-  const void *w = nullptr, *ws = nullptr;
-};
+// The layer linears as their launches read them, whole tiles of 256 columns.
 struct Card::Layer {
-  Lin mix_in, mix_out, w13, w2;
+  mqb::blocks::Matrix mix_in, mix_out, w13, w2;
 };
 
 // The logits of a run's head rows as they come off the card, and as they are handed back.
@@ -82,10 +77,10 @@ std::vector<uint32_t> set_spans(std::span<const int32_t> sets, uint32_t rows) {
   return span;
 }
 
-Card::Card(l0::Context& ctx, const std::string& snapshot, bool int8_pass, uint32_t rows)
+Card::Card(l0::Context& ctx, const std::string& snapshot, mqb::prefill::Pass pass, uint32_t rows)
     : ctx_(ctx),
       d_(model::lfm3_desc(mqb::loader::read_json(mqb::loader::resolve_snapshot(snapshot) + "config.json"))),
-      w8a8_(int8_pass),
+      forms_(mqb::blocks::PromptForms::of(kD1, 1, pass)),
       rows_(pad256(rows)),
       kc_(ctx) {
   static_assert(kRunRows == kernels::window_text::kRows);
@@ -94,7 +89,8 @@ Card::Card(l0::Context& ctx, const std::string& snapshot, bool int8_pass, uint32
     throw std::runtime_error("d1: the kernels are built for d1-Omni-2B's widths");
   const uint32_t H = d_.hidden, I = d_.inter;
   const std::string dir = mqb::loader::resolve_snapshot(snapshot);
-  const Sizes sizes{.d = d_, .int8 = w8a8_};
+  const bool int8 = forms_.int8(ProductKind::Linears);   // the linears lie in our export
+  const Sizes sizes{.d = d_, .int8 = int8};
   const auto fill = [&](mqb::loader::Table table, const char* name) {
     mqb::loader::Table* const tables[] = {&table};
     l0::Context* const cards[] = {&ctx_};
@@ -102,14 +98,16 @@ Card::Card(l0::Context& ctx, const std::string& snapshot, bool int8_pass, uint32
     weight_bytes_ += table.bytes(mqb::loader::Place::Card);
   };
   fill(table_of(w_, sizes, mqb::loader::Checkpoint::open(dir)), "d1");
-  if (w8a8_) {
+  if (int8) {
     const std::string folder = mqb::loader::resolve_snapshot(int8_source(d_).export_repo, kInt8File);
     check_int8_export(folder + kInt8File, d_);
     fill(int8_table_of(w_, sizes, mqb::loader::Checkpoint::open(folder)), "d1's int8 linears");
   }
   const auto lin = [&](const mqb::loader::Slot& s, uint32_t K, uint32_t N) {
-    if (!w8a8_) return Lin{.K = K, .N = N, .ld = pad256(N), .w = s.ptr()};
-    return Lin{.K = K, .N = N, .ld = up1024(N), .w = s.ptr(), .ws = s.as<uint8_t>() + size_t(up1024(K)) * up1024(N)};
+    using mqb::blocks::Matrix;
+    if (!int8) return Matrix{.form = Matrix::Form::Dense, .K = K, .N = pad256(N), .data = s.ptr()};
+    return Matrix{.form = Matrix::Form::Words, .K = K, .N = pad256(N), .data = s.ptr(),
+                  .scales = s.as<uint8_t>() + size_t(up1024(K)) * up1024(N), .of = up1024(N), .hadamard = mqb::blocks::kRotation};
   };
   for (uint32_t l = 0; l < d_.layers; ++l) {
     const Linears& s = w_.layers[l].linears;
@@ -120,60 +118,41 @@ Card::Card(l0::Context& ctx, const std::string& snapshot, bool int8_pass, uint32
   ctrl_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
   std::memset(ctrl_->ptr(), 0, ctrl_->size());
 
-  b_ = mqb::blocks::allocate(ctx_, rows_of(d_, w8a8_, rows_));
+  b_ = mqb::blocks::allocate(ctx_, rows_of(d_, forms_, rows_));
 }
 
 Card::~Card() = default;
 
-// R_K's signs for a K rotated and rounded up to 1024.
-const void* Card::signs(uint32_t Kq) const { return (Kq == up1024(d_.hidden) ? w_.signs_hidden : w_.signs_inter).ptr(); }
-
-// out = x W: bf16 x [C][K] -> fp32 [C][w.ld] (`gated`: gate||up, bf16 [C][N / 2] behind its SiLU). W8A8: x null when
-// the norm or the conv before wrote the rows rotated and quantised (b_.xq, b_.xs); b16: out bf16 [C][N]
-// (linear_prompt_int8_B16's store, rne of the fp32 sums: the words its readers round them to).
-void Card::linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool gated, bool b16) {
-  const uint32_t Mp = pad256(C), Kq = up1024(w.K);
-  const mqb::blocks::Sums sums = gated || b16 ? mqb::blocks::Sums::Bf16 : mqb::blocks::Sums::F32;
-  const auto kernel = mqb::prefill::block_kernels(kc_);
-  const auto launch = mqb::prefill::block_launches(*cx_);
-  if (!w8a8_) {
-    // linear_prompt_bf16_short up to C x ld = 2^20 outputs, linear_prompt_bf16 past it: over the whole N with no dequant linear_prompt_bf16 wins far
-    // below kPfSmallMaxRows (lfm3_kernels_test --bench-linears, card 0, us small / linear_prompt_bf16: gate||up 125 / 139 at 64
-    // rows, 246 / 140 at 128, 1706 / 484 at 1024; conv in_proj 41 / 70 at 128, 82 / 65 at 200; out_proj and down
-    // (ld 2048) small to 512 rows, 34 / 62 and 134 / 220, linear_prompt_bf16 from 768, 115 / 58 and 506 / 207;
-    // q||k||v||gate alone turns at 200, 73 / 52, and keeps the small tile to 315 rows). Bitwise the same either way.
-    const uint32_t small_max = std::min(mqb::prefill::kPfSmallMaxRows, (1u << 20) / w.ld);
-    mqb::blocks::DenseProduct product{.K = w.K, .out = sums, .small_most = small_max};
-    if (gated) product.gate = mqb::prefill::silu_gate(*cx_, kc_, C, small_max);
-    return product.record(kernel, launch, C, Mp, x->ptr(), w.w, w.ld, out.ptr(), gated ? w.N / 2 : w.ld);
-  }
-  // the columns computed: N rounded to the GEMM's 256 (q||k||v||gate: 3328 of the file's 4096)
-  const uint32_t N = pad256(w.N), ldc = gated ? w.N / 2 : N;
-  if (x)
-    cx_->launch(kc_(kernels::linear::quant_fma_variant(w.K), "linear_prompt_int8_quant"), Mp, 1, 1,
-               {PtrArg(x->ptr()), PtrArg(signs(Kq)), PtrArg(b_.xq->ptr()), PtrArg(b_.xs->ptr()), arg_val(w.K)});
-  // in_proj, q||k||v||gate and gate||up (more than 8 column blocks): 128-row work-groups in groups of 8 row blocks,
-  // so a wave reads a weight column block once for 8 row blocks; out / o_proj and w2 (8) by the table
-  mqb::blocks::Int8Product product{.K = Kq, .N = N, .out = sums, .row_groups = N / kernels::linear::kPfGemmI8WgN > 8};
-  const uint32_t wgm = product.tile(Mp);
-  // w2 at 256 rows (K 8192, 16 work-groups on 32 cores): K split over the cores in int32 slices, their sum scaled by
-  // linear_prompt_int8_skred - the same bytes, faster
-  const uint32_t wgs = Mp / wgm * (N / kernels::linear::kPfGemmI8WgN);
-  if (wgm == 128 && Kq >= 8192 && wgs < kernels::kBuiltXeCores) {
-    const uint32_t splits = kernels::kBuiltXeCores / wgs;
-    cx_->launch(kc_("linear_prompt_int8_M128_SK", "linear_prompt_int8"), Mp / wgm, N / kernels::linear::kPfGemmI8WgN, splits,
-               {PtrArg(b_.xq->ptr()), PtrArg(b_.xs->ptr()), PtrArg(w.w), PtrArg(w.ws), PtrArg(b_.sk->ptr()),
-                arg_val(Mp), arg_val(Kq), arg_val(N), arg_val(Kq / 2), arg_val(w.ld), arg_val(N)});
-    cx_->launch(kc_(b16 ? "linear_prompt_int8_skred_B16" : "linear_prompt_int8_skred", "linear_prompt_int8_skred"), N / 256, Mp, 1,
-               {PtrArg(b_.sk->ptr()), PtrArg(b_.xs->ptr()), PtrArg(w.ws), PtrArg(out.ptr()), arg_val(Mp),
-                arg_val(N), arg_val(ldc), arg_val(splits)});
-    return;
-  }
-  if (gated) product.gate = mqb::prefill::silu_gate(*cx_, kc_, C, 0);
-  product.record(kernel, launch, Mp, b_.xq->ptr(), b_.xs->ptr(), w.w, w.ld, w.ws, N, out.ptr(), ldc);
+mqb::blocks::PromptProduct Card::product(const mqb::blocks::Matrix& w, uint32_t C, const l0::Mem& x) const {
+  const auto at = [](const mqb::blocks::Buffer& m) { return m ? m->ptr() : nullptr; };
+  mqb::blocks::ProductFacts facts;
+  // linear_prompt_bf16_short up to C x ld = 2^20 outputs, linear_prompt_bf16 past it: over the whole N with no dequant linear_prompt_bf16 wins far
+  // below kPfSmallMaxRows (lfm3_kernels_test --bench-linears, card 0, us small / linear_prompt_bf16: gate||up 125 / 139 at 64
+  // rows, 246 / 140 at 128, 1706 / 484 at 1024; conv in_proj 41 / 70 at 128, 82 / 65 at 200; out_proj and down
+  // (ld 2048) small to 512 rows, 34 / 62 and 134 / 220, linear_prompt_bf16 from 768, 115 / 58 and 506 / 207;
+  // q||k||v||gate alone turns at 200, 73 / 52, and keeps the small tile to 315 rows). Bitwise the same either way.
+  facts.dense.small_most = std::min(mqb::prefill::kPfSmallMaxRows, (1u << 20) / w.N);
+  // over int8 rows the sums stored as bf16 for the conv, the attention prep and the sandwich: half the bytes written and read, the
+  // same words those readers make of fp32 sums
+  facts.turned = mqb::blocks::Sums::Bf16;
+  facts.quantiser = kernels::linear::quant_fma_variant(w.K);
+  facts.grouped = true;   // a wave reads a weight column block once for 8 row blocks
+  facts.split = at(b_.sk);   // w2 at 256 rows is 16 work-groups on 32 cores
+  // R_K's signs for the K turned
+  const mqb::loader::Slot& signs = up1024(w.K) == up1024(d_.hidden) ? w_.signs_hidden : w_.signs_inter;
+  return Product::of(forms_, ProductKind::Linears, w, C, {.bf16 = x.ptr(), .values = at(b_.xq), .scales = at(b_.xs), .signs = signs.ptr()}, facts);
 }
 
-RowsOf<size_t> rows_of(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows) {
+void Card::linear(Product p, uint32_t C, l0::Mem& out, bool gated) {
+  if (gated) p.gate = mqb::prefill::silu_gate(*cx_, kc_, C, p.without_table());
+  p.record(mqb::prefill::block_kernels(kc_), mqb::prefill::block_launches(*cx_), C, pad256(C), out.ptr());
+}
+
+RowsOf<size_t> rows_of(const model::Lfm3Desc& d, const mqb::blocks::PromptForms& forms, uint32_t rows) {
+  using mqb::blocks::Matrix, mqb::blocks::Operand;
+  const bool int8 = forms.int8(ProductKind::Linears);
+  // the widest linear's rows: w2's
+  const Operand::Bytes turned = Operand::bytes(forms.rows_of(ProductKind::Linears, Matrix::Form::Words), pad256(rows), d.inter);
   const size_t R = pad256(rows), H = d.hidden, V = pad256(d.vocab);
   return {.ids = R * 4,
           .resid = R * H * 2,
@@ -188,28 +167,27 @@ RowsOf<size_t> rows_of(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows) 
           .span = R * 8,
           .seg = R * 16,
           .sumsq = size_t(kernels::window_text::kG) * kRunRows * 4,
-          .xq = int8_pass ? R * 8192 : 0,   // the widest rotated K: w2's 7680 zero-extended
-          .xs = int8_pass ? R * 4 : 0,
-          .sk = int8_pass ? kSplitKBytes : 0,
+          .xq = turned.values,
+          .xs = turned.scales,
+          .sk = int8 ? mqb::blocks::Int8Product::kSplitBytes : 0,
           .head_idx = (size_t(kHeadRows) + d.vocab) * 4,
           .head_x = size_t(kHeadRows) * H * 2,
           .head_w = V * H * 2,
           .logits = size_t(kHeadRows) * V * 4};
 }
 
-static FamilyCard::Memory memory_of(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows, size_t weights) {
-  FamilyCard::Memory m{.weights = weights, .scratch = mqb::blocks::gpu_state::bytes(rows_of(d, int8_pass, rows))};
-  if (int8_pass) m.int8.push_back(Card::kInt8Linears);
-  return m;
+static FamilyCard::Memory memory_of(const model::Lfm3Desc& d, const mqb::blocks::PromptForms& forms, uint32_t rows, size_t weights) {
+  return {.weights = weights, .scratch = mqb::blocks::gpu_state::bytes(rows_of(d, forms, rows)), .int8 = forms.kinds};
 }
-FamilyCard::Memory Card::memory() const { return memory_of(d_, w8a8_, rows_, weight_bytes_); }
+FamilyCard::Memory Card::memory() const { return memory_of(d_, forms_, rows_, weight_bytes_); }
 
-FamilyCard::Memory Card::plan(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows) {
+FamilyCard::Memory Card::plan(const model::Lfm3Desc& d, mqb::prefill::Pass pass, uint32_t rows) {
   Weights w;
-  const Sizes sizes{.d = d, .int8 = int8_pass};
+  const mqb::blocks::PromptForms forms = mqb::blocks::PromptForms::of(kD1, 1, pass);
+  const Sizes sizes{.d = d, .int8 = forms.int8(ProductKind::Linears)};
   size_t weights = table_of(w, sizes, nullptr).bytes(mqb::loader::Place::Card);
-  if (int8_pass) weights += int8_table_of(w, sizes, nullptr).bytes(mqb::loader::Place::Card);
-  return memory_of(d, int8_pass, rows, weights);
+  if (sizes.int8) weights += int8_table_of(w, sizes, nullptr).bytes(mqb::loader::Place::Card);
+  return memory_of(d, forms, rows, weights);
 }
 
 // ---- the prompt units -------------------------------------------------------------------------------------------------
@@ -264,6 +242,13 @@ bool Card::unit(const mqb::prefill::Chunk& chunk, uint32_t, At&) {
 
   auto go = [&](const std::string& v, const char* e, uint32_t gx, uint32_t gy, uint32_t gz,
                 std::initializer_list<mqb::prefill::KernelArg> args) { cx_->launch(kc_(v, e), gx, gy, gz, args); };
+  // a step that leaves the rows `x` of the product behind it, by the one of its kernels that does: `args`, where the rows go, `more`
+  auto leave = [&](const Endings& step, const Operand& x, mqb::blocks::ArgList args, const mqb::blocks::ArgList& more = {}) {
+    x.out(args, C);
+    args.more(more.all());
+    const mqb::blocks::Ending& e = x.of(step);
+    mqb::blocks::run_list(mqb::prefill::block_kernels(kc_), mqb::prefill::block_launches(*cx_), {e.binary, e.entry, 0, e.groups, C}, args.all());
+  };
   // a SEGS build's launch: `args`, then the row table
   auto go_seg = [&](const std::string& v, const char* e, uint32_t gx, uint32_t gy, uint32_t gz,
                     std::initializer_list<mqb::prefill::KernelArg> args) {
@@ -271,83 +256,74 @@ bool Card::unit(const mqb::prefill::Chunk& chunk, uint32_t, At&) {
     if (segs) a.push_back(PtrArg(b_.seg->ptr()));
     cx_->launch(kc_(v, e), gx, gy, gz, std::span<const mqb::prefill::KernelArg>(a));
   };
-  auto norm = [&](const mqb::loader::Slot& w) {
-    go(kernels::residual::window_norm_variant(), "residual_step_window_norm", kernels::window_text::kNormW, C, 1,
-       {PtrArg(b_.sumsq->ptr()), PtrArg(b_.resid->ptr()), PtrArg(w.ptr()), PtrArg(b_.x->ptr())});
-  };
   // the fused norms below 1024 rows with 4 sub-groups a 1024-block (more lanes a row), from 1024 rows 1
   const unsigned hsg = C < 1024 ? 4 : 1;
-  // W8A8: in_proj, q||k||v||gate, out / o_proj and w2 stored as bf16 for the conv, the attention prep and the sandwich
-  // (half the bytes written and read; the same words those readers made of the fp32 sums)
-  const bool b16 = w8a8_;
-  // part [C][H] -> a, Σa²; resid += post_norm(a); x = next(resid) in one launch - W8A8 with a linear after: x's rows
-  // rotated and quantised into b_.xq / b_.xs
-  auto sandwich = [&](const mqb::loader::Slot& post, const mqb::loader::Slot& next, bool quant) {
-    if (quant)
-      go(kernels::residual::window_norm_quant_variant(true, hsg), "residual_prompt_sandwich_norm_quant", 1, C, 1,
-         {PtrArg(b_.part->ptr()), PtrArg(b_.resid->ptr()), PtrArg(post.ptr()), PtrArg(next.ptr()),
-          PtrArg(signs(H)), PtrArg(b_.xq->ptr()), PtrArg(b_.xs->ptr())});
-    else
-      go(kernels::residual::sandwich_norm_variant(hsg, b16), "residual_prompt_sandwich_norm", 1, C, 1,
-         {PtrArg(b_.part->ptr()), PtrArg(b_.resid->ptr()), PtrArg(post.ptr()), PtrArg(next.ptr()), PtrArg(b_.x->ptr())});
+  // part [C][H], which `before` left -> a, Σa²; resid += post_norm(a); x = next(resid) in one launch
+  auto sandwich = [&](const Product& before, const mqb::loader::Slot& post, const mqb::loader::Slot& next, const Operand& x) {
+    leave({{kernels::residual::sandwich_norm_variant(hsg, before.leaves() == mqb::blocks::Sums::Bf16), "residual_prompt_sandwich_norm"},
+           {kernels::residual::window_norm_quant_variant(true, hsg), "residual_prompt_sandwich_norm_quant"}},
+          x, mqb::blocks::args(b_.part->ptr(), b_.resid->ptr(), post.ptr(), next.ptr()));
   };
-  const l0::Mem* xin = w8a8_ ? nullptr : b_.x.get();   // a norm's output as a linear reads it
 
   go(kernels::embedding::window_embed_variant(), "embedding_prompt", 1, C, 1,
      {PtrArg(b_.ids->ptr()), PtrArg(w_.embed.ptr()), PtrArg(b_.resid->ptr()), arg_val(C)});
   mqb::prefill::files_over(*cx_, chunk, b_.resid->ptr(), size_t(H) * 2);   // the files' rows over the embedding of theirs
-  if (w8a8_) {
-    go(kernels::residual::window_norm_quant_variant(false, hsg), "residual_prompt_fold_norm_quant", 1, C, 1,
-       {PtrArg(b_.part->ptr()), PtrArg(b_.resid->ptr()), PtrArg(w_.layers[0].norm_op.ptr()), PtrArg(signs(H)),
-        PtrArg(b_.xq->ptr()), PtrArg(b_.xs->ptr()), arg_val(M)});
-  } else {
+  // the first norm: the kernel that leaves int8 rows takes the residual's sums itself, the one for bf16 rows reads them
+  const Operand first = product(layers_[0].mix_in, C, *b_.x).x;
+  const mqb::loader::Slot& norm0 = w_.layers[0].norm_op;
+  if (first.form == Operand::Form::Bf16) {
     go(kernels::residual::window_fold_variant(false), "residual_prompt_fold", G, C, 1,
        {PtrArg(b_.part->ptr()), PtrArg(b_.resid->ptr()), PtrArg(b_.sumsq->ptr()), arg_val(M)});
-    norm(w_.layers[0].norm_op);
+    go(kernels::residual::window_norm_variant(), "residual_step_window_norm", kernels::window_text::kNormW, C, 1,
+       {PtrArg(b_.sumsq->ptr()), PtrArg(b_.resid->ptr()), PtrArg(norm0.ptr()), PtrArg(b_.x->ptr())});
+  } else {
+    leave({{}, {kernels::residual::window_norm_quant_variant(false, hsg), "residual_prompt_fold_norm_quant"}}, first,
+          mqb::blocks::args(b_.part->ptr(), b_.resid->ptr(), norm0.ptr()), mqb::blocks::ArgList{}.num(M));
   }
   for (size_t l = 0; l < layers_.size(); ++l) {
     const Layer& L = layers_[l];
     const LayerWeights& W = w_.layers[l];
     const model::Lfm3Layer kind = d_.kinds[l];
     cx_->layer(uint32_t(l));
+    const Product mix_in = product(L.mix_in, C, *b_.x), up = product(L.w13, C, *b_.x);
+    Product mix_out = product(L.mix_out, C, *b_.y), down = product(L.w2, C, *b_.h);
+    const bool part_bf16 = mix_in.leaves() == mqb::blocks::Sums::Bf16;
+    linear(mix_in, C, *b_.part);
     if (kind == model::Lfm3Layer::Conv) {
-      linear(L.mix_in, xin, C, *b_.part, false, b16);
-      // W8A8: out_proj's operand rotated and quantised by the conv itself, 4 sub-groups a block below 8k rows (the taps
-      // tap-major and the hardware bf16 convert)
-      if (w8a8_)
-        go_seg(kernels::residual::short_conv_quant_variant(C < 8192 ? 4 : 1, segs), "residual_short_conv_quant", 1, C, 1,
-           {PtrArg(b_.part->ptr()), PtrArg(W.conv_taps.ptr()), PtrArg(signs(H)), PtrArg(b_.xq->ptr()),
-            PtrArg(b_.xs->ptr())});
-      else
-        go_seg(kernels::residual::short_conv_variant(b16, segs), "residual_short_conv",
-            H / kernels::window_text::kConvWg, C, 1,
-           {PtrArg(b_.part->ptr()), PtrArg(W.conv_taps.ptr()), PtrArg(b_.y->ptr()), arg_val(C)});
+      // the kernel that leaves int8 rows: 4 sub-groups a block below 8k rows (the taps tap-major and the hardware bf16 convert)
+      mqb::blocks::ArgList more;
+      if (mix_out.x.form == Operand::Form::Bf16) more.num(C);
+      if (segs) more.ptr(b_.seg->ptr());
+      leave({{kernels::residual::short_conv_variant(part_bf16, segs), "residual_short_conv", H / kernels::window_text::kConvWg},
+             {kernels::residual::short_conv_quant_variant(C < 8192 ? 4 : 1, segs), "residual_short_conv_quant"}},
+            mix_out.x, mqb::blocks::args(b_.part->ptr(), W.conv_taps.ptr()), more);
     } else {
       const bool sliding = kind == model::Lfm3Layer::Sliding;
-      linear(L.mix_in, xin, C, *b_.part, false, b16);
       // one sub-group a head, q out as bf16
-      go_seg(kernels::residual::window_prep_variant(b16, segs), "residual_step_window_prep", 1, C, 1,
+      go_seg(kernels::residual::window_prep_variant(part_bf16, segs), "residual_step_window_prep", 1, C, 1,
          {PtrArg(ctrl_->ptr()), PtrArg(b_.part->ptr()), PtrArg(W.qk_norm.ptr()),
           PtrArg((sliding ? w_.rope_sliding : w_.rope_full).ptr()), PtrArg(b_.aq->ptr()), PtrArg(b_.k->ptr()),
           PtrArg(b_.v->ptr()), PtrArg(b_.gate->ptr())});
-      // the query in the lane, 16 rows a sub-group, faster than the 8-row form; bf16's window keeps the 8-row
+      // the query in the lane, 16 rows a sub-group, faster than the 8-row form; the lossless pass's window keeps the 8-row
       // form, whose sum order is closer to fp32 there
-      const bool qlane = !sliding || w8a8_;
+      const bool qlane = !sliding || forms_.int8_pass();
       const uint32_t rpw = qlane ? kernels::window_text::kSetRpw : kernels::window_text::kRpw;
       go_seg(!sliding ? kernels::attention::window_flash_set_variant(false, segs)
-             : w8a8_  ? kernels::attention::window_flash_rows_variant(segs)
+             : qlane  ? kernels::attention::window_flash_rows_variant(segs)
                       : kernels::attention::window_flash_variant(true, segs),
              "attention_prompt_window", (C + rpw - 1) / rpw,
          d_.kv_heads, d_.q_heads / d_.kv_heads / kernels::window_text::kHpw,
          {PtrArg(b_.aq->ptr()), PtrArg(b_.k->ptr()), PtrArg(b_.v->ptr()), PtrArg(b_.y->ptr()), arg_val(0u), arg_val(C),
           arg_val(segs ? 0u : state), PtrArg(b_.span->ptr()), PtrArg(b_.gate->ptr())});
+      mix_out.makes_rows();
     }
-    linear(L.mix_out, w8a8_ && kind == model::Lfm3Layer::Conv ? nullptr : b_.y.get(), C, *b_.part, false, b16);
-    sandwich(W.norm_post_op, W.norm_ffn, w8a8_);
-    linear(L.w13, xin, C, *b_.h, true);
-    linear(L.w2, b_.h.get(), C, *b_.part, false, b16);
-    const bool last = l + 1 == layers_.size();
-    sandwich(W.norm_post_ffn, last ? w_.final_norm : w_.layers[l + 1].norm_op, w8a8_ && !last);   // the head: bf16
+    linear(mix_out, C, *b_.part);
+    sandwich(mix_out, W.norm_post_op, W.norm_ffn, up.x);
+    linear(up, C, *b_.h, true);
+    down.makes_rows();
+    linear(down, C, *b_.part);
+    if (l + 1 == layers_.size()) sandwich(down, W.norm_post_ffn, w_.final_norm, {.K = H, .at = {.bf16 = b_.x->ptr()}});   // the head's
+    else sandwich(down, W.norm_post_ffn, w_.layers[l + 1].norm_op, product(layers_[l + 1].mix_in, C, *b_.x).x);
   }
   return false;
 }

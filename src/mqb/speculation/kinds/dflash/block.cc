@@ -22,7 +22,7 @@ class Block final : public Recorder {
  public:
   Block(l0::Context& ctx, Taps& taps, Parts parts)
       : taps_(taps), p_(std::move(parts)), v_(p_.values), s_(p_.shape), w_(p_.body), t_(p_.scratch),
-        launch_(ctx, p_.of_several) {
+        launch_(ctx, p_.cards) {
     if (taps.most_step_rows() > step_rows(v_))
       throw std::logic_error("dflash: the model's step has up to " + std::to_string(taps.most_step_rows()) + " rows, and a projection holds " +
                              std::to_string(step_rows(v_)));

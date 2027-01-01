@@ -350,7 +350,10 @@ void state(Record& rec, uint32_t card, uint32_t chunk, uint32_t slot) {
 // A buffer's row is one cell at the piece's own pitch. A chunk of several prompts taps the residual of two layers.
 std::string muse_replay(uint32_t cards, uint32_t chunks, bool act_int8, bool sums_int8, uint32_t n, uint32_t draw) {
   namespace mc = model::muse::cross;
-  const mc::Crossings x{512, 3, 4096, act_int8, sums_int8};
+  const auto forms = [](bool int8) {
+    return mqb::blocks::PromptForms::of(model::kMuse15, 2, int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0);
+  };
+  const mc::Crossings x{512, 3, 4096, forms(act_int8), sums_int8};
   const S::Rule rule{.min_rows = 512, .tile = 256, .tile_rows = 512};
   Record rec(cards);
   const S::Shape shape{cards, 2, x.units(), mc::kGroups};
@@ -422,7 +425,7 @@ std::string muse_replay(uint32_t cards, uint32_t chunks, bool act_int8, bool sum
         // the middle: wider activations over every row of each form of the output
         std::vector<Access> middle;
         for (const bool i8 : {false, true})
-          for (const S::Piece& p : mc::Crossings{512, 3, 4096, i8, sums_int8}.finished(1, split).pieces)
+          for (const S::Piece& p : mc::Crossings{512, 3, 4096, forms(i8), sums_int8}.finished(1, split).pieces)
             acc(middle, p, false, {0, split.rows()}, true, [&](uint32_t i) { return value(kWide, chunk, u, card, i); });
         rec.launch(card, std::move(middle));
         const S::Crossing sum = x.sums(u, split);
@@ -447,7 +450,8 @@ std::string muse_replay(uint32_t cards, uint32_t chunks, bool act_int8, bool sum
 void muse_scales() {
   constexpr uint32_t kRows = 4096, kWidth = 512;
   const mqb::fiber::UbersMeerSums sums({.cards = 2, .width = kWidth, .rows = kRows, .form = S::Form::Int8});
-  const model::muse::cross::Crossings x{kWidth, 3, kRows, true, true};
+  const auto forms = mqb::blocks::PromptForms::of(model::kMuse15, 2, mqb::prefill::Pass::L0Int8);
+  const model::muse::cross::Crossings x{kWidth, 3, kRows, forms, true};
   for (const uint32_t n : {17u, 640u, 2048u, kRows})
     for (const uint32_t u : {0u, 1u}) {
       const std::vector<S::Piece> pieces = x.sums(u, S(2, {.min_rows = 512, .tile = 256, .tile_rows = 512}, n)).pieces;

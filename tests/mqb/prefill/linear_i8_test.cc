@@ -1,7 +1,7 @@
-// mqb::prefill::linear_i8 / linear_i8_silu:
+// The int8 pass's products over int4 weights (mqb/prefill/int4_products.h):
 // the h8 slab walk against fp32 x W^T at the cross test's 3 % bar, layout 1
 // bitwise equal to layout 0 on the same weights, and the SiLU form bitwise
-// equal to the PF_SILU_ROW chain run on the host over linear_i8's own fp32
+// equal to the PF_SILU_ROW chain run on the host over the plain product's fp32
 // output. M = 300 is not a multiple of 256, and rows [300, 512) of x hold NaN
 // bf16, so the padded rows are exercised too.
 #include <cmath>
@@ -24,6 +24,7 @@
 #include "model/qwen38/buffers.h"
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/int4_products.h"
 #include "mqb/prefill/int8.h"
 #include "mqb/prefill/kernels.h"
 
@@ -47,6 +48,17 @@ struct Dev {
   mqb::prefill::KernelCache kc{ctx};
   model::q38::PrefillScratch s{ctx, 256, model::qwen38(), b70test::chunk_cap};
   mqb::prefill::Int8State q{ctx, 17408, b70test::chunk_cap};
+  const mqb::prefill::Int4Products products{{.forms = mqb::blocks::PromptForms::of(model::kQwen38, 1, mqb::prefill::Pass::L0Int8, true),
+                                             .int8 = &q, .rows = b70test::chunk_cap}};
+  // The rows `x` times `w` into `out`, which ends in SiLU where it is gate || up.
+  void product(const mqb::blocks::Matrix& w, void* x, uint32_t rows, void* out, bool gated = false) {
+    mqb::blocks::PromptProduct p = products.of(model::ProductKind::Linears, w, rows, x);
+    p.makes_rows();
+    if (gated) products.silu(cx, kc, p, rows);
+    products.record(cx, kc, p, rows, out);
+  }
+  // Its launches: the rows, then a slab's columns and their product.
+  size_t launches(const mqb::blocks::GemvShape& w) const { return 1 + 2 * size_t((w.N + q.slab_columns(w.K, w.N) - 1) / q.slab_columns(w.K, w.N)); }
 };
 
 mqb::blocks::HandWeight make_weight(Dev& d, const common::Int4Gptq& g, uint32_t layout) {
@@ -99,12 +111,9 @@ std::vector<double> oracle(const std::vector<uint16_t>& x, const common::Int4Gpt
 
 int main(int argc, char** argv) {
   b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
-  using mqb::prefill::linear_i8;
-  using mqb::prefill::linear_i8_launches;
-  using mqb::prefill::linear_i8_silu;
   Dev d;
-  CHECK(linear_i8_launches(mqb::blocks::GemvShape{5120, 2048, 1, 0}, 5120) == 5);    // 1024-column slabs
-  CHECK(linear_i8_launches(mqb::blocks::GemvShape{5120, 34816, 1, 0}, 17408) == 25);  // 3072: 11 + the last 1024
+  CHECK(d.launches(mqb::blocks::GemvShape{17408, 5120, 1, 0}) == 11);   // 1024-column slabs
+  CHECK(d.launches(mqb::blocks::GemvShape{5120, 34816, 1, 0}) == 25);   // 3072: 11 + the last 1024
 
   // x [pad256(M)][K]: rows [0, M) random, rows [M, pad256(M)) NaN bf16.
   const uint32_t Mp = pad256(kM);
@@ -124,21 +133,21 @@ int main(int argc, char** argv) {
   d.q.scales(d.cx, d.kc, mqb::blocks::matrix(w1));
 
   d.cx.reset_launches();
-  linear_i8(d.cx, d.kc, d.s.linear_rows(), d.q, mqb::blocks::matrix(w0), dx.as<uint16_t>(), kM);
+  d.product(mqb::blocks::matrix(w0), dx.ptr(), kM, d.s.partials.ptr());
   d.cx.wait();
-  CHECK(d.cx.launches() == linear_i8_launches(w0.shape, d.q.max_k()));
+  CHECK(d.cx.launches() == d.launches(w0.shape));
   const std::vector<float> y0 = partials_rows(d, kM, kN);
   const double r0 = rel_l2(y0, ref);
-  std::printf("linear_i8 K=%u N=%u M=%u L0: rel L2 %.4f %%\n", kK, kN, kM, 100.0 * r0);
+  std::printf("int8 K=%u N=%u M=%u L0: rel L2 %.4f %%\n", kK, kN, kM, 100.0 * r0);
   CHECK(r0 <= 0.03);
 
-  linear_i8(d.cx, d.kc, d.s.linear_rows(), d.q, mqb::blocks::matrix(w1), dx.as<uint16_t>(), kM);
+  d.product(mqb::blocks::matrix(w1), dx.ptr(), kM, d.s.partials.ptr());
   d.cx.wait();
   const std::vector<float> y1 = partials_rows(d, kM, kN);
   const double r1 = rel_l2(y1, ref);
   size_t diff = 0;
   for (size_t i = 0; i < y0.size(); ++i) diff += std::memcmp(&y0[i], &y1[i], 4) != 0;
-  std::printf("linear_i8 K=%u N=%u M=%u L1: rel L2 %.4f %%, %zu words differ from L0\n", kK, kN, kM,
+  std::printf("int8 K=%u N=%u M=%u L1: rel L2 %.4f %%, %zu words differ from L0\n", kK, kN, kM,
               100.0 * r1, diff);
   CHECK(diff == 0);
   std::printf("layout 1 == layout 0 bitwise\n");
@@ -148,15 +157,15 @@ int main(int argc, char** argv) {
   const mqb::blocks::HandWeight wg = make_weight(d, gu, 0);
   d.q.scales(d.cx, d.kc, mqb::blocks::matrix(wg));
   d.kc.silu_table(d.cx);   // written once, like the scales: not one of the walk's launches
-  linear_i8(d.cx, d.kc, d.s.linear_rows(), d.q, mqb::blocks::matrix(wg), dx.as<uint16_t>(), kM);
+  d.product(mqb::blocks::matrix(wg), dx.ptr(), kM, d.s.partials.ptr());
   d.cx.wait();
   const std::vector<float> yg = partials_rows(d, kM, kN);
   const uint32_t ldx = kN / 2;
   l0::Mem dout(d.ctx, l0::MemKind::Device, size_t(Mp) * ldx * 2);
   d.cx.reset_launches();
-  linear_i8_silu(d.cx, d.kc, d.s.linear_rows(), d.q, mqb::blocks::matrix(wg), dx.as<uint16_t>(), kM, dout.as<uint16_t>(), ldx);
+  d.product(mqb::blocks::matrix(wg), dx.ptr(), kM, dout.ptr(), true);
   d.cx.wait();
-  CHECK(d.cx.launches() == linear_i8_launches(wg.shape, d.q.max_k()));
+  CHECK(d.cx.launches() == d.launches(wg.shape));
   std::vector<uint16_t> got(size_t(kM) * ldx);
   d.imm.copy(got.data(), dout.ptr(), got.size() * 2);
   size_t bad = 0;
@@ -169,7 +178,7 @@ int main(int argc, char** argv) {
       bad += (want != got[size_t(m) * ldx + (n / 32) * 16 + n % 16]);
     }
   std::printf("linear_i8_silu K=%u N=%u M=%u: %zu mismatches against the host chain over "
-              "linear_i8's fp32\n",
+              "the plain product's fp32\n",
               kK, kN, kM, bad);
   CHECK(bad == 0);
   std::printf("Int8State bytes %zu\n", d.q.bytes());

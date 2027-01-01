@@ -68,7 +68,7 @@ void check_pages(l0::Context& ctx, const Q4LoadedModel& m, uint32_t rank) {
 void check_experts(l0::Context& ctx, const Q4LoadedModel& m, uint32_t rank) {
   const Q4DevicePart& p = m.parts[rank];
   const uint32_t n = uint32_t(p.check_words.size()), experts = m.desc.experts;
-  if (n == 0 || p.check_idx.size() != n || p.check_off.size() != n || !p.expert_table)
+  if (n == 0 || p.check_idx.size() != n || p.check_off.size() != n || !p.experts.table())
     throw std::logic_error(std::format("card {} holds an experts' table and no words to check it by", rank));
   l0::Mem idx(ctx, l0::MemKind::Device, size_t(n) * 4), off(ctx, l0::MemKind::Device, size_t(n) * 4),
       out(ctx, l0::MemKind::Device, size_t(n) * 8);
@@ -79,7 +79,7 @@ void check_experts(l0::Context& ctx, const Q4LoadedModel& m, uint32_t rank) {
   l0::Kernel k = module.kernel("experts_load_check");
   k.group_size(kernels::experts::kExpertCheckWg);
   k.indirect_host();   // the host's experts are reached through the table, as the step's launches reach them
-  k.arg_ptr(0, p.expert_table->ptr());
+  k.arg_ptr(0, p.experts.table());
   k.arg_ptr(1, idx.ptr());
   k.arg_ptr(2, off.ptr());
   k.arg_ptr(3, out.ptr());
@@ -111,7 +111,7 @@ void check_built(const Model& m, const Q4LoadedModel& loaded, uint32_t rank) {
   const Qwen4ExpDesc& one = loaded.desc;
   const bool split = m.cards > 1, head = m.head && rank == mqb::fiber::UbersMeerFiber::drafter_card(m.cards),
              bf16_scales = loaded.ple.scale == Q4PleScale::Bf16;
-  const bool table = loaded.parts[rank].layers[0].expert_row != nullptr;
+  const bool table = loaded.parts[rank].experts.table() != nullptr;
   const Qwen4ExpDesc card = split ? q4_tp_card(one, rank) : one;
   const kernels::ShapeSet& sh = kernels::shapes(one);
   std::vector<std::pair<std::string_view, std::vector<std::string>>> asked;   // by the setting or list that asks

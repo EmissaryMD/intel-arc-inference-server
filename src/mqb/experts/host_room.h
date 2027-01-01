@@ -11,6 +11,8 @@ size_t host_margin();
 // The host memory the process may still take (common/host_memory.h: MemAvailable, less under a cgroup limit) in bytes; 0:
 // not known, and everything fits.
 size_t host_available();
+// ... as a start plans with it: the figure of its ask, or what is free now.
+inline size_t host_free(size_t asked) { return asked != 0 ? asked : host_available(); }
 bool host_fits(size_t pinned, size_t available);
 // Throws naming each part, their sum and what is free.
 struct Pinned {

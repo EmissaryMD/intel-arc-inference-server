@@ -118,7 +118,7 @@ const void* Reader::arrived(uint32_t l, blocks::Recorder& to) {
 }
 void Reader::release(uint32_t l, blocks::Recorder& to) {
   if (v_.issue_first && l - first_ + kAheadBuffers < v_.places && l + kAheadBuffers < end_) copy(l + kAheadBuffers, nullptr);
-  if (!v_.issue_rest) return;
+  if (!v_.issue_rest && !all_) return;
   ze_event_handle_t released = v_.ev->handle(2 * (l - first_) + 1);
   to.signal(released);
   if (l + v_.places < end_) copy(l + v_.places, released);

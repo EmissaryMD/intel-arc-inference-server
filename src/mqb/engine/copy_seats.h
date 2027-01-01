@@ -40,6 +40,12 @@ class CopySeats {
   ze_command_list_handle_t report(uint32_t card, bool held = false) const;
   // Card `card`'s first failure of a crossing, as the last report read it.
   std::optional<std::string> failed(uint32_t card) const;
+  // ... read now, where no report was in the lists that ended: failed() is as the cards' words are.
+  void read_failures();
+  // Whether a landing of these holds nothing between two calls (model::LandingAsk::words), and with every card idle the
+  // words that were left in such landings.
+  bool words() const;
+  uint64_t left();
   // Every card idle: the landings, the counters and the failure words start from zero.
   void zero();
 
@@ -47,7 +53,7 @@ class CopySeats {
   static std::vector<fiber::UbersMeerFiber::Box> boxes_of(const model::CrossingAsk& ask) {
     std::vector<fiber::UbersMeerFiber::Box> out;
     for (const model::LandingAsk& a : ask.landings)
-      out.push_back({"", a.rows, size_t(a.rows) * a.turns * a.row_bytes, a.counter_bytes, a.own_bytes});
+      out.push_back({"", a.rows, size_t(a.rows) * a.turns * a.row_bytes, a.counter_bytes, a.own_bytes, a.words});
     return out;
   }
   struct Part {

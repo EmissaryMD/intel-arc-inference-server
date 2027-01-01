@@ -14,7 +14,7 @@ target_link_libraries(b70_qwen4exp_plan PUBLIC b70_qwen4exp_model b70_plan b70_m
 add_library(b70_qwen4_weights STATIC checkpoint.cc tensors.cc load.cc ../flash_next/ngram/table.cc ../flash_next/ngram/pin.cc
             ../flash_next/ngram/reader.cc)
 target_include_directories(b70_qwen4_weights PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70_qwen4_weights PUBLIC b70_mqb_loader b70_qwen4exp_model b70_qwen4exp_plan b70_l0)
+target_link_libraries(b70_qwen4_weights PUBLIC b70_mqb_loader b70_mqb_expert_layer b70_qwen4exp_model b70_qwen4exp_plan b70_l0)
 # the row check's record names the engine version (ngram/table.cc)
 target_compile_definitions(b70_qwen4_weights PRIVATE B70_VERSION="${PROJECT_VERSION}")
 # b70_qwen4_share: what a card computes with - the buffers, the prompt chunk's walk

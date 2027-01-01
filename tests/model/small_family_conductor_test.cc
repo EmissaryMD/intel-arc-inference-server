@@ -31,6 +31,7 @@
 #include "l0/ze_null.h"
 #include "model/registry.h"
 #include "model/small_family/small_family.h"
+#include "model/small_family/small_kernels.h"
 #include "mqb/engine/copy.h"
 #include "mqb/engine/launch_times.h"
 
@@ -45,9 +46,9 @@ struct Chat {
 
 // The first list of chains of `rows` rows for so many requests, the deepest of them at `pos`.
 uint32_t list_of(const BatchCards& cards, uint32_t rows, uint32_t requests, uint32_t pos) {
-  const std::vector<mqb::berghain::ListFacts>& lists = cards.facts().lists;
+  const std::vector<mqb::andermatt::ListFacts>& lists = cards.facts().lists;
   for (uint32_t i = 0; i < lists.size(); ++i)
-    if (const mqb::berghain::ListFacts& l = lists[i]; l.rows == rows && !l.trees && requests >= l.least &&
+    if (const mqb::andermatt::ListFacts& l = lists[i]; l.rows == rows && !l.trees && requests >= l.least &&
                                                  requests <= l.most && pos >= l.from && pos < l.until)
       return i;
   CHECK(false);
@@ -62,12 +63,12 @@ void verify(BatchCards& cards, const small::SmallText& model, Chat& c, uint32_t 
   if (right + 1 < rows) ids[right + 1] = (ids[right + 1] + 1) % small::kVocab;
   CHECK_EQ(cards.pos(c.request), uint32_t(at));
   CHECK_EQ(cards.pending(c.request), c.text.back());
-  const mqb::berghain::Run run{c.request, ids, {}};
+  const mqb::andermatt::Run run{c.request, ids, {}};
   const std::span<const uint32_t> best = cards.verify(list_of(cards, list, 1, uint32_t(at)), {&run, 1}, {});
   uint32_t kept = 1;
   while (kept < rows && best[kept - 1] == ids[kept]) ++kept;
   CHECK_EQ(kept, std::min(right + 1, rows));
-  const mqb::berghain::Keep keep{c.request, kept - 1, best[kept - 1], {}};
+  const mqb::andermatt::Keep keep{c.request, kept - 1, best[kept - 1], {}};
   cards.commit({&keep, 1});
   c.text.insert(c.text.end(), ids.begin() + 1, ids.begin() + kept);
   c.text.push_back(best[kept - 1]);
@@ -79,13 +80,14 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
   const model::ModelFamily* family = model::family_of(facts);
   CHECK(family != nullptr);
   const small::SmallText model(kv);
-  const model::CopyAsk ask{.max_len = 80, .requests = 4, .pool_pages = 40, .kv = kv};
+  model::CopyAsk ask{.max_len = 80, .requests = 4, .pool_pages = 40, .kv = kv};
+  ask.vocab = family->info().vocab;
   const uint32_t n = uint32_t(ctx.size());
 
   // the whole copy as the programs make it; the prompt's cut is the family's own test's
   mqb::engine::Copy::Prompt prompt;
-  prompt.cut.rows = {{0, small::kPromptRows}};
-  prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3, prompt.cut.even = 8;
+  prompt.cut.rows = {{0, small::kPromptRows, 8}};
+  prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3;
   prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
   prompt.split = [n](uint32_t rows, uint32_t) { return mqb::fiber::UbersMeerFiber::whole(n, rows); };
   prompt.waits = model::Wait::Word;
@@ -106,6 +108,18 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
   Chat a = start(0, 5);
   for (uint32_t i = 0; i < 40; ++i) verify(cards, model, a, 1, 1, 0);
   CHECK(right_text(a));
+  // an id outside the vocabulary is refused before anything is written, and the chat goes on
+  const std::array wrong{a.text.back(), ask.vocab};
+  const mqb::andermatt::Run past{a.request, wrong, {}};
+  bool refused = false;
+  try {
+    (void)cards.verify(list_of(cards, 4, 1, cards.pos(a.request)), {&past, 1}, {});
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHECK(refused);
+  verify(cards, model, a, 1, 1, 0);
+  CHECK(right_text(a));
 
   // drafts in the lists of 4 and 8 rows, every number of right ones
   Chat b = start(1, 9);
@@ -117,7 +131,7 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
   Chat c = start(2, 17), d = start(3, 23);
   for (uint32_t i = 0; i < 6; ++i) {
     std::array<std::vector<uint32_t>, 2> ids;
-    std::array<mqb::berghain::Run, 2> runs;
+    std::array<mqb::andermatt::Run, 2> runs;
     Chat* const two[2] = {i % 2 ? &d : &c, i % 2 ? &c : &d};   // in another order each step
     for (uint32_t k = 0; k < 2; ++k) {
       const std::vector<uint32_t> ahead = model.write(two[k]->text, 2);
@@ -125,10 +139,10 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
       runs[k] = {two[k]->request, ids[k], {}};
     }
     // none, one or both of them read their rows: the list's form without logits (it has none), with both, or its own
-    const std::array<mqb::berghain::Request, 2> readers{runs[1].request, runs[0].request};
+    const std::array<mqb::andermatt::Request, 2> readers{runs[1].request, runs[0].request};
     const std::span<const uint32_t> best = cards.verify(list_of(cards, 16, 2, 0), runs, std::span(readers).first(i % 3));
     CHECK_EQ(conductor.card(0).table()[conductor.card(0).list(readers[0]).list].both, i % 3 == 1);
-    std::array<mqb::berghain::Keep, 2> keeps;
+    std::array<mqb::andermatt::Keep, 2> keeps;
     for (uint32_t k = 0; k < 2; ++k) {
       CHECK_EQ(best[2 * k], ids[k][1]);
       keeps[k] = {two[k]->request, 1, best[2 * k + 1], {}};
@@ -177,8 +191,8 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
       const model::ListRole role = conductor.card(r).table()[key.list].role;
       if (role == model::ListRole::Step) {
         steps = true;
-        // the attention, the experts' embedding, route and two products, the rest; a send and a take a further card
-        CHECK_EQ(what.size(), 6 + 2 * size_t(n - 1));
+        // the attention, the experts' embedding, a route and two products a layer of them, the rest; a send and a take a further card
+        CHECK_EQ(what.size(), 3 + 3 * small::kExpertLayers + 2 * size_t(n - 1));
         CHECK_EQ(what.front(), std::string("L0 small_attend small"));
         CHECK_EQ(what.back(), std::string("L0 small_finish small"));
       } else {
@@ -217,15 +231,15 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
       const uint32_t at = cards.pos(b.request), list = list_of(cards, 4, 1, at);
       const std::vector<uint32_t> ahead = model.write(b.text, 4);
       const std::vector<uint32_t> ids4(ahead.begin() + at, ahead.begin() + at + 4);
-      const mqb::berghain::Run r4{b.request, ids4, {}};
-      const mqb::berghain::Request reader = b.request;
+      const mqb::andermatt::Run r4{b.request, ids4, {}};
+      const mqb::andermatt::Request reader = b.request;
       const std::span<const uint32_t> best = cards.verify(list, {&r4, 1}, {&reader, reads ? 1u : 0u});
       CHECK_EQ(logits(), reads);
       for (uint32_t j = 0; j < 4; ++j) {
         CHECK_EQ(best[j], ahead[at + j + 1]);
         if (reads) CHECK_EQ(cards.row(j).ids[0], best[j]);
       }
-      const mqb::berghain::Keep all{b.request, 3, best[3], {}};
+      const mqb::andermatt::Keep all{b.request, 3, best[3], {}};
       cards.commit({&all, 1});
       b.text.assign(ahead.begin(), ahead.begin() + at + 5);
     }
@@ -251,7 +265,7 @@ void test(std::span<l0::Context* const> ctx, model::KvForm kv, bool defers) {
   for (uint32_t r = 0; r < n; ++r) {   // the call's launches: its units' and the head's
     const l0::Launches& l = copy.prompt_copy().launches(r);
     if (r == 0) CHECK_EQ(l.size(), launched);
-    CHECK_EQ(l.labels().front(), std::string("L0 small_prompt_attend small"));
+    CHECK_EQ(l.labels().front(), std::string("L0 small_prompt_rows small"));
     CHECK_EQ(l.labels().back(), std::string("-- small_prompt_head small"));
     for (size_t i = 0; i < l.size(); ++i) CHECK_EQ(l.us(i), 1.0);
   }

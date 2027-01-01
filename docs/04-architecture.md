@@ -70,7 +70,7 @@ the longest start of it, else to the least busy one.
 
 ### MQBAndermatt
 
-MQBAndermatt (`src/mqb/berghain`) batches the requests. A **round** is one turn of a copy's cards for every request on
+MQBAndermatt (`src/mqb/andermatt`) batches the requests. A **round** is one turn of a copy's cards for every request on
 it:
 
 1. one call of the prompts that wait,
@@ -79,7 +79,7 @@ it:
 4. what each request keeps of its rows.
 
 It decides whose prompt rows are read, which requests get how many drafts, and which of the model's lists runs. It asks
-the parts below it through a few plain interfaces (`src/mqb/berghain/parts.h`) and names no model.
+the parts below it through a few plain interfaces (`src/mqb/andermatt/parts.h`) and names no model.
 
 - **Drafts go where they buy the most.** One plan covers all requests of a round: each proposed token has a probability,
   each list a time, and the plan is the one that promises the most tokens for its time. A request's speed, averaged over
@@ -89,10 +89,9 @@ the parts below it through a few plain interfaces (`src/mqb/berghain/parts.h`) a
   the settings' times alone are used, so a round's plan does not depend on the machine's timing.
 - **Copies of earlier text** are one more source of drafts: where an answer repeats something the request has already
   said, the tokens that followed there are checked. It works beside a drafter and without one.
-- **Prompts beside answers.** With no request writing, waiting prompts share the call and end together. Beside a writing
-  request a call takes as many prompt rows as fit 200 ms, or more where a call that short would read the prompt at less
-  than six tenths of the speed a whole call reads it. One decode round goes between two calls, and the oldest prompt has
-  every second call.
+- **Prompts beside answers.** Beside a writing request a call takes as many prompt rows as fit 200 ms, or more where a
+  call that short would read the prompt at less than a share of the best speed that the model's settings name
+  (`choices.prompt_share`). It takes 400 ms at most, so the answer waits about half a second at most. One decode round goes between two calls.
 
 A plan changes how fast tokens come and never which.
 
@@ -209,12 +208,15 @@ table, and `--weights-cache` keeps what the loader made ([13-loader.md](13-loade
 
 ### Experts in host memory
 
-`src/mqb/experts` serves the experts of a mixture-of-experts model that do not fit the cards. It chooses which experts lie on
-which card, reads the others ahead of a prompt's chunks, puts some of them into card memory that nobody uses at the
-moment, and during a step has the CPU compute them or the card read them over PCIe. The launches of an expert layer are one
-shared block (`src/mqb/blocks/expert_layer.h`), so a model that uses the block can use all of this. A model adds its router and
-the form its experts are stored in. Qwen3.8-Flash-Next and Qwen4-35B-A3B keep experts in host memory; Inkling 2 Mini uses the
-same block with all of them on the cards.
+`src/mqb/experts` serves the experts of a mixture-of-experts model. A model states them as facts (`facts.h`): how many a
+layer has, how wide they are, the form each layer's are stored in. The component decides where a layer's experts lie among the
+cards, cut between them or whole on one, and from that follow the weights a card loads, the memory plan and what a step and a
+prompt chunk are recorded with (`routed.h`). For the experts that do not fit
+the cards the component chooses which lie on which card, reads the others ahead of a prompt's chunks, puts some of them into
+card memory that nobody uses at the moment, and during a step has the CPU compute them or the card read them over PCIe. The
+launches of an expert layer are one shared block (`src/mqb/blocks/expert_layer.h`), so every model can use all of this. A
+model adds its router's product and the launch that reads the rows' sums. Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5
+Nano keep experts in host memory; Inkling 2 Mini uses the same block with all of them on the cards.
 
 ### Chat formats and towers
 
@@ -267,6 +269,7 @@ holds no flow and no model's name.
 | Block | What it launches |
 |---|---|
 | `linear.h` | a linear layer, in a step of a few rows and in a prompt chunk |
+| `step_product.h`, `prompt_product.h` | a product as a model asks for it, in a list of steps and in a prompt chunk: which kernel multiplies, and what its launch does besides |
 | `attention.h` | gated attention: the writer of the cache, a step's read, a prompt's walk, the gate |
 | `gated_delta.h` | the mixer of a gated delta-net layer |
 | `experts.h` | a prompt chunk's rows through a layer's experts: the sort by expert and the products |
@@ -292,7 +295,7 @@ number of cards. One card is the case in which nothing crosses.
 
 What differs with the number of cards, such as which rows of a prompt chunk are split between them, stands in the model's
 settings file under that number. A failed step's requests are computed again once, from the prefix cache or their prompt,
-and go on after the ids they have already sent. What `--parallel auto` picks per model is in
+and go on after the ids they have already sent; up to twice in a row where the machine was swapping. What `--parallel auto` picks per model is in
 [17-running-models.md](17-running-models.md#two-cards). Before any weight is read, the hardware check verifies the card
 models, their number and the access between them ([01-hardware.md](01-hardware.md#two-and-four-cards)).
 
@@ -320,9 +323,10 @@ pages of its context. Each request has its own recurrent state and drafter memor
   `length` always means the request's own limit
 - **Shared starts.** Requests that begin with the same text share those pages, read-only, on every model. A request
   that writes into a shared page gets its own first.
-- **Turns of prompts.** Beside a writing request, prompts that do not fit one call together are read in turn, the
-  shortest first and at least every second call for the oldest. A prompt that has waited while as many rows of other
-  prompts were read as its own prompt holds goes before the shorter ones. A waiting request the pool has no pages for
+- **Turns of prompts.** A short prompt that comes while long ones are read does not wait for them. The oldest prompt has
+  at least every second call, and the call between goes to a clearly shorter one (at most three quarters of what the
+  oldest has left to read), the shortest first. A prompt that has waited while as many rows of other prompts were read
+  as its own prompt holds goes before the shorter ones. Prompts of about one length are read one after the other. A waiting request the pool has no pages for
   lets those behind it start; once as many have started as there are places, no request behind it starts on its copy
   until it has, and a paused request comes back before it.
 
@@ -457,7 +461,7 @@ src/
   mqb/                 the engine, the same for every model:
     serve/             MQBServe: the start, the copies, the memory plan
     scheduler/         MQBScheduler: the queue, the places, the sampler
-    berghain/          MQBAndermatt: the rounds, the drafting plan, the prompts' turns
+    andermatt/         MQBAndermatt: the rounds, the drafting plan, the prompts' turns
     engine/            MQBEngine: the conductor, the card engine, a copy of a model
     prefill/           XMXCaesar: the prompt pass
     speculation/       SpeculationEngine and the drafter kinds

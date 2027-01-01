@@ -26,8 +26,8 @@ namespace tower_of = model::qwen_vision;
 constexpr mqb::media_tower::ImageTower kTower = *model::kQwen4.media.image;
 const tower_of::TowerDesc kBuilt{.tower = kTower, .out = 2048};
 
-size_t weight_bytes(const tower_of::TowerDesc& d) { return tower_of::tower_memory(d, 4).weights; }
-size_t scratch_bytes(const tower_of::TowerDesc& d, uint32_t patches) { return tower_of::tower_memory(d, patches).scratch; }
+size_t weight_bytes(const tower_of::TowerDesc& d) { return tower_of::tower_plan(d, 4).memory.weights; }
+size_t scratch_bytes(const tower_of::TowerDesc& d, uint32_t patches) { return tower_of::tower_plan(d, patches).memory.scratch; }
 
 std::string write_config(const std::string& vision_config) {
   const auto dir = std::filesystem::temp_directory_path() / ("qwen4_vision_plan_" + std::to_string(::getpid()));

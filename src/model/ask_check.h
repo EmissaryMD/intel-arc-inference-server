@@ -9,6 +9,7 @@
 #include "model/limits.h"
 #include "model/model_family.h"
 #include "mqb/mnemosyne/kv_form.h"
+#include "mqb/speculation/speculation_engine.h"
 
 namespace model {
 
@@ -42,6 +43,21 @@ inline void check_ask(const ModelFamily& family, const CopyAsk& ask, uint32_t ra
                                 std::to_string(ask.max_len) + " positions");
   if (ask.drafter != 0 && !std::ranges::contains(info.drafters, ask.drafter))
     throw std::invalid_argument(name + ": this drafter is not one of the model's");
+  const auto& int8 = info.settings->prompt.int8;
+  if (ask.pass == mqb::prefill::Pass::L0Int8 && int8 && int8->cache && ask.kv != int8->cache->form)
+    throw std::invalid_argument(name + ": its int8 prompt pass does not run on this K/V cache: " + std::string(int8->cache->reason));
+  // what a block drafter reads of the model's rows; DSpark is the model's own and lies with it
+  const auto& taps = ask.taps;
+  if (mqb::speculation::wants_taps(ask.drafter) && ask.drafter != mqb::speculation::kDSpark && (taps.layers.empty() || taps.window == 0))
+    throw std::invalid_argument(name + ": the drafter names no layers to read, or no positions");
+  if (taps.layers.empty() || info.taps.layers.empty()) return;
+  if (!std::ranges::equal(taps.layers, info.taps.layers) || (info.taps.window != 0 && taps.window > info.taps.window)) {
+    std::string of;
+    for (const uint32_t l : info.taps.layers) of += (of.empty() ? "" : ", ") + std::to_string(l);
+    throw std::invalid_argument(name + ": its lists leave a drafter the rows behind the layers " + of +
+                                (info.taps.window ? ", at most " + std::to_string(info.taps.window) + " positions back" : "") +
+                                "; this one reads others");
+  }
 }
 
 }  // namespace model

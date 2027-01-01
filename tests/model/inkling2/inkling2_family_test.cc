@@ -66,9 +66,11 @@ void lists() {
     for (const uint32_t requests : {1u, 2u, 8u, 8u * cards})
       for (const uint32_t form : {0u, 1u, 2u, 3u}) {
         const bool deterministic = form % 2 != 0, trees = form / 2 != 0;
-        const inkling2::Lists l({.max_len = 65536, .requests = requests, .deterministic = deterministic}, cards, trees);
-        const std::vector<ListRow>& table = l.table.rows;
-        CHECK_EQ(table.size(), l.table.made.size());
+        mqb::andermatt::ListsAsk ask = mqb::andermatt::lists_ask({.max_len = 65536, .requests = requests, .deterministic = deterministic}, kInkling2, cards);
+        ask.trees = trees, ask.built = [](const std::string&) { return true; };
+        const inkling2::Lists l = inkling2::lists_of(false, ask);
+        const std::vector<ListRow>& table = l.rows;
+        CHECK_EQ(table.size(), l.made.size());
         // a list of `rows` rows for `runs` requests that stand at `pos`: 0 runs: a request's own
         const auto has = [&](ListRole role, uint32_t rows, uint32_t runs, uint32_t pos) {
           return std::ranges::any_of(table, [&](const ListRow& r) {
@@ -84,11 +86,11 @@ void lists() {
           CHECK(has(ListRole::Best, rows, 1, 0));
         // draft trees: 8 and 16 rows of any requests, with the rows' best ids and one list that keeps their paths
         CHECK_EQ(std::ranges::contains(table, ListRole::Tree, &ListRow::role), trees);
-        CHECK_EQ(l.keep_tree != UINT32_MAX, trees);
+        CHECK_EQ(l.has(inkling2::Form::KeepTree), trees);
         for (const uint32_t rows : inkling2::kTreeRows)
           for (uint32_t runs = 1; trees && runs <= std::min(requests, rows); ++runs)
             CHECK(has(ListRole::Tree, rows, runs, 0) && has(ListRole::Tree, rows, runs, 20000) && has(ListRole::Best, rows, 1, 0));
-        if (trees) CHECK(table[l.keep_tree].kept == ListRow::kAny);
+        if (trees) CHECK(table[l.find(inkling2::Form::KeepTree)].kept == ListRow::kAny);
         if (requests > 1)
           for (uint32_t runs = 1; runs <= requests; ++runs)
             for (uint32_t rows = std::max(2u, runs); rows <= std::min(runs * inkling2::kRows, inkling2::kStepRows); ++rows)
@@ -128,7 +130,7 @@ void plans(std::span<l0::Context* const> two, const Release& checkpoint,
             CHECK_EQ(plan.scratch, has.scratch);
             CHECK(plan.weights > 0 && plan.kv > 0 && plan.state > 0 && plan.scratch > 0);
           }
-          const bool wide = requests > 1 || (trees && inkling2::trees_built({0, cards}, kv == KvForm::Int8));
+          const bool wide = requests > 1 || (trees && inkling2::trees_built({0, cards}, kv == KvForm::Int8, mqb::blocks::KernelSet::built));
           CHECK_EQ(family.crossings(ask, cards).landings.size(), size_t(cards == 1 ? 0 : wide ? 2 : 1));
         }
 }
@@ -238,7 +240,7 @@ class Unread final : public ModelFamily {
   explicit Unread(const Release& checkpoint) : checkpoint_(checkpoint) {}
   const FamilyInfo& info() const override { return inkling2::family().info(); }
   bool takes(const CheckpointFacts& c) const override { return inkling2::family().takes(c); }
-  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override {
+  CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const override {
     return inkling2::family().crossings(ask, cards);
   }
   FamilyCard::Memory plan(const CheckpointFacts& c, const CopyAsk& ask, uint32_t rank, uint32_t cards) const override {
@@ -332,13 +334,13 @@ void copies(std::span<l0::Context* const> ctx, const Release& checkpoint,
   mqb::engine::BatchCards& batch = copy.batch();
   const auto& table = batch.facts().lists;
   const auto four =
-      std::ranges::find_if(table, [](const mqb::berghain::ListFacts& l) { return l.rows == 4 && l.most == 2; });
+      std::ranges::find_if(table, [](const mqb::andermatt::ListFacts& l) { return l.rows == 4 && l.most == 2; });
   CHECK(four != table.end());
   const std::array<uint32_t, 2> two_rows{0, 0};
-  const std::array<mqb::berghain::Run, 2> runs{mqb::berghain::Run{0, two_rows, {}}, mqb::berghain::Run{1, two_rows, {}}};
+  const std::array<mqb::andermatt::Run, 2> runs{mqb::andermatt::Run{0, two_rows, {}}, mqb::andermatt::Run{1, two_rows, {}}};
   ze_null::clear();
   CHECK_EQ(batch.verify(uint32_t(four - table.begin()), runs, {}).size(), size_t(4));
-  const std::array<mqb::berghain::Keep, 2> keeps{mqb::berghain::Keep{0, 1, 0, {}}, mqb::berghain::Keep{1, 0, 0, {}}};
+  const std::array<mqb::andermatt::Keep, 2> keeps{mqb::andermatt::Keep{0, 1, 0, {}}, mqb::andermatt::Keep{1, 0, 0, {}}};
   batch.commit(keeps);
   CHECK_EQ(copy.conductor().pos(0), 202u);
   CHECK_EQ(copy.conductor().pos(1), 41u);
@@ -357,21 +359,21 @@ void copies(std::span<l0::Context* const> ctx, const Release& checkpoint,
   // neighbours takes the trees' table, and what is kept rides in front of the next step: the rows of a path that is
   // no chain move, the histories follow the paths.
   const auto trees = std::ranges::find_if(
-      table, [](const mqb::berghain::ListFacts& l) { return l.trees && l.rows == inkling2::kStepRows && l.least == 1; });
-  CHECK_EQ(trees != table.end(), inkling2::trees_built({0, cards}, int8));
+      table, [](const mqb::andermatt::ListFacts& l) { return l.trees && l.rows == inkling2::kStepRows && l.least == 1; });
+  CHECK_EQ(trees != table.end(), inkling2::trees_built({0, cards}, int8, mqb::blocks::KernelSet::built));
   std::printf("%u card%s, %s pass: draft trees %s\n", cards, cards == 1 ? "" : "s", int8 ? "int8" : "bf16",
               trees != table.end() ? "verified and kept" : "left out, the build has no kernels for them");
   if (trees != table.end()) {
     const std::array<uint32_t, 10> ten{};
     const std::array<uint8_t, 10> branched{0, 0, 0, 1, 2, 2, 4, 5, 6, 8};
     const std::array<uint8_t, 6> line{0, 0, 1, 2, 3, 4};
-    const std::array<mqb::berghain::Run, 2> grown{mqb::berghain::Run{0, ten, branched},
-                                             mqb::berghain::Run{1, std::span(ten).first(6), line}};
+    const std::array<mqb::andermatt::Run, 2> grown{mqb::andermatt::Run{0, ten, branched},
+                                             mqb::andermatt::Run{1, std::span(ten).first(6), line}};
     ze_null::clear();
     CHECK_EQ(batch.verify(uint32_t(trees - table.begin()), grown, {}).size(), size_t(16));
     const std::array<uint8_t, 3> path{2, 4, 6};
     const std::array<uint8_t, 2> chain{1, 2};
-    const std::array<mqb::berghain::Keep, 2> stood{mqb::berghain::Keep{0, 3, 0, path}, mqb::berghain::Keep{1, 2, 0, chain}};
+    const std::array<mqb::andermatt::Keep, 2> stood{mqb::andermatt::Keep{0, 3, 0, path}, mqb::andermatt::Keep{1, 2, 0, chain}};
     const uint32_t at = copy.conductor().pos(0);
     batch.commit(stood);
     CHECK_EQ(copy.conductor().pos(0), at + 4);
@@ -387,16 +389,16 @@ void copies(std::span<l0::Context* const> ctx, const Release& checkpoint,
   // write the old text's histories over the new one's
   for (const bool reset : {false, true}) {
     const auto own = [&](std::span<const uint32_t> ids) {
-      const auto l = std::ranges::find_if(table, [&](const mqb::berghain::ListFacts& f) {
+      const auto l = std::ranges::find_if(table, [&](const mqb::andermatt::ListFacts& f) {
         return f.rows == ids.size() && f.most == 1 && f.from == 0;
       });
       CHECK(l != table.end());
-      const mqb::berghain::Run run{0, ids, {}};
+      const mqb::andermatt::Run run{0, ids, {}};
       (void)batch.verify(uint32_t(l - table.begin()), {&run, 1}, {});
     };
     const std::array<uint32_t, 4> ids{};
     own(ids);
-    const mqb::berghain::Keep keep{0, 1, 0, {}};
+    const mqb::andermatt::Keep keep{0, 1, 0, {}};
     batch.commit({&keep, 1});
     if (reset) copy.conductor().reset(0);
     ze_null::clear();
@@ -425,18 +427,18 @@ void near_and_far(std::span<l0::Context* const> ctx, const Release& checkpoint, 
   const size_t full = size_t(std::ranges::count(checkpoint.desc.visits, false, [](const Inkling2Visit& v) { return v.window != 0; }));
   // a step of `runs`, each in a list that is recorded for it; the launches of the full visits' attention in the far form, of the
   // attention in the other, and its folds
-  const auto step = [&](std::span<const mqb::berghain::Run> runs, uint32_t deepest, size_t far, size_t near) {
+  const auto step = [&](std::span<const mqb::andermatt::Run> runs, uint32_t deepest, size_t far, size_t near) {
     uint32_t rows = 0;
-    for (const mqb::berghain::Run& r : runs) rows += uint32_t(r.ids.size());
+    for (const mqb::andermatt::Run& r : runs) rows += uint32_t(r.ids.size());
     const auto& table = batch.facts().lists;
-    const auto l = std::ranges::find_if(table, [&](const mqb::berghain::ListFacts& f) {
+    const auto l = std::ranges::find_if(table, [&](const mqb::andermatt::ListFacts& f) {
       return !f.trees && f.rows == rows && f.least <= runs.size() && runs.size() <= f.most && f.from <= deepest && deepest < f.until;
     });
     CHECK(l != table.end());
     ze_null::clear();
     (void)batch.verify(uint32_t(l - table.begin()), runs, {});
-    for (const mqb::berghain::Run& r : runs) {
-      const mqb::berghain::Keep keep{r.request, uint32_t(r.ids.size()) - 1, 0, {}};
+    for (const mqb::andermatt::Run& r : runs) {
+      const mqb::andermatt::Keep keep{r.request, uint32_t(r.ids.size()) - 1, 0, {}};
       batch.commit({&keep, 1});
     }
     for (uint32_t r = 0; r < 2; ++r) copy.conductor().settle(r);
@@ -451,7 +453,7 @@ void near_and_far(std::span<l0::Context* const> ctx, const Release& checkpoint, 
   };
   const std::array<uint32_t, 4> ids{};
   CHECK_EQ(batch.room(0), 4u);
-  const std::array<mqb::berghain::Run, 2> both{mqb::berghain::Run{0, std::span(ids).first(2), {}}, mqb::berghain::Run{1, std::span(ids).first(2), {}}};
+  const std::array<mqb::andermatt::Run, 2> both{mqb::andermatt::Run{0, std::span(ids).first(2), {}}, mqb::andermatt::Run{1, std::span(ids).first(2), {}}};
   step(both, copy.conductor().pos(0), 0, D::visit_count);
   step(std::span(both).first(1), copy.conductor().pos(0), 0, D::visit_count);
   CHECK_EQ(copy.conductor().pos(0), from);

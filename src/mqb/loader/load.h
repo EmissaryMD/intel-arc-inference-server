@@ -23,7 +23,7 @@ struct Loaded {
   std::string lines;                        // the report, which is also printed
 };
 // `cards` in rank order over one checkpoint, closed; `ctx[r]` is card r's. Every plane that has no place yet is
-// allocated. Throws on the first error, naming the folder and the tensor. B70_LOAD_HASH=1: a sum of what each card then
+// allocated, but for the ones in host memory that another copy of the process holds with the same bytes: those are shared. Throws on the first error, naming the folder and the tensor. B70_LOAD_HASH=1: a sum of what each card then
 // holds, read back.
 Loaded load(std::span<Table* const> cards, std::span<l0::Context* const> ctx, const Options& options);
 

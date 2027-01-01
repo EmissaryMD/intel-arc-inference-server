@@ -76,7 +76,7 @@ class Unloaded final : public ModelFamily {
   explicit Unloaded(std::shared_ptr<const mqb::loader::Checkpoint> files) : files_(std::move(files)) {}
   const FamilyInfo& info() const override { return mistral5::family().info(); }
   bool takes(const CheckpointFacts& c) const override { return mistral5::family().takes(c); }
-  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override { return mistral5::family().crossings(ask, cards); }
+  CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const override { return mistral5::family().crossings(ask, cards); }
   PoolGrowth pool_growth(const CopyAsk& ask, uint32_t cards) const override { return mistral5::family().pool_growth(ask, cards); }
   FamilyCard::Memory plan(const CheckpointFacts&, const CopyAsk& ask, uint32_t rank, uint32_t cards) const override {
     return mistral5::least(mistral5::model_of(files_, mistral5::nano(), ask, cards), rank);
@@ -146,6 +146,34 @@ struct Copy {
   std::vector<std::unique_ptr<l0::Context>> ctx;
   std::unique_ptr<mqb::engine::Copy> copy;
 };
+
+// Four cards as two pairs: the second pair, with more room, holds what the first one holds on its cards and in host memory.
+void pairs(size_t room) {
+  ze_null::cards(4);
+  const CopyAsk ask = settled(mistral5::family().info(), {.max_len = kLen, .requests = 8, .pool_pages = 64}, kCards);
+  const Unloaded family(nullptr);
+  l0::Context first(0u);
+  std::vector<std::unique_ptr<l0::Context>> views;
+  std::vector<l0::Context*> all{&first};
+  for (uint32_t r = 1; r < 2 * kCards; ++r) all.push_back(views.emplace_back(std::make_unique<l0::Context>(first, r)).get());
+  std::vector<std::unique_ptr<mqb::engine::Copy>> pair;
+  for (uint32_t p = 0; p < 2; ++p) {
+    std::vector<size_t> spare;
+    for (uint32_t r = 0; r < kCards; ++r) spare.push_back(room + (size_t(p) << 30) - total(family.plan({}, ask, r, kCards)));
+    pair.push_back(std::make_unique<mqb::engine::Copy>(std::span<l0::Context* const>(all).subspan(size_t(p) * kCards, kCards), family,
+                                                       CheckpointFacts{}, ask, mqb::engine::Copy::prompt_of(kMistral5, kCards, ask),
+                                                       mqb::engine::BatchCards::Prices{}, spare));
+  }
+  for (uint32_t r = 0; r < kCards; ++r) {
+    const FamilyCard::Memory a = pair[0]->share(r).memory(), b = pair[1]->share(r).memory();
+    CHECK_EQ(a.weights, b.weights);
+    CHECK_EQ(a.host, b.host);
+    CHECK(total(b) <= room);
+    std::printf("two pairs, card %u: %.2f GB of weights on it, %.2f GB in host memory, the same in both\n", r, a.weights / 1e9, a.host / 1e9);
+  }
+  pair.clear();
+  ze_null::clear();
+}
 
 void steps(Copy& c) {
   mqb::engine::Conductor& m = c.conductor();
@@ -264,7 +292,7 @@ std::vector<std::vector<std::string>> read_prompts(Copy& c, const std::string& n
 void deep_prompt(Copy& c) {
   const auto pass = read_prompts(c, "prompt40000", {40000}, {});
   l0::Context ctx{0};
-  const bool tops = mqb::blocks::KernelSet(ctx, true).has("sparse_attention_tokens_fp8", "sparse_attention_tokens_pick");
+  const bool tops = mqb::blocks::KernelSet(ctx, 2).has("sparse_attention_tokens_fp8", "sparse_attention_tokens_pick");
   for (uint32_t card = 0; card < kCards; ++card) {
     const size_t picks = count(pass[card], "sparse_attention_tokens_pick");
     CHECK_EQ(picks != 0, tops);
@@ -531,6 +559,8 @@ int main(int argc, char** argv) {
       return 77;
     }
   constexpr size_t kRoom = size_t(32) << 30;
+  pairs(kRoom);
+  pairs(kRoom * 3 / 4);   // some experts stay in host memory
   for (const uint32_t requests : {1u, 8u}) {
     Copy c({.max_len = kLen, .requests = requests, .pool_pages = 64, .drafter = mqb::speculation::kMtp, .draft_trees = true}, kRoom);
     steps(c);

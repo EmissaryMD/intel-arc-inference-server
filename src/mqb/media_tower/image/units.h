@@ -4,17 +4,36 @@
 // processor's grid and patches, its limits and its tower.
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 
+#include "mqb/loader/table.h"
 #include "mqb/media_tower/units.h"
 #include "mqb/media_tower/image/decode.h"
 
 namespace mqb::media_tower::image {
 
+// A tower for pictures of up to so many patches: the card memory it will hold, and the tower itself over the files in `dir`.
+struct TowerPlan {
+  media_tower::Tower::Memory memory{};
+  std::function<std::unique_ptr<media_tower::Tower>(l0::Context& card, const std::string& dir)> make;
+};
+// `table(weights, desc)`: the tower's table with no checkpoint behind it. `scratch`: the bytes of its buffers.
+template <class Weights, class Tower, class Desc, class TableOf>
+TowerPlan plan_of(const Desc& d, uint32_t patches, size_t scratch, TableOf&& table) {
+  Weights w;
+  return {{.weights = table(w, d).bytes(loader::Place::Card), .scratch = scratch},
+          [d, patches](l0::Context& card, const std::string& dir) { return std::make_unique<Tower>(card, dir, d, patches); }};
+}
+
 class PictureUnits : public media_tower::Units {
  public:
+  explicit PictureUnits(const ImageTower& of) : transparency_(of.transparency) {}
   const media_tower::Info& info() const final { return info_; }
+  media_tower::Tower::Memory memory() const final { return plan().memory; }
+  std::unique_ptr<media_tower::Tower> tower(l0::Context& card) const final { return plan().make(card, dir_); }
   media_tower::Probed probe(const media_tower::File& file) const final;
   media_tower::Input prepare(const media_tower::File& file) const final;
 
@@ -27,14 +46,16 @@ class PictureUnits : public media_tower::Units {
   };
   virtual Size size(uint32_t height, uint32_t width) const = 0;
   virtual media_tower::Input patches(Picture picture) const = 0;
+  virtual TowerPlan plan() const = 0;
 
   // info() of a tower in `dir` that gives rows of `width` values, with the bounds as the processor runs them and the
   // rows of the largest picture. `usual`: of one of 1,920 x 1,080 without the bounds.
   void describe(std::string_view dir, uint32_t width, const media_tower::Layout& layout, const media_tower::Bounds& bounds,
                 bool scales, uint32_t most_rows, uint32_t usual);
-  Transparency transparency_ = Transparency::Key;   // how patches() takes a picture's transparent pixels
 
  private:
+  const Transparency transparency_;
+  std::string dir_;
   media_tower::Info info_;
 };
 

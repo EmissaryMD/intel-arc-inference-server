@@ -16,7 +16,7 @@ namespace {
 class Pictures final : public img::PictureUnits {
  public:
   Pictures(const mqb::media_tower::Ask& ask, const mqb::media_tower::ImageTower& tower)
-      : dir_(ask.dir), cfg_(muse_processor_config(dir_)), desc_(tower_desc(dir_, tower)),
+      : PictureUnits(tower), dir_(ask.dir), cfg_(muse_processor_config(dir_)), desc_(tower_desc(dir_, tower)),
         most_(img::most_tiles_of(dir_, cfg_.tile(), desc_.tile(), ask.bounds.most, cfg_.max_image_tokens)) {
     check_tower_layout(dir_);
     const uint32_t tile = cfg_.tile();
@@ -28,11 +28,6 @@ class Pictures final : public img::PictureUnits {
              muse_patch_grid(1080, 1920, cfg_).tokens(cfg_.merge_size));
   }
 
-  mqb::media_tower::Tower::Memory memory() const override { return tower_memory(desc_, patches_most()); }
-  std::unique_ptr<mqb::media_tower::Tower> tower(l0::Context& card) const override {
-    return make_tower(card, dir_, desc_, patches_most());
-  }
-
  protected:
   Size size(uint32_t height, uint32_t width) const override {
     const img::PatchGrid g = muse_patch_grid(height, width, cfg_, most_);
@@ -41,6 +36,8 @@ class Pictures final : public img::PictureUnits {
   mqb::media_tower::Input patches(img::Picture picture) const override {
     return img::input_of(preprocess_muse(img::on_white(std::move(picture)), cfg_, most_), 1);
   }
+
+  img::TowerPlan plan() const override { return tower_plan(desc_, patches_most()); }
 
  private:
   uint32_t patches_most() const { return most_ * desc_.tower.merge * desc_.tower.merge; }

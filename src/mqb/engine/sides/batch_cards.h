@@ -1,19 +1,19 @@
 #pragma once
-// The conductor as Berghain sees the cards of a copy: the model's table of lists as the verify lists a round may
+// The conductor as MQBAndermatt sees the cards of a copy: the model's table of lists as the verify lists a round may
 // pick, a step in one of them, the rows a sampler reads, and what each request keeps.
 #include <functional>
 #include <vector>
 
-#include "mqb/berghain/parts.h"
+#include "mqb/andermatt/parts.h"
 #include "mqb/engine/conductor.h"
 
 namespace mqb::engine {
 
-class BatchCards final : public berghain::Cards {
+class BatchCards final : public andermatt::Cards {
  public:
   // What the copy's settings say of its lists' prices: a list's shipped times, and the host between two rounds.
   struct Prices {
-    std::function<std::vector<berghain::Timed>(const model::ListRow& list)> ms;
+    std::function<std::vector<andermatt::Timed>(const model::ListRow& list)> ms;
     double rest_ms = 0;
   };
   // `max_len`: the positions a request may reach; `vocab`: a whole row's width; `deterministic`: only lists whose
@@ -25,24 +25,26 @@ class BatchCards final : public berghain::Cards {
   // model's taps, a list whose taps the model does not give is none of them.
   void lists();
 
-  const berghain::CardFacts& facts() const override { return facts_; }
-  uint32_t pos(berghain::Request r) const override { return c_.pos(r); }
-  uint32_t pending(berghain::Request r) const override { return c_.pending(r); }
-  uint32_t room(berghain::Request r) const override;
-  bool in_order(berghain::Request r) const override { return c_.pool().in_order(r); }
-  std::span<const uint32_t> verify(uint32_t list, std::span<const berghain::Run> runs,
-                                   std::span<const berghain::Request> rows_of) override;
-  berghain::Row row(uint32_t index) override;
+  const andermatt::CardFacts& facts() const override { return facts_; }
+  const model::ListRow& model_row(uint32_t list) const { return c_.card(0).table()[table_.at(list)]; }   // facts().lists[list]
+  uint32_t pos(andermatt::Request r) const override { return c_.pos(r); }
+  uint32_t pending(andermatt::Request r) const override { return c_.pending(r); }
+  uint32_t room(andermatt::Request r) const override;
+  bool in_order(andermatt::Request r) const override { return c_.pool().in_order(r); }
+  std::span<const uint32_t> verify(uint32_t list, std::span<const andermatt::Run> runs,
+                                   std::span<const andermatt::Request> rows_of) override;
+  andermatt::Row row(uint32_t index) override;
   void read_row(uint32_t index, std::span<float> logits) override {
     c_.read_rows(at_.at(index), 1, logits.data(), logits.size());
   }
-  void commit(std::span<const berghain::Keep> keeps) override;
-  uint32_t head(berghain::Request r) override { return head_(r); }
-  void read_head(berghain::Request r, std::span<float> logits) override {
+  bool rows_kept() const override { return rows_kept_; }
+  void commit(std::span<const andermatt::Keep> keeps) override;
+  uint32_t head(andermatt::Request r) override { return head_(r); }
+  void read_head(andermatt::Request r, std::span<float> logits) override {
     c_.read_head(r, logits.data(), logits.size());
   }
-  void set_pending(berghain::Request r, uint32_t id) override { c_.set_pending(r, id); }
-  bool lost(berghain::Request r) const override { return c_.lost(r); }
+  void set_pending(andermatt::Request r, uint32_t id) override { c_.set_pending(r, id); }
+  bool lost(andermatt::Request r) const override { return c_.lost(r); }
 
  private:
   Conductor& c_;
@@ -50,10 +52,11 @@ class BatchCards final : public berghain::Cards {
   Prices prices_;
   uint32_t max_len_;
   bool deterministic_;
-  berghain::CardFacts facts_;
+  andermatt::CardFacts facts_;
   uint32_t far_ = 0;              // the table's ListRow::far
   std::vector<uint32_t> table_;   // facts_.lists[i] is this row of the model's table
   std::vector<uint32_t> ids_only_;   // ... and this one where no request reads the step's rows (the same row: none)
+  bool rows_kept_ = false;           // the last verify's list kept its rows' logits
   std::vector<uint32_t> both_;       // ... and this one where some do and others do not (the same row: none)
   std::vector<uint32_t> ids_, at_;   // the last step's ids as the rounds count them, and each one's row of the list
   std::vector<Run> runs_;

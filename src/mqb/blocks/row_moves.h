@@ -24,6 +24,7 @@ namespace mqb::blocks {
 class RowMover {
  public:
   static constexpr uint32_t kMost = 32;   // moves a kind and round: a list's rows
+  static constexpr const char* kKernel = "drafter_tree_move_rows";   // the binary, and its entry
   static bool built();                    // the build has the kernel
   // A mover where the build has the kernel; none where it has not: what would move rows with one takes no draft trees,
   // or copies them.

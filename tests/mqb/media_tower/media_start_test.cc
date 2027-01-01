@@ -31,7 +31,7 @@ class Without final : public model::ModelFamily {
   explicit Without(const model::ModelFamily& of) : of_(of), info_(of.info()) { info_.media = false; }
   const model::FamilyInfo& info() const override { return info_; }
   bool takes(const model::CheckpointFacts& c) const override { return of_.takes(c); }
-  model::CrossingAsk crossings(const model::CopyAsk& a, uint32_t n) const override { return of_.crossings(a, n); }
+  model::CrossingAsk crosses(const model::CopyAsk& a, uint32_t n) const override { return of_.crossings(a, n); }
   model::FamilyCard::Memory plan(const model::CheckpointFacts& c, const model::CopyAsk& a, uint32_t r, uint32_t n) const override {
     return of_.plan(c, a, r, n);
   }

@@ -6,7 +6,7 @@ target_link_libraries(b70_mqb_prefill PUBLIC b70_l0 b70_model)
 # The prefill path's host half: context.cc is the Level Zero list, and every
 # prefill GEMM runs on it.
 set(B70_PREFILL_HOST_SRC context.cc kernels.cc gdn.cc
-    profile.cc gemm_l0.cc int8.cc)
+    profile.cc gemm_l0.cc int4_products.cc int8.cc)
 add_library(b70_prefill_host STATIC ${B70_PREFILL_HOST_SRC})
 target_include_directories(b70_prefill_host PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_prefill_host PUBLIC b70_l0 b70_model b70_mqb_loader b70_runtime PkgConfig::ZE)

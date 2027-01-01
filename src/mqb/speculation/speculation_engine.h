@@ -150,7 +150,8 @@ class StepHead {
   virtual std::shared_ptr<void> head(const StepList& list, l0::CmdList& into) = 0;
   // Where the layer lies whole on one card of several: the rows head() reads on this card; on the layer's card where they
   // land in the others' memory, on the others where they land here; and the event of the copy's behind them. The kind
-  // records the copies, the signal and the waits between the two halves. No event: every card computes the layer.
+  // records the copies, the signal and the waits between the two halves. No event: every card computes the layer. One card is not
+  // asked.
   struct Handed {
     void* rows = nullptr;
     size_t bytes = 0;
@@ -181,7 +182,7 @@ class StepHead {
 };
 // The launches of a step's list on this card: the layer where the card has it, its rows to the cards that have not, and this
 // card's share of the head. The words' copies are the caller's. What it returns the launches need, as long as the list stands.
-std::vector<std::shared_ptr<void>> record_step(StepHead& head, const StepList& list, l0::CmdList& into);
+std::vector<std::shared_ptr<void>> record_step(StepHead& head, const StepList& list, uint32_t cards, l0::CmdList& into);
 
 // A model's own block drafter (trained with the model, its weights and kernels the model's), on one card: the family
 // records its launches and holds every request's memory in its share, the DSpark kind owns the flow, the lists and the
@@ -259,11 +260,6 @@ class Taps {
   virtual StepHead* step_head() { return nullptr; }
   // The model's own block drafter; null: none, or the copy was not asked for it (CopyAsk::drafter).
   virtual BlockHead* block_head() { return nullptr; }
-  // A request's drafts are final: `ids` behind its pending id at position `pos`, the ids its next step verifies
-  // first. For a part of the model that reads ahead of that step; it may start reads, never touch the cards.
-  virtual void drafted(Request request, uint32_t pos, std::span<const uint32_t> ids) {
-    (void)request, (void)pos, (void)ids;
-  }
   // The positions a request may reach (a drafter's position tables) and the requests the copy holds.
   virtual uint32_t max_len() const = 0;
   // Those the K/V pool holds from the start; a request reaches more once the pool has grown. A drafter's table by position
@@ -577,6 +573,8 @@ class Cards {
   virtual l0::CmdList& now(uint32_t card) = 0;
   // Returns once no save of a chat's state reads these bytes of card `card` any more.
   virtual void saved(uint32_t card, const void* base, size_t bytes) = 0;
+  // A request's drafts are final: `ids` behind its pending id at position `pos`, the ids its next step verifies first.
+  virtual void drafted(Request request, uint32_t pos, std::span<const uint32_t> ids) = 0;
   // The rows the model taps have changed (a drafter was loaded or unloaded): the model's lists that write taps are
   // recorded again before they run next.
   virtual void retap() = 0;

@@ -138,8 +138,11 @@ void every_plan() {
     cut.joined = d.below(2);
     cut.rows = {{0, 512u << d.below(3)}};
     if (d.below(2)) cut.rows.push_back({8192, 4096});
-    cut.even = d.below(2) ? 64u << d.below(3) : 0;
-    cut.even_from = d.below(2) ? 1024 : 0;
+    for (mqb::prefill::Cut::Rows& r : cut.rows) {
+      r.even = d.below(2) ? 64u << d.below(3) : 0;
+      r.even_over = d.below(2) ? 2 : 0;
+      r.even_least = d.below(2) ? 1024 : 0;
+    }
     cut.multiple = d.below(2) ? 64 : 1;
     cut.by_position = d.below(2);
     cut.whole = d.below(2) ? 384 : 0;
@@ -203,10 +206,24 @@ void every_value() {
   CHECK_EQ(plan_of(one, with([](mqb::prefill::Cut& c) { c.lanes = 4; }), room).walks.size(), 1u);
   const std::vector<RunAt> small{{.request = 0, .n = 1500}};
   CHECK(rows(base, small, room) == (List{1500}));
-  CHECK(rows(with([](mqb::prefill::Cut& c) { c.even = 64; }), small, room) == (List{768, 732}));
-  CHECK(rows(with([](mqb::prefill::Cut& c) { c.even = 256; }), small, room) == (List{768, 732}));
-  CHECK(rows(with([](mqb::prefill::Cut& c) { c.even = 1024; }), small, room) == (List{1024, 476}));
-  CHECK(rows(with([](mqb::prefill::Cut& c) { c.even = 64, c.even_from = 2000; }), small, room) == (List{1500}));
+  CHECK(rows(with([](mqb::prefill::Cut& c) { c.rows[0].even = 64; }), small, room) == (List{768, 732}));
+  CHECK(rows(with([](mqb::prefill::Cut& c) { c.rows[0].even = 256; }), small, room) == (List{768, 732}));
+  CHECK(rows(with([](mqb::prefill::Cut& c) { c.rows[0].even = 1024; }), small, room) == (List{1024, 476}));
+  CHECK(rows(with([](mqb::prefill::Cut& c) { c.rows[0].even = 64, c.rows[0].even_least = 2000; }), small, room) == (List{1500}));
+  const auto over_two = [&](uint32_t lanes) {
+    return with([lanes](mqb::prefill::Cut& c) { c.lanes = lanes, c.rows[0].even = 64, c.rows[0].even_over = 2; });
+  };
+  CHECK(rows(over_two(4), small, room) == (List{768, 732}) && rows(over_two(1), small, room) == (List{1500}));
+  CHECK(rows(over_two(4), one, room) == (List{2048, 2048, 2048, 56}));   // more than two chunks hold: in order
+  // an even share between two lengths of a prompt, the last walk of a longer one filled in order
+  const mqb::prefill::Cut between = with([](mqb::prefill::Cut& c) { c.rows = {{0, 2048}, {2049, 4096, 64, 0, 2049}, {4900, 4096}}; });
+  CHECK(rows(between, small, room) == (List{1500}));
+  CHECK(rows(between, {{.request = 0, .n = 3000}}, room) == (List{1536, 1464}));
+  CHECK(rows(between, {{.request = 0, .n = 4899}}, room) == (List{2496, 2403}));
+  CHECK(rows(between, {{.request = 0, .n = 4900}}, room) == (List{4096, 804}));
+  CHECK(rows(between, {{.request = 0, .n = 3000, .to_read = 9000}}, room) == (List{3000}));
+  CHECK(rows(between, {{.request = 0, .n = 1500, .to_read = 4000}}, room) == (List{1500}));
+  CHECK(rows(between, {{.request = 0, .n = 4899}}, {.rows = 2048, .requests = 8}) == (List{2048, 2048, 803}));
   const std::vector<RunAt> two{{.request = 0, .n = 1000}, {.request = 1, .n = 1500}};
   CHECK(rows(base, two, room) == (List{2024, 476}));   // 1048 rows of the second, down to 1024
   CHECK(rows(with([](mqb::prefill::Cut& c) { c.multiple = 1; }), two, room) == (List{2048, 452}));
@@ -385,7 +402,7 @@ void muse() {
     const mqb::prefill::Cut l0 = mqb::prefill::cut_of(model::kQwen38, cards, mqb::prefill::Pass::L0, false);
     CHECK_EQ(wide.rows.size(), 1u);
     CHECK_EQ(wide.rows[0].rows, 16384u);
-    CHECK(l0.rows.empty());
+    CHECK(l0.rows.empty() == (cards == 1) && (cards == 1 || l0.rows[0].rows == kAny));   // the scratch's
     const auto of = [&](const mqb::prefill::Cut& c, uint32_t scratch, uint32_t n) {
       return chunk_rows(plan_of(runs_at({{0, n}}), c, {.rows = scratch, .requests = 8, .image = true}, cards));
     };
@@ -429,7 +446,9 @@ void qwen4() {
       // chunks of 2,048 rows up to a walk of them, then 4,096; from 32,768 ids on a quarter of the prompt in whole 2,048
       // rows, at most the scratch
       const uint32_t quarter = std::max((n + 3) / 4 + q4::kPfC - 1, q4::kPfCWide) / q4::kPfC * q4::kPfC;
-      const uint32_t cap = n <= q4::kTpPfChunks * q4::kPfC ? q4::kPfC : n < 32768 ? q4::kPfCWide : std::min(quarter, scratch);
+      // ... and two halves from 2,817 to 3,328 ids
+      const uint32_t cap = n >= 2817 && n <= 3328 ? ((n + 1) / 2 + 63) / 64 * 64
+                           : n <= q4::kTpPfChunks * q4::kPfC ? q4::kPfC : n < 32768 ? q4::kPfCWide : std::min(quarter, scratch);
       std::vector<Rows> engine;
       for (uint32_t at = 0; at < n; at += cap)
         engine.push_back({uint32_t(engine.size()), 0, base + at, std::min(cap, n - at)});
@@ -449,6 +468,43 @@ void qwen4() {
         if (snap > r.pos && snap < r.pos + r.n) r.snaps = point;
       holds(plan_of(runs, cut, room), runs, cut, room, 2, 0);
     }
+}
+
+// The lengths at which a model's prompt goes in two halves on two cards, on both passes, and what stands on either side.
+void halves() {
+  const mqb::prefill::Room room{.rows = 4096, .requests = 8, .image = true};
+  const auto cut = [&](const model::Settings& m, uint32_t n, List want) {
+    for (const mqb::prefill::Pass pass : {mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8})
+      CHECK(chunk_rows(plan_of(runs_at({{0, n}}), mqb::prefill::cut_of(m, 2, pass, false), room)) == want);
+  };
+  cut(model::kMistral5, 1856, {1856}), cut(model::kMistral5, 1857, {960, 897}), cut(model::kMistral5, 3584, {1792, 1792});
+  cut(model::kMistral5, 3585, {1856, 1729}), cut(model::kMistral5, 4096, {2048, 2048});
+  cut(model::kMistral5, 4300, {2048, 2048, 204}), cut(model::kMistral5, 4500, {2304, 2196}), cut(model::kMistral5, 4899, {2496, 2403});
+  cut(model::kMistral5, 4900, {4096, 804});
+  cut(model::kQwen4, 2112, {2048, 64}), cut(model::kQwen4, 2113, {1088, 1025}), cut(model::kQwen4, 3072, {1536, 1536});
+  cut(model::kQwen4, 3073, {2048, 1025});
+  cut(model::kFlashNext, 2816, {2048, 768}), cut(model::kFlashNext, 2817, {1472, 1345}), cut(model::kFlashNext, 3329, {2048, 1281});
+}
+
+// A walk's chunks share calls where every run of it begins below the position the cut names, the call's memory holds their rows and no
+// chunk waits for a lane.
+void shared_calls() {
+  mqb::prefill::Cut cut{.lanes = 2, .multiple = 64, .runs = 8};
+  cut.rows = {{.from = 0, .rows = 2048, .even = 64, .together = 20480}};
+  mqb::prefill::Room room{.rows = 2048, .requests = 8, .image = true, .together = 4096, .together_from = 64};
+  const auto rows = [&](std::vector<RunAt> runs) { return plan_of(runs, cut, room).chunks.front().together; };
+  CHECK_EQ(rows({{.n = 3000}}), 3000u);
+  CHECK_EQ(plan_of({{.n = 3000}}, cut, room).chunks.front().widest, 3000u);
+  CHECK_EQ(rows({{.pos = 20479, .n = 3000}}), 3000u);
+  CHECK_EQ(rows({{.pos = 20480, .n = 3000}}), 0u);
+  CHECK_EQ(rows({{.pos = 960, .n = 960}, {.request = 1, .n = 960}}), 1920u);
+  CHECK_EQ(rows({{.pos = 960, .n = 960}, {.request = 1, .pos = 30000, .n = 960}}), 0u);
+  CHECK_EQ(rows({{.n = 900}, {.request = 1, .n = 900}}), 0u);   // the second chunk's rows would not begin on a multiple
+  CHECK_EQ(plan_of({{.n = 60}}, cut, room).chunks.front().together, 0u);   // one chunk
+  room.together = 2999;
+  CHECK_EQ(rows({{.n = 3000}}), 0u);
+  room.together = 4096, cut.rows[0].together = 0;
+  CHECK_EQ(rows({{.n = 3000}}), 0u);
 }
 
 void inkling2() {
@@ -502,12 +558,14 @@ void start_calls() {
 
 int main() {
   start_calls();
+  shared_calls();
   every_plan();
   every_value();
   qwen38_one();
   qwen38_points();
   muse();
   qwen4();
+  halves();
   inkling2();
   std::puts("xmx_caesar_cut_test: ok");
   return 0;

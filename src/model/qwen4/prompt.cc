@@ -20,6 +20,7 @@
 #include "mqb/blocks/experts.h"
 #include "mqb/blocks/gated_delta.h"
 #include "mqb/blocks/linear.h"
+#include "mqb/blocks/step_product.h"
 #include "mqb/blocks/sparse_attention.h"
 #include "kernels/attention/kernels.h"
 #include "kernels/delta/kernels.h"
@@ -46,6 +47,7 @@
 #include "mqb/prefill/gemm_l0.h"
 #include "mqb/prefill/host_rows.h"
 #include "mqb/prefill/inputs.h"
+#include "mqb/prefill/int4_products.h"
 #include "mqb/prefill/int8.h"
 #include "mqb/prefill/profile.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
@@ -63,6 +65,9 @@ namespace {
 
 using kernels::residual::HcSrc;
 using mqb::blocks::matrix;
+using mqb::blocks::Operand;
+using mqb::blocks::ProductFacts;
+using mqb::blocks::PromptProduct;
 using mqb::prefill::arg_val;
 using mqb::prefill::Phase;
 using mqb::prefill::PtrArg;
@@ -102,16 +107,6 @@ MoeCounts& moe_counts() {
 }
 constexpr uint32_t kHdrCount = 4;   // experts/prompt_sort.cl's H_COUNT: expert e's rows at hdr[4 + e]
 
-// Columns [n0, n0 + ns) of an int4 weight as bf16 [K][ns]; a last slab may be narrower than the shared unpacker's.
-template <class Launch>
-void int4_slab(mqb::prefill::KernelCache& kc, Launch&& launch, const mqb::blocks::Matrix& w, void* to, uint32_t n0,
-               uint32_t ns, bool block_store) {
-  if (!kernels::linear::pf_int4_slab_tail(w.N)) return mqb::blocks::unpack_int4(kc, launch, w, to, n0, block_store);
-  mqb::blocks::run(kc, launch,
-                   {kernels::linear::pf_int4_slab_variant(w.K, w.N, block_store, w.layout), "linear_unpack_int4", 0, ns / 16, w.K / 64},
-                   w.data, w.scales, to, n0, ns);
-}
-
 // Whether a chunk of C rows can have its gated residuals split by rows: more than the small products take, card 0's rows
 // whole 256-row tiles (the up-mix pads its rows, and card 0's padding would write card 1's x). Asked by the chunk's
 // rows alone: the settings name no number of chunks.
@@ -145,9 +140,9 @@ struct Q4ChunkWalk::Walk {
     check();
     fill_ple();
     if (k_.ring)   // the deferred pieces: on the card's copy list, in the order of the crossings recorded around them
-      ahead_.emplace(*k_.ring, part_.first, part_.end, d_.experts, [this](const auto& append) {
+      ahead_.emplace(part_.experts.reader(*k_.ring, [this](const auto& append) {
         at_->beside([&](void* list) { append(static_cast<ze_command_list_handle_t>(list)); });
-      });
+      }));
   }
 
   // The chunk's rows as one run: the first run's state, every run's rows
@@ -190,7 +185,7 @@ struct Q4ChunkWalk::Walk {
                                    mine_);
     // the rotation mailbox starts empty: a chunk whose block crossed on the copy engine leaves words in it past its
     // routed rows. The peer's first word of this chunk follows its wait for this card's first crossing
-    if (t_.rot_box && !k_.turned_apart) cx_.zero(t_.rot_box, size_t(pf_tiles(d_, run_.C)) * kPfTm * 64 * 4);
+    if (t_.rot_box && !k_.turned_apart) cx_.zero(t_.rot_box, size_t(pf_tiles(d_, std::max(run_.C, k_.together))) * kPfTm * 64 * 4);
     mqb::prefill::files_over(cx_, *k_.chunk, x_(), size_t(d_.hidden) * 2, r0_, r0_ + mine_);   // the pictures' rows over them
     src_ = HcSrc::Embed;
   }
@@ -432,7 +427,7 @@ struct Q4ChunkWalk::Walk {
     if (u % 2 && !d_.dense()) {   // the router over this card's rows while their x crosses, then their route rows
       route(l, L, xo_(), mine_, r0_);
       send(cross::kRouteRows, u,
-           {{cross::kLayerRoutes, cross::kRouteLanding, pf_route_at(l, R_) + size_t(r0_) * kRouteWords * 4,
+           {{cross::kLayerRoutes, cross::kRouteLanding, pf_route_at(l, R_) + size_t(k_.route_row + r0_) * kRouteWords * 4,
              size_t(r0_) * kRouteWords * 4, size_t(mine_) * kRouteWords * 4}});
     }
   }
@@ -444,7 +439,7 @@ struct Q4ChunkWalk::Walk {
     cx_.layer(l);
     if (u % 2 == 0) return mixer_rest(l, part_.layer(l));
     // the other card's words; and its own have left: they are written over behind this part
-    if (d_.forms.int3(l)) arrived(cross::kRotation, u);
+    if (rotates(l)) arrived(cross::kRotation, u);
     moe(l, part_.layer(l), MoePart::Second);
     pending_layer_ = int(l);
   }
@@ -456,11 +451,17 @@ struct Q4ChunkWalk::Walk {
   void* cross_base(uint32_t buffer) const { return q4_cross_base(p_, t_, buffer); }
   // Unit u's rows of a group, written by this card's launches so far, go to the cards the group names.
   void send(cross::Group group, uint32_t u, const std::vector<cross::Block>& blocks) {
-    at_->send(cross::crossing(group, u, cards_, blocks));
+    at_->send(cross::crossing(group, u, cards_, blocks, sent_by(group, u)));
   }
   // The launches behind this read the other cards' rows of the group (and, of a group whose rows this card writes
   // again right behind, write over the ones it sent).
-  void arrived(cross::Group group, uint32_t u) { at_->arrive(cross::crossing(group, u, cards_, {})); }
+  void arrived(cross::Group group, uint32_t u) { at_->arrive(cross::crossing(group, u, cards_, {}, sent_by(group, u))); }
+  // The one card that has a part of unit `u`'s sums, a MoE block whose experts lie whole on it; nothing: every card has one.
+  std::optional<uint32_t> sent_by(cross::Group group, uint32_t u) const {
+    return group == cross::kSums && u % 2 && !d_.dense() ? part_.experts.sums_of(u / 2) : std::nullopt;
+  }
+  // An int3 layer whose rotation has a block that lies across the cut between the cards.
+  bool rotates(uint32_t l) const { return tp_ && d_.forms.int3(l) && part_.experts.widths(l).split; }
   // `bytes` from `from` on in this card's buffer, into the same place of the receiver's.
   cross::Block same(cross::Buffer buffer, const void* from, size_t bytes) const {
     const size_t at = size_t(static_cast<const uint8_t*>(from) - static_cast<const uint8_t*>(cross_base(buffer)));
@@ -499,7 +500,7 @@ struct Q4ChunkWalk::Walk {
     const uint32_t u = unit_ - 1;
     cx_.layer(u / 2);
     arrived(cross::kSums, u);
-    fold_ = t_.fold[u & 1u];
+    fold_ = t_.fold[mqb::fiber::UbersMeerFiber::landing_of(u)];
     if (i8_sums_) add_halves(u);
   }
   // Under the row split another card's head reads this card's rows too (mtp_pass)
@@ -682,39 +683,31 @@ struct Q4ChunkWalk::Walk {
     };
   }
   mqb::blocks::CacheRows cache(uint32_t l) const {
-    if (!d_.kv8) return {b().k_layer(l), b().v_layer(l)};
-    return {b().k_layer(l), b().v_layer(l), b().k_scale_layer(l), b().v_scale_layer(l)};
+    return mqb::blocks::cache_rows(b().pool->layer(l));
   }
+  void* idx_keys(uint32_t l) const { return b().pool->layer(l)[mqb::mnemosyne::RowOf::Keys]; }
   // The int8 prompt pass over the int8 cache scores a QSA layer's rows in int8 when the chunk has no dense rows (their
   // flash reads the bf16 q): Qwen3.8's KV8_I8S
   bool i8s() const { return d_.pf_int8 && d_.kv8 && dense() == 0; }
   // the W8A16 export's expert binaries: the int4 names' _X8 builds (kernels::experts::x8_variant)
   std::string x8(const std::string& v) const { return d_.forms.int8() ? kernels::experts::x8_variant(v) : v; }
 
-  // One linear over the chunk (mqb::blocks::PromptLinear) into `out` at pitch `ld`: per slab of 1024 columns, the last one
+  // A bf16 linear over the chunk (mqb::blocks::PromptLinear) into `out` at pitch `ld`: per slab of 1024 columns, the last one
   // zero-padded to whole 256, `unpack` then the product. `unpacked`: the slabs made before. Rows past kPfC take the
   // products' work-groups columns first: past one wave a slab, the plain order reads each row block of x once a wave,
   // not once a slab.
   template <class Unpack>
   void product(const mqb::blocks::Matrix& w, const void* x, uint32_t rows, void* out, uint32_t ld, mqb::blocks::Sums sums,
-               const void* unpacked, Unpack&& unpack, std::optional<mqb::blocks::Gate> gate = {}) {
+               const void* unpacked, Unpack&& unpack) {
     require(w.K % 64 == 0 && w.N % 16 == 0, "a linear is not whole k-groups / tiles");
     require(unpacked || s_.slab.size() >= size_t(w.K) * pf_slab_width(w.N, 0) * 2, "the slab buffer is smaller than [K][slab]");
-    // a short chunk reads the int4 words directly
-    mqb::blocks::PromptLinear l{.w = w, .direct_most = gate ? 0 : direct_rows(), .slab = s_.slab.ptr(), .unpacked = unpacked};
+    mqb::blocks::PromptLinear l{.w = w, .slab = s_.slab.ptr(), .unpacked = unpacked};
     l.product.out = sums;
-    l.product.gate = gate;
     if (wide_) l.product.order = mqb::blocks::DenseProduct::Order::Columns;
     l.record(kc_, go(Phase::kSlabGemm), unpack, rows, R_, x, out, ld);
   }
   // the settings' prompt.direct_rows on this many cards
   uint32_t direct_rows() const { return mqb::prefill::direct_rows(q4_settings(d_), cards_); }
-  // Columns [n0, n0 + ns) of an int4 weight as bf16 [K][ns]
-  auto int4_columns(const mqb::blocks::Matrix& w) {
-    return [this, w](void* to, uint32_t n0, uint32_t ns) {
-      int4_slab(kc_, go(Phase::kSlabDequant), w, to, n0, ns, wide_);
-    };
-  }
   // A bf16 linear {K, N} over tiles at `w`, its columns laid out by `slab`: linear_unpack_bf16, or a hyper-connection
   // block's from its int8 form (residual_hyper_slab_i8, residual_hyper_up_slab_i8) - (w, slab, n0, ns), grid (ns / 16, K / 8). A few slabs
   // that fit the buffer together are all made first, side by side, then the GEMMs: the slab kernel runs in 128
@@ -772,52 +765,20 @@ struct Q4ChunkWalk::Walk {
     });
     relaid_ = w->data;
   }
-  // the linear runs as the int8 walk's (int8_linear)
-  bool i8_linear(const mqb::blocks::Matrix& w) const { return s_.i8 && w.form == mqb::blocks::Matrix::Form::Int4; }
-  // `quantised`: x is already the int8 walk's xq / xs (delta_prompt_head_quant or attention_prompt_gate_quant wrote them); `x8`: x's
-  // int8 rows and scales elsewhere (fin_operands', mixer_in)
-  using X8 = std::pair<const void*, const float*>;
-  void linear(const mqb::blocks::Matrix& w, const void* x, void* out, uint32_t ld, bool bf16_out = false,
-              bool quantised = false, X8 x8 = {}) {
-    const bool i4 = w.form == mqb::blocks::Matrix::Form::Int4;
-    require(i4 ? ((w.layout == 0 || (w.layout == 4 && d_.forms.int8())) && w.scales)
-               : w.form == mqb::blocks::Matrix::Form::Bf16,
-            "a Qwen3.8-Flash-Next dense linear is int4 GPTQ layout 0 (the W8A16 export's int8 layout 4) with its "
-            "scales, or bf16 tiled");
-    require(i4 == (d_.forms.dense == model::Q4Form::Int4), "the linear's form is not the descriptor's dense arm");
-    require(!(quantised || x8.first) || (s_.i8 && i4), "activations quantised for a linear outside the int8 walk");
-    const auto cached = part_.mixer_weights.find(w.data);   // its slabs made at load
-    const void* const unpacked = cached == part_.mixer_weights.end() ? nullptr : cached->second;
-    const mqb::blocks::Sums sums = bf16_out ? mqb::blocks::Sums::Bf16 : mqb::blocks::Sums::F32;
-    if (s_.i8 && i4)
-      int8_linear(w, x, out, ld, sums, quantised, x8, unpacked);
-    else if (i4)
-      product(w, x, rows_, out, ld, sums, unpacked, int4_columns(w));
-    else
-      bf16_linear(bf16_slab(w.K, w.N), w.data, w.K, w.N, x, out, ld, sums);
+  // The chunk's product with one of the layers' linears over the rows that lie at `x` where they are bf16, a row of its output `ld`
+  // values behind the one before: over an int4 weight (the W8A16 export's int8 one) the shared product, in the form of `kind` (none: a
+  // dense MLP's, which no pass has in int8), over a bf16 one in tiles this walk's slabs.
+  PromptProduct linear(std::optional<ProductKind> kind, const mqb::blocks::Matrix& w, void* x, uint32_t ld, mqb::blocks::Sums sums) {
+    const ProductFacts facts{.dense = {.out = sums}, .turned = sums, .pitch = ld, .gate_unpacks = true};
+    require((w.form == mqb::blocks::Matrix::Form::Int4) == (d_.forms.dense == model::Q4Form::Int4) &&
+                (w.form == mqb::blocks::Matrix::Form::Int4 || w.form == mqb::blocks::Matrix::Form::Bf16),
+            "a dense linear is neither int4 nor bf16 tiles, or not in the descriptor's form");
+    if (w.form == mqb::blocks::Matrix::Form::Int4) return products_.of(kind, w, rows_, x, facts);
+    return {.w = w, .x = {.K = w.K, .at = {.bf16 = x}}, .facts = facts};
   }
-  // desc.pf_int8: the rotated int8 product (mqb::blocks::PromptInt8, mqb/prefill/int8.h's scales) into `out` at pitch
-  // ld, over pad256 of the chunk's rows. `unpacked`: the weight's int8 slabs made at load (prepare_mixer_slabs).
-  // `quantised`: the producer wrote the rows into xq / xs (delta_prompt_head_quant, attention_prompt_gate_quant).
-  void int8_linear(const mqb::blocks::Matrix& w, const void* x, void* out, uint32_t ld, mqb::blocks::Sums sums, bool quantised,
-                   X8 x8, const void* unpacked) {
-    mqb::prefill::Int8State& q = *s_.i8;
-    const uint32_t Mp = pf_pad256(rows_), Kq = mqb::prefill::int8_padded_k(w.K);
-    require(Mp <= R_ && Kq <= q.max_k() && q.chunk_cap() >= R_, "an int8 linear outside the int8 walk's rows or K");
-    require(w.N % 256 == 0, "an int8 linear's last slab is padded");
-    require(!quantised || w.K == Kq, "a quantised linear's K is not whole rotation blocks");
-    const std::pair<l0::Mem, l0::Mem>& sc = q.scales(cx_, kc_, w);   // prepare_pf_int8's
-    if (!quantised && !x8.first)
-      mqb::blocks::RotatedRows{w.K}.record(kc_, go(Phase::kI8Quant), Mp, x, q.signs_f32(Kq).ptr(), q.xq().ptr(),
-                                       q.xs().ptr());
-    const mqb::blocks::PromptInt8 l{.weight = {w, q.sign_bits(Kq).ptr(), sc.second.ptr()},
-                               .scales = sc.first.ptr(),
-                               .out = sums,
-                               .slab = q.w8_slab().ptr(),
-                               .unpacked = unpacked};
-    l.record(kc_, [&](l0::Kernel& k, uint32_t gx, uint32_t gy) {
-      go(k.name() == "linear_prompt_int8_requant" ? Phase::kI8Requant : Phase::kI8Gemm)(k, gx, gy);
-    }, Mp, x8.first ? x8.first : q.xq().ptr(), x8.first ? x8.second : q.xs().ptr(), out, ld);
+  void record(const PromptProduct& p, void* out) {
+    if (p.w.form == mqb::blocks::Matrix::Form::Int4) return products_.record(cx_, kc_, p, rows_, out);
+    bf16_linear(bf16_slab(p.w.K, p.w.N), p.w.data, p.w.K, p.w.N, p.x.at.bf16, out, p.facts.pitch, p.facts.dense.out);
   }
 
   // residual_hyper_combine_norm(ctrl, H, src, inj, norm_w, xn) at M = the scratch's rows, grid (4, C): folds what is pending, then (norm)
@@ -896,7 +857,7 @@ struct Q4ChunkWalk::Walk {
   }
   // The operands layer l's fin feeds from its fp32 x (pf_fp32): the mixer's (`mlp` false) or the MoE's
   uint32_t fin_ops(uint32_t l, bool mlp) const {
-    if (!mlp) return pf_fp32(d_, mqb::prefill::kQ4MixerX) ? uint32_t(mqb::prefill::kQ4MixerX) : 0u;
+    if (!mlp) return pf_fp32(d_, mqb::prefill::kQ4MixerX) && products_.forms().int8(ProductKind::Mixers, whole_.C) ? uint32_t(mqb::prefill::kQ4MixerX) : 0u;
     return (pf_fp32(d_, mqb::prefill::kQ4ExpertX) ? uint32_t(mqb::prefill::kQ4ExpertX) : 0u) |
            (tp_ && d_.forms.int3(l) && pf_fp32(d_, mqb::prefill::kQ4Int3) ? uint32_t(mqb::prefill::kQ4Int3) : 0u);
   }
@@ -924,18 +885,16 @@ struct Q4ChunkWalk::Walk {
     return 3;
   }
   // After the fin over this card's rows, the operands of its fp32 x: the mixer's int8 rows (linear_prompt_int8_quant _F32: the
-  // rotation, one scale a row, K zero-extended to whole 1024 blocks) for its first linear (x8_), an int3 layer's rotated
+  // rotation, one scale a row, K zero-extended to whole 1024 blocks) for its first linear (mixer_in), an int3 layer's rotated
   // rows (experts_rotate_int3_x_quant) for the routed experts (xr8_); the experts' 64-column groups the fin wrote itself (xe8_).
   void fin_operands(uint32_t ops) {
     const PfXRows xr = pf_x_rows(d_, R_);
-    const uint32_t H = d_.hidden, Kq = mqb::prefill::int8_padded_k(H), mine = rsplit_ ? mine_ : rows_;
+    const uint32_t H = d_.hidden, mine = rsplit_ ? mine_ : rows_;
     const size_t r0 = r0_;
     if (ops & mqb::prefill::kQ4MixerX) {
-      launch(kc_(kernels::fp32_form(kernels::linear::pf_quant_had_variant(H), true), "linear_prompt_int8_quant"),
-          pf_pad256(mine), 1, 1,
-             {PtrArg(xat(xr.xf) + r0 * H * 4), PtrArg(s_.i8->signs_f32(Kq).ptr()), PtrArg(xat(xr.q) + r0 * Kq),
-              PtrArg(xat(xr.s) + r0 * 4), arg_val(H)});
-      mqb::prefill::profile_wait(cx_, Phase::kI8Quant);
+      const Operand x = turned_x().from(r0_);
+      mqb::blocks::RotatedRows{.K = H, .f32 = true}.record(kc_, go(Phase::kI8Quant), pf_pad256(mine), xat(xr.xf) + r0 * H * 4, x.at.signs,
+                                                      x.at.values, x.at.scales);
       x8_ = true;
     }
     xe8_ = (ops & mqb::prefill::kQ4ExpertX) != 0;
@@ -945,6 +904,12 @@ struct Q4ChunkWalk::Walk {
       mqb::prefill::profile_wait(cx_, Phase::kMoeGather);
       xr8_ = true;
     }
+  }
+  // the mixer's int8 rows of the chunk's x beside it
+  Operand turned_x() const {
+    const PfXRows xr = pf_x_rows(d_, R_);
+    return {Operand::Form::Rotated, d_.hidden,
+            {.values = xat(xr.q), .scales = xat(xr.s), .signs = s_.i8->signs_f32(mqb::prefill::int8_padded_k(d_.hidden)).ptr()}};
   }
   // the pieces of fin_operands' rows that cross with x's under the row split (tp_hc)
   void fin_pieces(uint32_t ops, std::vector<cross::Block>& ps) const {
@@ -1126,22 +1091,23 @@ struct Q4ChunkWalk::Walk {
 
   void loaded(uint32_t l, const Q4Layer& L) const {
     require(L.hc_attn && L.hc_mlp &&
-                (d_.dense() ? L.mlp_gate_up && L.mlp_down : L.router && ((L.gate_up && L.down) || L.expert_row) && L.shared),
+                (d_.dense() ? L.mlp_gate_up && L.mlp_down : L.router && (!part_.experts.here(l) || (((L.gate_up && L.down) || part_.experts.table()) && L.shared))),
             "layer " + std::to_string(l) + " is not fully loaded");
   }
 
   // A dense layer's MLP: gate||up with the SiLU in the products' epilogue straight into h (bf16 [C][I]), then down by
-  // linear() into the partials (tp: this card's fold slice, then the crossing) - the next combine folds them (_S1).
+  // record() into the partials (tp: this card's fold slice, then the crossing) - the next combine folds them (_S1).
   void mlp(const Q4Layer& L) {
     const mqb::blocks::Matrix gu = matrix(L.mlp_gate_up);
     const uint32_t N = gu.N, I = N / 2;
     require(gu.form == mqb::blocks::Matrix::Form::Int4 && gu.layout == 0 && gu.scales && N % kPfSlab == 0 &&
                 s_.h.size() >= size_t(R_) * I * 2,
             "the dense gate||up is not int4 layout 0 in whole slabs, or h does not hold [C][I]");
-    product(gu, x_(), rows_, s_.h.ptr(), I, mqb::blocks::Sums::Bf16, nullptr, int4_columns(gu),
-            mqb::prefill::silu_gate(cx_, kc_, rows_, mqb::prefill::kPfSmallMaxRows));
+    PromptProduct up = linear({}, gu, x_(), I, mqb::blocks::Sums::Bf16);
+    products_.silu(cx_, kc_, up, rows_);
+    record(up, s_.h.ptr());
     slices_ = row_out();
-    linear(matrix(L.mlp_down), s_.h.ptr(), slices_, pf_ld(d_.hidden));
+    record(linear({}, matrix(L.mlp_down), s_.h.ptr(), pf_ld(d_.hidden), mqb::blocks::Sums::F32), slices_);
     src_ = HcSrc::Slices;
     if (tp_) cross();
   }
@@ -1240,15 +1206,13 @@ struct Q4ChunkWalk::Walk {
     mqb::prefill::profile_wait(cx_, Phase::kNorm);
   }
 
-  // The mixer's first linear (qkv||z, q||gate||k||v) over x into the partials: from the int8 rows fin_operands made of
-  // the fin's fp32 x where it did (x8_)
-  void mixer_in(const mqb::blocks::Matrix& w, uint32_t ld, bool bf16_out = false) {
-    X8 x8;
-    if (std::exchange(x8_, false)) {
-      const PfXRows xr = pf_x_rows(d_, R_);
-      x8 = {xat(xr.q), reinterpret_cast<const float*>(xat(xr.s))};
-    }
-    linear(w, x_(), s_.partials.ptr(), ld, bf16_out, false, x8);
+  // The mixer's first linear (qkv||z, q||gate||k||v) over x into the partials: over int8 rows where the pass has the mixers in int8,
+  // those fin_operands made of the fin's fp32 x where it did (x8_)
+  void mixer_in(const mqb::blocks::Matrix& w, uint32_t ld, mqb::blocks::Sums sums = mqb::blocks::Sums::F32) {
+    PromptProduct p = linear(ProductKind::Mixers, w, x_(), ld, sums);
+    if (std::exchange(x8_, false)) p.x = turned_x();
+    else p.makes_rows();
+    record(p, s_.partials.ptr());
   }
   // A mixer in two parts: the linears that read the chunk's x (a QSA mixer's K / V and selection rows too), then what
   // reads their rows in the scratch, up to its output. Another chunk's gated residual writes nothing the first part
@@ -1270,30 +1234,29 @@ struct Q4ChunkWalk::Walk {
     // A chunk past kPfSmallMaxRows rows (linear_prompt_bf16): the partials as the bf16 words the recurrent block's front and head round
     // them to (gdn.cc qkvz_bf16) - bitwise, half the bytes. Shorter chunks keep fp32 (linear_prompt_bf16_short).
     const bool zb = mqb::prefill::qkvz_bf16(rows_);
-    mixer_in(matrix(L.gdn_qkvz), pf_ld(c_.qkvz_n()), zb);
+    mixer_in(matrix(L.gdn_qkvz), pf_ld(c_.qkvz_n()), zb ? mqb::blocks::Sums::Bf16 : mqb::blocks::Sums::F32);
     // a||b by the dense GEMM, rows at pitch kPfAbPitch (256) read by delta_prompt_gate's _AB256 build (tp: every row holds
     // both cards' heads, the gate reads the card's from tp_ab_col on; ab_: tp_hc ran it, the peer's rows landed)
     if (!ab_) tiled_gemm(matrix(L.gdn_ab), s_.ab.as<float>());
   }
   void gdn_rest(uint32_t l, const Q4Layer& L) {
     const bool zb = mqb::prefill::qkvz_bf16(rows_);
-    const bool had = i8_linear(matrix(L.gdn_out));   // the head writes out_proj's int8 activations (delta_prompt_head_quant)
-    run_each([&] { gdn_rows(l, L, zb, had); }, l);
+    const PromptProduct out = mixer_out(matrix(L.gdn_out));
+    run_each([&] { gdn_rows(l, L, zb, out.x); }, l);
     ab_ = nullptr;
-    mixer_out(matrix(L.gdn_out), had);
+    mixed(out);
   }
-  // the GDN chain over the chunk's (a run's) rows of qkv||z (bf16 words: `zb`) and a||b, its gated head into attn_out,
-  // in calls of at most prompt.recurrent_call_rows rows; `had`: the head's rows rotated and quantised into the int8 walk's xq / xs
-  void gdn_rows(uint32_t l, const Q4Layer& L, bool zb, bool had) {
+  // the GDN chain over the chunk's (a run's) rows of qkv||z (bf16 words: `zb`) and a||b, its gated head into `out`,
+  // in calls of at most prompt.recurrent_call_rows rows; `out`: the head's rows as out_proj reads them
+  void gdn_rows(uint32_t l, const Q4Layer& L, bool zb, const Operand& out) {
     const GdnScratchSizes g = gdn_scratch_sizes(R_);
     const uint32_t w = q4_settings(d_).prompt.recurrent_call_rows->at(cards_).rows;
-    const size_t qkvz_row = size_t(pf_ld(c_.qkvz_n())) * (zb ? 2 : 4), ab_row = size_t(kernels::linear::kPfAbPitch) * 4,
-                 y_row = size_t(c_.gdn_z_n()) * 2;
+    const size_t qkvz_row = size_t(pf_ld(c_.qkvz_n())) * (zb ? 2 : 4), ab_row = size_t(kernels::linear::kPfAbPitch) * 4;
     const std::string pb = zb ? "_PB" : "";   // qkv||z as the bf16 words the front and the head round it to
     mqb::blocks::PromptDelta delta;
     delta.heads = {c_.gdn_k_heads, c_.gdn_v_heads};
     delta.front = kernels::delta::pf_gdn_front_variant(c_.gdn_k_heads, c_.gdn_v_heads) + "_PL" + pb;
-    delta.intra = mqb::prefill::gdn_intra_variant(c_, had);
+    delta.intra = mqb::prefill::gdn_intra_variant(c_, out.form != Operand::Form::Bf16);
     delta.head = kernels::delta::pf_gated_head_variant(c_.gdn_k_heads, c_.gdn_v_heads) + (c_.gate_silu ?
         "_OB" : "_SIG_OB") + pb;
     delta.words = zb;
@@ -1318,23 +1281,18 @@ struct Q4ChunkWalk::Walk {
     delta.s.out = carve(g.o);
     require(off == g.total() && (R_ == s_.rows ? off == s_.gdn.size() : off <= s_.gdn.size()),
             "the GDN scratch is not gdn_scratch_sizes'");   // a kPfC-row walk on a wider scratch: its first bytes
-    const uint32_t K = c_.gdn_z_n();
-    if (had) {
-      delta.signs = s_.i8->signs_f32(K).ptr();
-      delta.head = kernels::fp32_form(delta.head, pf_fp32(d_, mqb::prefill::kQ4Head, tp_));
-    }
+    delta.head = out.of({{delta.head}, {kernels::fp32_form(delta.head, pf_fp32(d_, mqb::prefill::kQ4Head, tp_))}}).binary;
+    delta.signs = static_cast<const float*>(out.written().signs);
     std::vector<mqb::blocks::PromptDelta::Call> calls;
     for (uint32_t p = 0; p < run_.C; p += w) {
       mqb::blocks::PromptDelta::Call c{.pos = run_.pos + p, .n = std::min(w, run_.C - p)};
       c.qkvz = run_rows(s_.partials, qkvz_row) + p * qkvz_row;
       c.ab = reinterpret_cast<const float*>((ab_ ? ab_ + run_.row0 * ab_row : run_rows(s_.ab, ab_row)) + p * ab_row) +
              (tp_ ? tp_ab_col(c_, rank_) : 0);
-      if (had) {
-        c.values = run_rows(s_.i8->xq(), K) + size_t(p) * K;
-        c.scales = run_rows(s_.i8->xs(), 4) + size_t(p) * 4;
-      } else {
-        c.y = run_rows(s_.attn_out, y_row) + p * y_row;
-      }
+      const Operand::Places to = out.written(run_.row0 + p);
+      c.y = to.bf16;
+      c.values = to.values;
+      c.scales = static_cast<float*>(to.scales);
       calls.push_back(c);
     }
     delta.record(kc_, mqb::prefill::delta_launches(cx_),
@@ -1420,7 +1378,7 @@ struct Q4ChunkWalk::Walk {
     void* idx_f32 = run_rows(s_.idx_f32, size_t(pf_ld(d_.idx_n())) * 4);
     const std::string qv = kernels::sparse_attention::pf_qsa_variant(R_, false, sh());
     sparse(run_.pos, run_.C).prep(mqb::prefill::block_kernels(kc_), go(), ctrl(), idx_f32, L.qsa_small.ptr(), b().rope(part_.rope),
-                              {b().idx_keys_layer(l), b().tail_layer(l)}, {.q = idx_q_()}, behind_sparse());
+                              {idx_keys(l), b().tail_layer(l)}, {.q = idx_q_()}, behind_sparse());
     // sparse_attention_select_ring(ctrl, idx_f32, tail) - grid (1, 8): the last min(8, C) raw keys, after every read of the ring
     const auto ring = [&] {
       void* const rows = run_rows(s_.idx_f32, size_t(pf_ld(d_.idx_n())) * 4);
@@ -1452,11 +1410,11 @@ struct Q4ChunkWalk::Walk {
       send(cross::kSelection, unit_, {{cross::kSelectionRows, cross::kSelectionRows, dst, dst, size_t(n) * lrow}});
     }
   }
-  // The sparse attention of rows from `pos` on (mqb/blocks/sparse_attention.h): the indexer's binary, prompt rows of at
-  // most kPfSelDeepRows that see many blocks take the best of each slice first.
+  // The sparse attention of rows from `pos` on (mqb/blocks/sparse_attention.h): the indexer's binary, a chunk of
+  // few rows that see many blocks takes the best of each slice first.
   mqb::blocks::SparseAttention sparse(uint32_t pos, uint32_t rows) const {
     const std::string v = kernels::sparse_attention::pf_qsa_variant(R_, false, sh()), kv = kv_name(v);
-    const bool deep = pf_select_deep(pos, rows);
+    const bool deep = pf_select_deep(d_, cards_, pos, rows);
     mqb::blocks::SparseAttention s;
     s.select.prep = {.binary = kv, .entry = "sparse_attention_select_prep", .x = d_.idx_heads + 1, .y = rows};
     s.select.score = {.binary = kv, .entry = "sparse_attention_select_score", .lanes = kernels::sparse_attention::kScoreWg};
@@ -1501,7 +1459,7 @@ struct Q4ChunkWalk::Walk {
     if (!whole && !joined_) ring();
     sparse(run_.pos, run_.C)
         .chunk(mqb::prefill::block_kernels(kc_), mqb::prefill::GroupLaunches{cx_}, shape, pos, n, uint32_t(area / stride),
-               kernels::sparse_attention::kPfScoreRows, {b().idx_keys_layer(l)}, room, behind_sparse(), words,
+               kernels::sparse_attention::kPfScoreRows, {idx_keys(l)}, room, behind_sparse(), words,
                    [&](auto&& score) {
                  if (!whole) return score();
                  cx_.group({run_.ctl}, [&] {
@@ -1557,25 +1515,18 @@ struct Q4ChunkWalk::Walk {
     // attention_prompt_gate_kv8, the same arguments, o un-rotated first
     const std::string gv = tp_ ?
         kernels::attention::tp_pf_gate_variant(sh()) : kernels::attention::pf_gate_shape_variant(sh());
-    // the int8 pass: the gate's rows rotated and quantised straight into o_proj's int8 activations (attention_prompt_gate_quant /
-    // _kv8_had, the words and scales linear_prompt_int8_quant makes of attn_out) - grid (1, C), a row a work-group
-    if (i8_linear(matrix(L.qsa_o))) {
-      const uint32_t K = L.qsa_o.K;
-      const bool f32 = pf_fp32(d_, mqb::prefill::kQ4Gate, tp_);   // the gate's fp32 product rotated (_F32)
-      mqb::blocks::AttentionGate{kernels::fp32_form(d_.kv8 ? kernels::kv8_variant(gv) : gv, f32), c_.q_heads, d_.kv8}.values(
-          kc_, go(), s_.o.ptr(), s_.partials.ptr(), s_.i8->signs_f32(K).ptr(), s_.i8->xq().ptr(), s_.i8->xs().ptr(),
-          run_.C, pf_head_rows(R_));
-      mixer_out(matrix(L.qsa_o), true);
-      return;
-    }
-    mqb::blocks::AttentionGate{d_.kv8 ? kernels::kv8_variant(gv) : gv, c_.q_heads, d_.kv8}.record(
-        kc_, go(), s_.o.ptr(), s_.partials.ptr(), s_.attn_out.ptr(), run_.C, pf_head_rows(R_));
-    mixer_out(matrix(L.qsa_o));
+    // rows that o_proj reads in int8 leave the gate rotated and quantised (attention_prompt_gate_quant / _kv8_quant, the words and scales
+    // linear_prompt_int8_quant makes of attn_out), of its fp32 product where pf_fp32 says so (_F32)
+    const PromptProduct out = mixer_out(matrix(L.qsa_o));
+    const std::string gate = d_.kv8 ? kernels::kv8_variant(gv) : gv;
+    mqb::blocks::AttentionGate{gate, c_.q_heads, d_.kv8}.record(
+        kc_, go(), s_.o.ptr(), s_.partials.ptr(), out.x, kernels::fp32_form(gate, pf_fp32(d_, mqb::prefill::kQ4Gate, tp_)), run_.C, pf_head_rows(R_));
+    mixed(out);
   }
 
-  // Layer l's route rows from `row0` (its rows of s_.routes).
+  // Layer l's route rows from the chunk's row `row0` (its rows of s_.routes).
   uint8_t* route_at(uint32_t l, uint32_t row0) const {
-    return at(s_.routes, pf_route_at(l, R_) + size_t(row0) * kRouteWords * 4);
+    return at(s_.routes, pf_route_at(l, R_) + size_t(k_.route_row + row0) * kRouteWords * 4);
   }
   // The router over `rows` rows of x from `x` into the route rows from `row0`: the dense GEMM, rows at pitch
   // kPfRouterPitch (768); experts_step_table_route's _P<pitch> build (decode's arithmetic, ROUTE_LN = the pitch, one sub-group a
@@ -1583,8 +1534,8 @@ struct Q4ChunkWalk::Walk {
   // a row's x, so the rows are the whole walk's.
   void route(uint32_t l, const Q4Layer& L, const void* x, uint32_t rows, uint32_t row0) {
     tiled_gemm(matrix(L.router), s_.logits.as<float>(), x, rows);
-    launch(kc_(kernels::experts::pf_route_gemm_variant(sh()), "experts_step_table_route"), 1, rows, 1,
-           {PtrArg(s_.logits.ptr()), PtrArg(route_at(l, row0))});
+    mqb::prefill::BlockRecorder to(cx_, kc_);
+    part_.experts.route(l, rows, s_.logits.ptr(), route_at(l, row0), to);
     mqb::prefill::profile_wait(cx_, Phase::kMoeRoute);
   }
   // The MoE block whole, or in two parts (moe_up, rest): an int3 layer's around the crossing of the rotation block
@@ -1600,9 +1551,43 @@ struct Q4ChunkWalk::Walk {
     // a router writes over the layer's before rest() combines by them
     cx_.copy(static_cast<uint8_t*>(t_.routes) + size_t(r0_) * kRouteWords * 4, route_at(l, r0_),
              size_t(mine_) * kRouteWords * 4);
-    if (!d_.forms.int3(l)) return;
+    if (!rotates(l)) return;
     send(cross::kRotation, 2 * l + 1,
          {{cross::kRotStaging, cross::kRotBox, pf_rot_keep(c_, R_).send, 0, size_t(pf_routed_rows(d_, run_.C)) * 64 * 4}});
+  }
+
+  // The rows of the chunks beside this one (with_), where the experts' launches read them: x and the operands made of it behind
+  // this chunk's own, their route rows in the layer's. How many they are.
+  uint32_t rows_beside(uint32_t l, const Q4Layer& L) {
+    const PfXRows x = pf_x_rows(d_, R_);
+    const size_t H = d_.hidden;
+    const bool here = part_.experts.here(l), bf16 = !moe_reads_i8(l);
+    uint32_t rows = 0;
+    for (Walk* w : with_) {
+      const uint32_t n = w->whole_.C;
+      const size_t row = size_t(w->k_.route_row - k_.route_row);
+      if (w->rsplit_) w->peer_rows(2 * l + 1);
+      if (!std::exchange(w->routed_, false) && here) w->route(l, L, w->x_(), n, 0);
+      const auto take = [&](size_t off, size_t bytes) { cx_.copy(xat(off) + row * bytes, w->xat(off), n * bytes); };
+      if (std::exchange(w->xe8_, false) && here) take(x.q, H), take(x.s, H / 64 * 4);
+      if (std::exchange(w->xr8_, false) && here) take(x.qr, H), take(x.sr, H / 64 * 4);
+      if (bf16 && here) take(0, H * 2);
+      rows += n;
+    }
+    return rows;
+  }
+  // ... and their part of the sums, into their own slots.
+  void sums_beside() {
+    const size_t row = size_t(d_.hidden) * 2;
+    for (Walk* w : with_)
+      cx_.copy(w->row_out(true), static_cast<const uint8_t*>(row_out(true)) + size_t(w->k_.route_row - k_.route_row) * row, w->whole_.C * row);
+  }
+  // This chunk's experts, whose rows a chunk before it took.
+  void taken(uint32_t u) {
+    cx_.layer(u / 2);
+    src_ = HcSrc::Halves;
+    cross(true);
+    pending_layer_ = int(u / 2);
   }
 
   void moe(uint32_t l, const Q4Layer& L, MoePart part = MoePart::Whole) {
@@ -1610,28 +1595,21 @@ struct Q4ChunkWalk::Walk {
     require(L.router.N == d_.router_n() && L.router.K == d_.hidden && L.router.way.out == mqb::loader::Form::Bf16Tiles,
             "the router is not bf16 [528][2560]");
     void* rt = first ? route_at(l, 0) : t_.routes;   // the second part: the chunk's own copy (moe_up)
-    if (first && !std::exchange(routed_, false)) route(l, L, x_(), run_.C, 0);
+    const bool here = part_.experts.here(l);
+    if (first && !std::exchange(routed_, false) && here) route(l, L, x_(), run_.C, 0);
+    if (!with_.empty()) run_.C += rows_beside(l, L);
     // past 1024 rows a card's half at Qwen4-35B-A3B's widths: the shared expert's second product carries the combine
-    const bool int3 = tp_ && d_.forms.int3(l), cmb = !int3 && tp_ && kernels::experts::tp_pf_moe_cmb(sh(), run_.C);
+    const bool int3 = rotates(l), cmb = !d_.forms.int3(l) && tp_ && part_.experts.widths(l).split && kernels::experts::tp_pf_moe_cmb(sh(), run_.C);
     const mqb::blocks::ExpertTable table{.counts = s_.cnt.ptr(), .header = s_.hdr.ptr(), .tiles = s_.tiles.ptr(),
                                     .rows = s_.row_tok.ptr(), .pairs = s_.pair_row.ptr(), .items = s_.items.ptr()};
-    mqb::blocks::ExpertChunk c;
-    c.part = part;
-    c.rows = run_.C;
-    c.int8 = kernels::experts::pf_moe_i8(c_);
-    c.widths = expert_widths(c_, tp_);
-    c.shape = expert_shape(d_);
+    mqb::blocks::ExpertChunk c = part_.experts.chunk(l, run_.C, part);
     c.table = table;
-    c.listed = pf_items_padded(d_, run_.C);
     c.in = x_();
     c.routes = rt;
     c.shared_apart = cmb;
     c.activation = kc_.silu_table(cx_);
-    c.weights = {.up = L.gate_up.ptr(), .down = L.down.ptr(), .shared_up = L.shared.ptr(),
-                 .shared_down = at(L.shared, L.shared_down_offset), .table = L.expert_row, .format = &expert_format(d_, l)};
-    c.sort = {.binary = kernels::experts::pf_moe_sort_mw_variant(d_.experts, d_.top_k), .lanes = 0};
     c.ahead = ahead_ ? &*ahead_ : nullptr;
-    c.layer = l;
+    if (ahead_) ahead_->takes(!with_.empty());
     expert_room(c, int3);
     const mqb::blocks::ExpertMail words{.out = t_.peer_rot_box, .in = t_.rot_box, .state = p_.state,
                                         .spins = tp_ ? mqb::fiber::tp::spin_rounds(mqb::fiber::tp::Wait::Rotation, p_.spin_limit) : 0,
@@ -1639,10 +1617,11 @@ struct Q4ChunkWalk::Walk {
     if (int3) c.words = &words;
     mqb::prefill::BlockRecorder to(cx_, kc_);
     const bool more = mqb::blocks::ExpertLayer::chunk(c, to);
-    if (first) count_rows(l);
+    if (first && here) count_rows(l);
     if (more) return;
     if (tp_) {
-      if (cmb)   // the shared expert's down over the chunk's rows, the combine in its epilogue
+      if (!here) {
+      } else if (cmb)   // the shared expert's down over the chunk's rows, the combine in its epilogue
         mqb::blocks::ExpertProduct{.binary = x8(kernels::experts::tp_pf_moe_cmb_variant(sh())), .outputs = d_.hidden,
                               .columns = kernels::experts::pf_moe::kQ4WgN, .shared = c.weights.shared_down}
             .record(to, nullptr, c.inner, row_out(true), (run_.C +
@@ -1654,6 +1633,10 @@ struct Q4ChunkWalk::Walk {
                {PtrArg(rt), PtrArg(s_.hdr.ptr()), PtrArg(s_.pair_row.ptr()), PtrArg(t_.yf), PtrArg(row_out(true)),
                 arg_val(run_.C)});
       mqb::prefill::profile_wait(cx_, Phase::kMoeCombine);
+      if (!with_.empty()) {
+        if (here) sums_beside();
+        run_.C = whole_.C;
+      }
       src_ = HcSrc::Halves;
       cross(true);
       return;
@@ -1695,7 +1678,7 @@ struct Q4ChunkWalk::Walk {
     c.words_sent = whole ? nullptr : kept(keep.send);
     c.gathered = s_.xg.ptr();
     c.out = tp_ ? static_cast<void*>(t_.yf) : s_.xg.ptr();
-    const size_t C = c.rows, H = d_.hidden, scales = H / 64 * 4, inner = size_t(c.sorted()) * c_.moe_inter;
+    const size_t C = c.rows, H = d_.hidden, scales = H / 64 * 4, inner = size_t(c.sorted()) * c.widths.inter;
     const size_t turned = (C * (H + scales) + 63) / 64 * 64, turned8 = turned + C * H * 2;
     const PfXRows x = pf_x_rows(d_, R_);
     const auto partials = [&](size_t off) { return static_cast<void*>(at(s_.partials, off)); };
@@ -1741,15 +1724,19 @@ struct Q4ChunkWalk::Walk {
   // One card's MoE model past kPfSmallMaxRows: the partial written as bf16 too (linear_prompt_bf16_T0_B16 / linear_prompt_int8_B16, rne of
   // each fp32 sum) and folded as _Y - bitwise the _S1 fold's rne(0 + sum) (a GEMM's sum is never -0) at half the bytes
   // the GEMM writes and the fold reads (Qwen4-35B-A3B, 4096 rows: 2 x 16.8 MB a mixer).
-  // `quantised`: the mixer's output rows are the int8 walk's xq / xs (delta_prompt_head_quant, attention_prompt_gate_quant)
-  void mixer_out(const mqb::blocks::Matrix& w, bool quantised = false) {
+  // The product, whose rows the step in front writes; then `mixed`.
+  PromptProduct mixer_out(const mqb::blocks::Matrix& w) {
     const bool halves = tp_ && (rows_ > mqb::prefill::kPfSmallMaxRows || i8_sums_);
     const bool bf16 = !tp_ && !d_.dense() && rows_ > mqb::prefill::kPfSmallMaxRows;
-    slices_ = row_out(halves);
-    linear(w, s_.attn_out.ptr(), slices_, pf_ld(d_.hidden), halves || bf16, quantised);
-    src_ = halves ? HcSrc::Halves : bf16 ? HcSrc::Y : HcSrc::Slices;
-    y_slices_ = bf16;
-    if (tp_) cross(halves);
+    return linear(ProductKind::Mixers, w, s_.attn_out.ptr(), pf_ld(d_.hidden), halves || bf16 ? mqb::blocks::Sums::Bf16 : mqb::blocks::Sums::F32);
+  }
+  void mixed(const PromptProduct& p) {
+    const bool bf16 = p.facts.dense.out == mqb::blocks::Sums::Bf16;
+    slices_ = row_out(bf16);
+    record(p, slices_);
+    src_ = !bf16 ? HcSrc::Slices : tp_ ? HcSrc::Halves : HcSrc::Y;
+    y_slices_ = bf16 && !tp_;
+    if (tp_) cross(bf16);
   }
 
   // --- the crossing (model/qwen4/prompt.h, Q4Lane) --------------------------------------------
@@ -1761,8 +1748,8 @@ struct Q4ChunkWalk::Walk {
   void* row_out(bool halves = false) const {
     if (!tp_) return s_.partials.ptr();
     const size_t off = size_t(rank_) * R_ * d_.hidden;
-    return halves ? static_cast<void*>(reinterpret_cast<uint16_t*>(t_.fold[unit_ & 1u]) + off)
-                  : static_cast<void*>(t_.fold[unit_ & 1u] + off);
+    return halves ? static_cast<void*>(reinterpret_cast<uint16_t*>(t_.fold[mqb::fiber::UbersMeerFiber::landing_of(unit_)]) + off)
+                  : static_cast<void*>(t_.fold[mqb::fiber::UbersMeerFiber::landing_of(unit_)] + off);
   }
   // This card's slice into the peer's slot and sent(rank, u); tp_wait appends the wait for the peer's, after the
   // peer's unit u has been appended, and points the next combine at the slot.
@@ -1774,11 +1761,13 @@ struct Q4ChunkWalk::Walk {
     // the row split: only the peer's rows of this card's slice (the peer folds those, this card its own)
     const uint32_t p0 = !rsplit_ || r == 1 ? 0 : mine_, pn = rsplit_ ? run_.C - mine_ : run_.C;
     // this card's slice lies at the same place of every card's slot
-    const cross::Buffer slot = u & 1u ? cross::kFold1 : cross::kFold0;
+    const cross::Buffer slot = mqb::fiber::UbersMeerFiber::landing_of(u) != 0 ? cross::kFold1 : cross::kFold0;
     const size_t e = halves ? 2 : 4, off = (size_t(r) * R_ + p0) * d_.hidden * e;   // bytes: the slices' element size
+    const std::optional<uint32_t> only = sent_by(cross::kSums, u);
+    if (only) no_part(u, *only == rank_ ? peer() : rank_);
     if (i8_sums_) {
       require(halves, "the int8 sums are made of bf16 halves");
-      quantise_half(u);
+      if (only.value_or(rank_) == rank_) quantise_half(u);
       const size_t at = tp_i8_slot(d_, R_).part[r], values = size_t(pn) * d_.hidden;
       const size_t qo = at + size_t(p0) * d_.hidden;
       const size_t so = at + i8_sum_.scales_at() + size_t(p0) * (d_.hidden / Fiber::kI8Group) * 4;
@@ -1791,14 +1780,22 @@ struct Q4ChunkWalk::Walk {
   // The int8 sums (UbersMeerSums; the slot's layout tp_i8_slot): this card's bf16 half of unit u to int8 rows and
   // scales, every row (the peer's cross, this card adds its own from them too)
   void quantise_half(uint32_t u) {
-    uint8_t* const f = reinterpret_cast<uint8_t*>(t_.fold[u & 1u]);
+    uint8_t* const f = reinterpret_cast<uint8_t*>(t_.fold[mqb::fiber::UbersMeerFiber::landing_of(u)]);
     const TpI8Slot z = tp_i8_slot(d_, R_);
     i8_sum_.pack(kc_, go(), f + z.half[rank_], f + z.part[rank_], {0, run_.C});
     mqb::prefill::profile_wait(cx_, Phase::kMoeCombine);
   }
+  // Card `card` has no part of unit u's sums: zeros in its place, over the rows this card folds.
+  void no_part(uint32_t u, uint32_t card) {
+    uint8_t* const f = reinterpret_cast<uint8_t*>(t_.fold[mqb::fiber::UbersMeerFiber::landing_of(u)]);
+    const auto fill = [&](void* at, uint32_t word, size_t bytes) { cx_.fill(at, word, bytes); };
+    if (i8_sums_) return i8_sum_.none(fill, f + tp_i8_slot(d_, R_).part[card], {r0_, mine_});
+    const size_t row = size_t(d_.hidden) * 2;
+    fill(f + (size_t(card) * R_ + r0_) * row, 0, mine_ * row);
+  }
   // Both cards' halves of unit u added over this card's rows into the slot's bf16 sum, what the next combine folds (_Y)
   void add_halves(uint32_t u) {
-    uint8_t* const f = reinterpret_cast<uint8_t*>(t_.fold[u & 1u]);
+    uint8_t* const f = reinterpret_cast<uint8_t*>(t_.fold[mqb::fiber::UbersMeerFiber::landing_of(u)]);
     const TpI8Slot z = tp_i8_slot(d_, R_);
     uint8_t* const sum = f + z.half[peer()];
     i8_sum_.add(kc_, go(), std::array<void* const, 2>{f + z.part[0], f + z.part[1]}, sum, {r0_, mine_});
@@ -1902,8 +1899,8 @@ struct Q4ChunkWalk::Walk {
       // attention_prompt_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v) q16 _KVO - grid (2, rows): the
       // head's K / V at its positions; the kv heads only (the q heads' rows went to q16, which nothing reads)
       const std::string kvo = kernels::attention::kv_only(kernels::attention::pf_attn_prep_shape_variant(sh(), true));
-      mqb::blocks::CacheRows head{mb.k(), mb.v()};
-      if (d_.kv8) head.k_scales = mb.k_scale(), head.v_scales = mb.v_scale();
+      const mqb::mnemosyne::PoolRows::Layer kept = mb.pool->head_layer();
+      const mqb::blocks::CacheRows head = mqb::blocks::cache_rows(kept);
       mqb::blocks::AttentionWriter{.binary = d_.kv8 ? kernels::kv8_variant(kvo) : kvo, .groups = d_.kv_heads, .prompt = true}.record(
           kv_binary(d_.kv8 ? 10 : 8), go(), ctrl(), part, L.qsa_small.ptr(), b().rope(part_.rope), q16, nullptr, head,
           nullptr, {}, rows);
@@ -1912,7 +1909,7 @@ struct Q4ChunkWalk::Walk {
       mqb::blocks::SparseAttention s;
       s.select.prep = {.binary = kv_name(qv), .entry = "sparse_attention_select_prep", .x = d_.idx_heads + 1, .y = rows};
       s.prep(mqb::prefill::block_kernels(kc_), go(), ctrl(), s_.idx_f32.ptr(), L.qsa_small.ptr(), b().rope(part_.rope),
-             {mb.keys(), mb.idx_tail.ptr()}, {.q = s_.idx_q.ptr()}, [this](auto, mqb::blocks::ArgList& a) {
+             {kept[mqb::mnemosyne::RowOf::Keys], mb.idx_tail.ptr()}, {.q = s_.idx_q.ptr()}, [this](auto, mqb::blocks::ArgList& a) {
                if (b().pages) a.ptr(b().pages);
              });
       launch(kc_(qv, "sparse_attention_select_ring"), 1, kIdxTail, 1, {PtrArg(ctrl()), PtrArg(s_.idx_f32.ptr()), PtrArg(mb.idx_tail.ptr())});
@@ -1941,6 +1938,7 @@ struct Q4ChunkWalk::Walk {
   PlePrompt ple_now_{};               // the prompt whose PLE rows run, under the row split
   const mqb::blocks::Control* ple_ctl_ = nullptr;
   std::optional<mqb::experts::Reader> ahead_;   // the experts in host memory, read ahead of the chunk
+  std::vector<Walk*> with_{};                   // the chunks whose rows this unit's experts take too
   const void* moe_route_ = nullptr;
   int pending_layer_ = -1;          // the layer whose output the next combine of a MoE's y materialises
   bool joined_;                     // several runs that are one request's rows, one behind the other
@@ -1972,6 +1970,18 @@ struct Q4ChunkWalk::Walk {
   HcSrc src_ = HcSrc::None;
   void* slices_ = nullptr;   // what a pending Slices combine folds off the card (tp: fold_)
   bool y_slices_ = false;    // the pending _Y fold reads slices_ (a mixer's bf16 partial), not y_()
+  // over the layers' int4 weights, those made at the load read where they lie
+  const mqb::prefill::Int4Products products_{{
+      .forms = mqb::blocks::PromptForms::of(q4_settings(d_), cards_, d_.pass()), .int8 = s_.i8, .rows = R_,
+      .slab = [this](size_t bytes) {
+        require(s_.slab.size() >= bytes, "the slab buffer is smaller than [K][slab]");
+        return s_.slab.ptr();
+      },
+      .made = [this](const void* w, bool) -> const void* {
+        const auto at = part_.mixer_weights.find(w);
+        return at == part_.mixer_weights.end() ? nullptr : at->second;
+      },
+      .turned_columns = kPfSlab}};
 };
 
 void* q4_cross_base(const Q4PromptCard& card, const Q4Lane& t, uint32_t buffer) {
@@ -2016,22 +2026,10 @@ void prepare_mixer_slabs(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefi
     for (const mqb::loader::Slot* slot : {&layer.gdn_qkvz, &layer.gdn_out, &layer.qsa_qkvg, &layer.qsa_o}) {
       if (!*slot) continue;
       const mqb::blocks::Matrix w = matrix(*slot);
-      const uint32_t K = w.K, N = w.N;
-      if (i8) {   // the int8 walk's requant of each slab (the scales prepare_pf_int8's), the slabs back to back
-        const uint32_t Kq = mqb::prefill::int8_padded_k(K);
-        const mqb::blocks::RotatedColumns columns{w, i8->sign_bits(Kq).ptr(), i8->scales(cx, kc, w).second.ptr()};
-        uint8_t* slab = at(*storage, offset);
-        for (uint32_t n0 = 0; n0 < N; n0 += pf_slab_width(N, n0))
-          columns.record(kc, mqb::prefill::block_launches(cx), slab + size_t(Kq) * n0, n0, pf_slab_width(N, n0));
-        weights.emplace(w.data, slab);
-        offset += size_t(Kq) * N;
-        continue;
-      }
-      uint16_t* slab = reinterpret_cast<uint16_t*>(at(*storage, offset));
-      for (uint32_t n0 = 0; n0 < N; n0 += pf_slab_width(N, n0))
-        int4_slab(kc, mqb::prefill::block_launches(cx), w, slab + size_t(n0) * K, n0, pf_slab_width(N, n0), false);
+      uint8_t* const slab = at(*storage, offset);
+      mqb::prefill::make_slabs(cx, kc, w, i8, slab);
       weights.emplace(w.data, slab);
-      offset += size_t(K) * pf_ld(N) * sizeof(uint16_t);
+      offset += mqb::prefill::slabs_bytes(i8 != nullptr, w.K, w.N);
     }
   cx.wait();
   require(offset == bytes, "the resident mixer slabs do not match the prefill plan");
@@ -2062,7 +2060,7 @@ void prepare_hc_slabs(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefill:
     l0::written_once::landed(ctx, what, mem->ptr(), mem->size());
     return mem;
   };
-  if (d.pf_int8)
+  if (d.int8(ProductKind::Residuals))
     part.hc_up_i8 = blocks(hc_up_i8_bytes(d, part.first, part.end), "the residuals' int8 weights of the prompt pass", part.hc_ups_i8,
                            [&](const mqb::loader::Slot& block, uint8_t* w) {
                              cx.launch(kc(up, "residual_hyper_up_requant"), K / 16, 1, 1,
@@ -2075,7 +2073,7 @@ void prepare_hc_slabs(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefill:
                             const size_t down = size_t(K) * LD * 2;
                             cx.launch(kc(kernels::residual::pf_hc_slab_variant(sh), "residual_hyper_slab_i8"), LD / 16, K / 8, 1,
                                       {PtrArg(at(block, o.down)), PtrArg(p), arg_val(0u), arg_val(LD)});
-                            if (d.pf_int8) return down;
+                            if (part.hc_up_i8) return down;
                             cx.launch(kc(up, "residual_hyper_up_slab_i8"), K / 16, K2 / 8, 1,
                                       {PtrArg(at(block, o.up)), PtrArg(p + down), arg_val(0u), arg_val(K)});
                             return down + size_t(K2) * K * 2;
@@ -2101,9 +2099,19 @@ Q4ChunkWalk::~Q4ChunkWalk() = default;
 Q4ChunkWalk::Q4ChunkWalk(Q4ChunkWalk&&) noexcept = default;
 Q4ChunkWalk& Q4ChunkWalk::operator=(Q4ChunkWalk&&) noexcept = default;
 void Q4ChunkWalk::whole() { w_->whole_chunk(); }
-void Q4ChunkWalk::unit(const ChunkUnit& now, mqb::fiber::UbersMeerFiber::Exchange::At& at) {
+void Q4ChunkWalk::unit(const ChunkUnit& now, mqb::fiber::UbersMeerFiber::Exchange::At& at, std::span<const Beside> beside) {
   w_->cross_at(&at);
+  w_->with_.clear();
+  for (const Beside& b : beside) {
+    b.walk->w_->cross_at(b.at);
+    w_->with_.push_back(b.walk->w_.get());
+  }
   w_->record(now);
+  w_->with_.clear();
+}
+void Q4ChunkWalk::taken(const ChunkUnit& now, mqb::fiber::UbersMeerFiber::Exchange::At& at) {
+  w_->cross_at(&at);
+  w_->taken(now.block);
 }
 void Q4ChunkWalk::tail(mqb::fiber::UbersMeerFiber::Exchange::At& at) {
   w_->cross_at(&at);
@@ -2144,9 +2152,9 @@ void q4_prompt_head(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, co
             {PtrArg(b.control.ptr()), PtrArg(b.down_f32.ptr()), PtrArg(at(part.final_mixer, o.up)), PtrArg(b.xn.ptr()),
              PtrArg(b.x.ptr()), PtrArg(b.inj.ptr())});
   const mqb::blocks::Matrix lm = matrix(part.lm_head);
-  mqb::blocks::StepLinear{.w = lm, .one_row = true}
-      .record(mqb::prefill::block_kernels(kc), mqb::prefill::block_launches(cx), 1, b.x.ptr(), b.logits.ptr());
-  const mqb::blocks::BestId best = mqb::blocks::BestId::of(1, 1, card.vocab, card.vocab_used, cards > 1, rank);
+  mqb::blocks::StepProduct{.w = lm, .facts = {.one_row = {.alone = 1}}, .list = {.alone = true}}
+      .record(mqb::prefill::block_kernels(kc), mqb::prefill::block_launches(cx), b.x.ptr(), b.logits.ptr());
+  const mqb::blocks::BestId best = mqb::blocks::BestId::of(1, 1, card.vocab, card.vocab_used, cards, rank);
   best.parts(mqb::prefill::block_kernels(kc), mqb::prefill::block_launches(cx), b.logits.ptr(), b.argmax_part.ptr(), 1);
   best.pick(mqb::prefill::block_kernels(kc), mqb::prefill::block_launches(cx), b.control.ptr(), b.argmax_part.ptr());
   mqb::prefill::profile_wait(cx, Phase::kHead);

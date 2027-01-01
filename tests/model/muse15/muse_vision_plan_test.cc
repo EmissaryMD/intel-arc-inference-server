@@ -27,8 +27,8 @@ namespace {
 namespace tower_of = model::muse;
 constexpr mqb::media_tower::ImageTower kTower = *model::kMuse15.media.image;
 
-size_t weight_bytes(const tower_of::TowerDesc& d) { return tower_of::tower_memory(d, 4).weights; }
-size_t scratch_bytes(const tower_of::TowerDesc& d, uint32_t patches) { return tower_of::tower_memory(d, patches).scratch; }
+size_t weight_bytes(const tower_of::TowerDesc& d) { return tower_of::tower_plan(d, 4).memory.weights; }
+size_t scratch_bytes(const tower_of::TowerDesc& d, uint32_t patches) { return tower_of::tower_plan(d, patches).memory.scratch; }
 
 // the release's layout: every fourth block and the last attend over the whole picture
 bool full_attention(uint32_t i) { return i % 4 == 3 || i == 49; }
@@ -172,7 +172,7 @@ int main() {
     const size_t merged = pad256(n / 4);
     size_t s = 0;
     auto add = [&](size_t bytes) { s += up256(bytes); };
-    add(std::max(rows * H, merged * mw) * 2);                // x
+    add(std::max(rows * H * 2, merged * mw) * 2);            // x, fp32 rows while the layers run
     add(rows * H * 2);                                       // xn
     add(size_t(3) * 16 * rows * 96 * 2);                     // qkv
     add(std::max(H * mlp, H * qkv) * 2);                     // wslab

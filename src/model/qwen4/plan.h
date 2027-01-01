@@ -18,6 +18,7 @@
 #include "mqb/experts/settings.h"
 #include "mqb/experts/start.h"
 #include "mqb/experts/tier.h"
+#include "mqb/serve/left_over.h"
 #include "mqb/prefill/cut.h"
 #include "mqb/speculation/tapped_rows.h"
 
@@ -46,6 +47,8 @@ struct Model {
   mqb::prefill::Cut cut;              // of a prompt, on these cards at this pass
   Lists lists;
   std::shared_ptr<const Q4PleHost> ngram;   // the n-gram table's files; null: the model has none
+  Qwen4ExpDesc part(uint32_t rank) const;   // a card's share of the model
+  bool head_on(uint32_t rank) const;        // the card holds the MTP head
   uint32_t request_rows() const;     // the rows a request's own buffers hold
   uint32_t tap_rows() const;         // the most rows of taps a step leaves (0: none)
   mqb::speculation::TapRows tapped() const {
@@ -66,25 +69,22 @@ inline size_t tree_states_bytes(const Qwen4ExpDesc& c, uint32_t rows) {
 }
 
 // Every card's memory with every routed expert on it, the prompt pass's chunk at `prompt_rows` rows.
-std::vector<DevicePlan> shares(const Model& m, uint32_t prompt_rows);
+std::vector<FamilyCard::Memory> shares(const Model& m, uint32_t prompt_rows);
 
 // The least a share runs with, the experts in host memory but for one layer's read-ahead.
 FamilyCard::Memory least(const Model& m, uint32_t rank);
 
-// What the shares do with `bytes` a card. `tables`: the n-gram table and the embedding are in host memory already.
-struct Settled {
-  std::vector<mqb::experts::Tier> tier;    // each card's resident experts; none: a model without
+// What the shares do with `spare` bytes a card beside the least (mqb/serve/left_over.h). `tables`: the n-gram table and the embedding are in host memory
+// already.
+struct Settled : mqb::serve::LeftOver::Settled {   // in_host: with the embedding
   uint32_t prompt_rows = 0;                // the prompt chunk's most rows
-  std::array<size_t, kQ4TpCards> mixer_slabs{}, residual_slabs{};
-  mqb::experts::Start::Growth pool;        // the K/V pool's growth into the experts' memory
-  size_t in_host = 0;                      // the experts on no card and the embedding, in host memory
+  size_t mixer_slabs(uint32_t card) const { return second.at(card).at(0); }
+  size_t residual_slabs(uint32_t card) const { return second.at(card).at(1); }
 };
-// What a start holds with a prompt scratch of `rows` rows (ModelFamily::at_width), `bytes` a card.
-AtWidth at_width(const Model& m, const std::string& dir, const std::array<size_t, kQ4TpCards>& bytes, size_t host_free,
-                 uint32_t rows);
-Settled settle(const Model& m, const std::string& dir, const std::array<size_t, kQ4TpCards>& bytes, size_t host_free,
-               bool tables = false);
-// The n-gram table and what lies beside it in host memory (ModelFamily::host_table), `bytes` a card.
-HostTable host_table(const Model& m, const std::string& dir, const std::array<size_t, kQ4TpCards>& bytes);
+// What a start holds with a prompt scratch of `rows` rows (ModelFamily::at_width), `spare` bytes a card beside the least.
+AtWidth at_width(const Model& m, const std::string& dir, std::span<const size_t> spare, size_t host_free, uint32_t rows);
+Settled settle(const Model& m, const std::string& dir, std::span<const size_t> spare, size_t host_free, bool tables = false);
+// The n-gram table and what lies beside it in host memory (ModelFamily::host_table), `spare` bytes a card beside the least.
+HostTable host_table(const Model& m, const std::string& dir, std::span<const size_t> spare);
 
 }  // namespace model::qwen4

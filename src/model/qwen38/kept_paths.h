@@ -26,8 +26,8 @@ class KeptPaths {
     uint8_t *ring = nullptr, *rings = nullptr;
     size_t ring_bytes = 0;
     mqb::speculation::TappedSteps* taps = nullptr;
-    model::q38::KvLayout kv;
-    void *kv_k = nullptr, *kv_v = nullptr;
+    model::q38::PoolRows kv;
+    std::array<void*, 2> kv_at{};
   };
   // The parts of the caches a kept row has a row in, and the bytes of a row in each: host arithmetic. kRing is request
   // 0's conv ring, kRings the others'.
@@ -40,7 +40,7 @@ class KeptPaths {
     size_t pend_v() const { return kPendRows * kf; }          // where a layer's v rows start,
     size_t pend_s() const { return kPendRows * (kf + v); }    // and its decay and beta
   };
-  static Rows rows_of(const model::ModelDesc& d, size_t pend_each, size_t ring_bytes, const model::q38::KvLayout& kv);
+  static Rows rows_of(const model::ModelDesc& d, size_t pend_each, size_t ring_bytes, const model::q38::PoolRows& kv);
   // Where row i of request `slot`'s run is, in bytes from the part's first row of a layer: a run whose anchor stood at
   // `pos`, `parity` the pending rows' its list wrote, `kv_row` the cache row of position pos + i.
   static uint64_t place(const Rows& r, Part part, uint32_t slot, uint32_t i, uint32_t pos, uint32_t parity, uint32_t kv_row);

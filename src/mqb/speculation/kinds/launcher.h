@@ -3,6 +3,7 @@
 // grid, then the arguments in the kernel's order: a pointer into card memory, a number by value, or a run of pointers
 // (one argument each: a ring a block). The kernels live as long as this object, which outlives the lists recorded
 // with it. A linear layer is mqb/blocks/linear.h's.
+#include <concepts>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -22,8 +23,10 @@ class Launcher {
   struct Grid {
     uint32_t x = 1, y = 1, z = 1;
   };
-  // `of_several`: mqb::blocks::KernelSet's.
-  explicit Launcher(l0::Context& ctx, bool of_several = false) : kernels_(ctx, of_several) {}
+  // `cards`: mqb::blocks::KernelSet's.
+  explicit Launcher(l0::Context& ctx, uint32_t cards = 1) : kernels_(ctx, cards) {}
+  template <std::same_as<bool> B>
+  Launcher(l0::Context& ctx, B) = delete;
 
   template <class... A>
   void operator()(l0::CmdList& into, const std::string& variant, const char* entry, uint32_t group, Grid g,

@@ -262,8 +262,8 @@ struct World {
     CHECK(family != nullptr);
     const model::CopyAsk ask{.max_len = kMaxLen, .requests = kRequests, .pool_pages = 40, .kv = model::KvForm::Bf16};
     mqb::engine::Copy::Prompt prompt;
-    prompt.cut.rows = {{0, small::kPromptRows}};
-    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3, prompt.cut.even = 8;
+    prompt.cut.rows = {{0, small::kPromptRows, 8}};
+    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3;
     prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
     prompt.split = [n = uint32_t(ctx.size())](uint32_t rows, uint32_t) { return mqb::fiber::UbersMeerFiber::whole(n, rows); };
     prompt.waits = model::Wait::Word;
@@ -284,14 +284,14 @@ struct World {
   // `chats` step together, `rows` rows each, of which the drafts up to `right` are the model's own.
   void step(std::span<Chat* const> chats, uint32_t rows, uint32_t right) {
     const uint32_t all = rows * uint32_t(chats.size()), pos = chats[0]->pos();
-    const std::vector<mqb::berghain::ListFacts>& lists = copy->batch().facts().lists;
-    const auto list = std::ranges::find_if(lists, [&](const mqb::berghain::ListFacts& l) {
+    const std::vector<mqb::andermatt::ListFacts>& lists = copy->batch().facts().lists;
+    const auto list = std::ranges::find_if(lists, [&](const mqb::andermatt::ListFacts& l) {
       return l.rows == all && !l.trees && chats.size() >= l.least && chats.size() <= l.most && pos >= l.from &&
              pos < l.until;
     });
     CHECK(list != lists.end());
     std::vector<std::vector<uint32_t>> ids;
-    std::vector<mqb::berghain::Run> runs;
+    std::vector<mqb::andermatt::Run> runs;
     ids.reserve(chats.size());
     for (Chat* c : chats) {
       const std::vector<uint32_t> ahead = model.write(c->text, rows);
@@ -301,7 +301,7 @@ struct World {
     }
     const std::span<const uint32_t> best = copy->batch().verify(uint32_t(list - lists.begin()), runs, {});
     const uint32_t kept = std::min(right + 1, rows);
-    std::vector<mqb::berghain::Keep> keeps;
+    std::vector<mqb::andermatt::Keep> keeps;
     for (size_t i = 0; i < chats.size(); ++i) {
       const uint32_t next = best[i * rows + kept - 1];
       keeps.push_back({chats[i]->request, kept - 1, next, {}});

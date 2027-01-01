@@ -7,6 +7,7 @@
 #include <level_zero/ze_api.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -515,6 +516,31 @@ void set_event(ze_event_handle_t e, bool on) {
   if (e) reinterpret_cast<Event*>(e)->set = on;
 }
 long this_thread() { return syscall(SYS_gettid); }
+// The program's threads. The kernel ends a listing of them at one that ends meanwhile, and leaves out all behind it. So a
+// listing counts only where the folder has a link for each thread listed and for no other, before and behind it, and all of
+// them still live: a thread left out would be one link more. Nothing: none of a few counted, the caller asks again later.
+std::optional<std::vector<long>> threads() {
+  DIR* d = opendir("/proc/self/task");
+  if (d == nullptr) return std::nullopt;
+  const auto links = [d] {
+    struct stat s{};
+    fstat(dirfd(d), &s);
+    return size_t(s.st_nlink) - 2;   // the folder's own two
+  };
+  std::vector<long> ids;
+  bool all = false;
+  for (int tries = 0; !all && tries < 10; ++tries) {
+    rewinddir(d);
+    ids.clear();
+    const size_t before = links();
+    while (const dirent* e = readdir(d))
+      if (const long id = std::atol(e->d_name)) ids.push_back(id);
+    all = before == ids.size() && links() == ids.size() &&
+          std::ranges::all_of(ids, [](long id) { return syscall(SYS_tgkill, getpid(), id, 0) == 0; });
+  }
+  closedir(d);
+  return all ? std::optional(std::move(ids)) : std::nullopt;
+}
 // The calling thread gives the cards work, a signal or bytes: a list that stands may go on by it.
 void acts(bool signals = false) {
   static thread_local size_t at = SIZE_MAX;   // its place among them
@@ -550,27 +576,22 @@ void side_threads_first() {
   static std::set<long> here;
   const long me = syscall(SYS_gettid);
   const auto quiet = [me] {
-    DIR* d = opendir("/proc/self/task");
-    if (d == nullptr) return true;
-    bool all = true;
-    while (const dirent* e = all ? readdir(d) : nullptr) {
-      const long tid = std::atol(e->d_name);
-      if (tid == 0 || tid == me) continue;
+    const auto all = threads();
+    return all && std::ranges::all_of(*all, [me](long tid) {
+      if (tid == me) return true;
       {
         const std::lock_guard lock(mu);
-        if (here.contains(tid)) continue;
+        if (here.contains(tid)) return true;
       }
       char text[256];
-      const int f = open(("/proc/self/task/" + std::string(e->d_name) + "/stat").c_str(), O_RDONLY | O_CLOEXEC);
-      if (f < 0) continue;   // it has ended
+      const int f = open(("/proc/self/task/" + std::to_string(tid) + "/stat").c_str(), O_RDONLY | O_CLOEXEC);
+      if (f < 0) return true;   // it has ended
       const ssize_t n = read(f, text, sizeof text - 1);
       close(f);
       text[std::max<ssize_t>(n, 0)] = 0;
       const char* state = std::strrchr(text, ')');
-      all = state == nullptr || state[1] == 0 || (state[2] != 'R' && state[2] != 'D');
-    }
-    closedir(d);
-    return all;
+      return state == nullptr || state[1] == 0 || (state[2] != 'R' && state[2] != 'D');
+    });
   };
   {
     const std::lock_guard lock(mu);
@@ -726,17 +747,12 @@ Engine& engine_of(uint32_t card, uint32_t group) {
 // but one that works with the cards and has never signalled one; all else by any thread that works with the cards.
 bool someone_else(const Op& op) {
   const bool by_host = std::ranges::any_of(op.waits, [](const Event* e) { return !e->set && !e->by_list; });
-  DIR* d = opendir("/proc/self/task");
-  if (d == nullptr) return true;
-  bool found = false;
-  while (const dirent* t = found ? nullptr : readdir(d)) {
-    const long id = std::atol(t->d_name);
-    if (id == 0 || std::ranges::contains(st().blocked, id)) continue;
+  const auto all = threads();
+  return !all || std::ranges::any_of(*all, [&](long id) {
+    if (std::ranges::contains(st().blocked, id)) return false;
     const auto h = std::ranges::find(st().hosts, id, &Host::id);
-    found = by_host ? h == st().hosts.end() || h->signals : h != st().hosts.end();
-  }
-  closedir(d);
-  return found;
+    return by_host ? h == st().hosts.end() || h->signals : h != st().hosts.end();
+  });
 }
 // The end of the program where the call `what` waits for work of `l` that no thread is left to let go on. `bounded`: the
 // call itself comes back; then only work behind an event the host alone signals counts, one lost on a card does not.

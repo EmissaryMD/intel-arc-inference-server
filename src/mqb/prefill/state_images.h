@@ -109,9 +109,8 @@ class StateImages {
   std::optional<uint32_t> before_;   // ... before the call that runs
 };
 
-// Of a model whose state is saved whole behind each snapshot point: the points of a walk, and as many images again that a save may
-// still read.
-inline constexpr uint32_t kImages = 4;
-inline StateImages::Facts state_images(size_t state_bytes) { return {.bytes = state_bytes, .images = kImages, .sets = 2}; }
+// Of a model whose state is saved whole behind each snapshot point: the points of a walk (Room::images), and as many images again
+// that a save may still read.
+inline StateImages::Facts state_images(size_t state_bytes, uint32_t images) { return {.bytes = state_bytes, .images = images, .sets = 2}; }
 
 }  // namespace mqb::prefill

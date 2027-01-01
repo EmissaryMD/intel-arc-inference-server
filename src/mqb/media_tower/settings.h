@@ -12,6 +12,20 @@
 
 namespace mqb::media_tower {
 
+// How a tower keeps the running sum of its layers. Bf16 rounds it at every addition; a value that grows large is then off by whole
+// units, and a layer norm, which subtracts the row's mean, carries that into every other value.
+enum class Stream {
+  Bf16 [[=common::Name("bf16")]],
+  Fp32 [[=common::Name("fp32")]],
+};
+
+// What becomes of a picture's transparent pixels: the processor fills those of a transparency key, or every one is laid on white
+// before it sees them (mqb/media_tower/image/decode.h says what each form does to which file).
+enum class Transparency {
+  Key [[=common::Name("key")]],
+  White [[=common::Name("white")]],
+};
+
 // A vision transformer over square patches: `layers` pre-norm layers, then merge x merge patches made one row.
 struct ImageTower {
   using Range = common::jsonc::Range;
@@ -26,6 +40,8 @@ struct ImageTower {
   [[=model::Rule{}]] uint32_t projector = 0;               // the width inside the projector; 0: the merged patches' own
   [[=model::Rule{}]] double norm;                          // the layer norms' epsilon
   [[=model::Rule{}]] double theta;                         // of the rotary positions
+  [[=model::Rule{}]] Stream stream;                        // the running sum of its layers
+  [[=model::Rule{}]] Transparency transparency;            // as its processor reads a picture
   constexpr std::string_view refusal() const {
     if (width == 0 || heads == 0 || width % heads != 0) return "has a width that is not whole heads";
     if (width / heads % 4 != 0) return "has heads no two rotary axes share evenly";
@@ -77,6 +93,7 @@ struct Towers {
 // (model/limits.h), and the build holds the settings to them.
 struct ImageBuilt {
   uint32_t width, heads, merge;
+  bool fp32 = false;   // the norms and the additions of a running sum in fp32 as well
 };
 struct AudioBuilt {
   uint32_t bands, channels, width, heads, kv_heads, head, taps, reach;
@@ -93,6 +110,7 @@ constexpr std::string_view not_built(const Towers& asked, const Built& built) {
     if (a->width != b->width) return "image.width";
     if (a->heads != b->heads) return "image.heads";
     if (a->merge != b->merge) return "image.merge";
+    if (a->stream == Stream::Fp32 && !b->fp32) return "image.stream";
   }
   if (const auto& a = asked.audio) {
     const auto& b = built.audio;

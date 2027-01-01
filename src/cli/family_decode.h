@@ -58,8 +58,8 @@ class Writer {
     rounds_ = 0;
     served_.rounds().begin(place_, prompt);
     for (size_t at = 0; at < prompt.size();) {
-      const mqb::berghain::Reading r{.request = place_, .ids = prompt.subspan(at), .text = &text_};
-      const mqb::berghain::Round::Outcome& o = served_.rounds().step({}, {&r, 1})[0];
+      const mqb::andermatt::Reading r{.request = place_, .ids = prompt.subspan(at), .text = &text_};
+      const mqb::andermatt::Round::Outcome& o = served_.rounds().step({}, {&r, 1})[0];
       if (o.lost) throw std::runtime_error(std::string(served_.rounds().failure()));
       const uint32_t rows = o.read;
       if (rows == 0) throw std::logic_error("a prompt call read no row");
@@ -79,9 +79,9 @@ class Writer {
   }
   // One round of all of `writers`, each on a place of its own.
   static void together(mqb::serve::MqbServed& served, std::span<Writer* const> writers) {
-    std::vector<mqb::berghain::Writing> all;
+    std::vector<mqb::andermatt::Writing> all;
     for (Writer* const w : writers) all.push_back({.request = w->place_, .text = &w->text_}), ++w->rounds_;
-    for (const mqb::berghain::Round::Outcome& o : served.rounds().step(all, {}))
+    for (const mqb::andermatt::Round::Outcome& o : served.rounds().step(all, {}))
       if (o.lost) throw std::runtime_error(std::string(served.rounds().failure()));
   }
   uint32_t left() const { return text_.left; }
@@ -94,7 +94,7 @@ class Writer {
   }
 
  private:
-  struct Text final : mqb::berghain::Text {
+  struct Text final : mqb::andermatt::Text {
     uint32_t left = 0, wrote = 0, drafted = 0, kept = 0;
     std::function<void(uint32_t)> each;
     uint32_t takes(std::span<const uint32_t> ids, uint32_t tried) override {

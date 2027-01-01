@@ -1,4 +1,4 @@
-// The small test family served: requests through the scheduler (mqb/scheduler/mqb_scheduler.h), Berghain's rounds, the block
+// The small test family served: requests through the scheduler (mqb/scheduler/mqb_scheduler.h), MQBAndermatt's rounds, the block
 // drafter behind SpeculationEngine, XMXCaesar and the conductor (mqb/serve/mqb_served.h), on one card, two and four, one copy
 // and two, for 1, 2, 8 and 16 requests at once. Every request writes the ids the model writes for its text alone
 // (SmallText), whatever ran beside it:
@@ -468,6 +468,43 @@ void spread(std::span<l0::Context* const> all) {
   }
 }
 
+// What an answer has written is shown before a prompt is read beside it, not behind its call.
+void shown_before(std::span<l0::Context* const> all, uint32_t cards) {
+  Server s(all, cards, 4, {.drafts = false, .cache = false});
+  size_t shown = 0, had = 0, seen = 0;
+  const std::vector<uint32_t> p = prompt_of(40, 110), q = prompt_of(900, 111);
+  const auto a = s.ask(p, 60, [&](SchedRequest& r, Asked& of) { r.on_ready = [&] { ++of.ready, shown = of.out.size(); }; });
+  s.run([&] { return a->out.size() >= 10; });
+  const auto b = s.ask(q, 4, [&](SchedRequest& r, Asked& of) {
+    r.on_token = [&](uint32_t id) {
+      if (of.out.empty()) had = a->out.size(), seen = shown;
+      of.out.push_back(id);
+      return true;
+    };
+  });
+  s.run();
+  CHECK(had >= 10);
+  CHECK_EQ(seen, had);
+  s.right(*a, p, 60);
+  s.right(*b, q, 4);
+}
+
+// A short prompt that comes while long ones are read starts before them, on each copy.
+void overtakes(std::span<l0::Context* const> all) {
+  constexpr uint32_t kLong = 5 * mqb::mnemosyne::kKvPage;
+  Server s(all, 1, 4, {.cache = false, .copies_of_it = 2, .pages = 40, .length = 6 * mqb::mnemosyne::kKvPage});
+  std::vector<std::shared_ptr<Asked>> longs, shorts;
+  for (uint32_t i = 0; i < 6; ++i) longs.push_back(s.ask(prompt_of(kLong + i, 90 + i), 6));
+  for (uint32_t i = 0; i < 3; ++i) s.sched->tick();
+  for (uint32_t i = 0; i < 2; ++i) shorts.push_back(s.ask(prompt_of(50 + i, 100 + i), 6));
+  s.run([&] { return !shorts[0]->out.empty() && !shorts[1]->out.empty(); });
+  CHECK(std::ranges::count_if(longs, [](const auto& a) { return !a->out.empty(); }) <= 2);
+  s.run();
+  for (uint32_t i = 0; i < 6; ++i) s.right(*longs[i], prompt_of(kLong + i, 90 + i), 6);
+  for (uint32_t i = 0; i < 2; ++i) s.right(*shorts[i], prompt_of(50 + i, 100 + i), 6);
+  CHECK((shorts[0]->fin.slot < 4) != (shorts[1]->fin.slot < 4));
+}
+
 // The start's calls run the split chunks' kernels on every card, its one row runs on each of them, and both leave the copy
 // as it was loaded: no page, no position, nothing in the prefix cache.
 void warmed(std::span<l0::Context* const> all) {
@@ -801,18 +838,76 @@ void grown_to_the_cap(std::span<l0::Context* const> all, uint32_t cards) {
   s.right(*b, r, n);
 }
 
+mqb::engine::Copy::Prompt whole_rows(uint32_t cards) {   // every card a chunk's rows whole
+  mqb::engine::Copy::Prompt prompt;
+  prompt.cut.rows = {{0, small::kPromptRows}};
+  prompt.cut.multiple = 8, prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
+  prompt.cut.runs = small::kPromptRequests;
+  prompt.split = [cards](uint32_t rows, uint32_t) { return mqb::fiber::UbersMeerFiber::whole(cards, rows); };
+  prompt.waits = model::Wait::Word;
+  return prompt;
+}
+
+// The int8 pass multiplies the kinds of products its settings name, and in the same copy those it is told between two calls: the
+// text is the one of just these kinds. A kind that the plug-in has in int8 alone does not change, nor any in the bf16 pass.
+void kinds(std::span<l0::Context* const> ctx, uint32_t requests) {
+  using model::ProductKind;
+  using Kinds = model::Forms<ProductKind>;
+  constexpr Kinds kBoth(ProductKind::MixerIn, ProductKind::Experts), kOne(ProductKind::Experts);
+  const small::SmallFamily family({.int8_pass = true});
+  for (const auto pass : {mqb::prefill::Pass::L0Int8, mqb::prefill::Pass::L0}) {
+    const bool int8 = pass == mqb::prefill::Pass::L0Int8;
+    const model::CopyAsk ask{.max_len = 80, .requests = requests, .pool_pages = 10 * requests, .kv = model::KvForm::Bf16, .pass = pass};
+    mqb::engine::Copy copy(ctx, family, {}, ask, whole_rows(uint32_t(ctx.size())), {});
+    const auto reads = [&](Kinds of) {
+      std::vector<uint32_t> first;
+      for (const uint32_t length : {5u, 24u, 41u}) {   // up to two chunks
+        std::vector<std::vector<uint32_t>> text(requests);
+        std::vector<mqb::prefill::Run> runs;
+        for (uint32_t q = 0; q < requests; ++q) {
+          for (uint32_t i = 0; i < length + q; ++i) text[q].push_back((i * 7 + q * 5 + length) % small::kVocab);
+          copy.conductor().reset(q);
+          runs.push_back({.request = q, .ids = text[q], .last = true});
+        }
+        CHECK(!copy.read({.runs = runs}).lost);
+        for (uint32_t q = 0; q < requests; ++q) {
+          first.push_back(copy.prompt().head(q));
+          CHECK_EQ(first.back(), small::SmallText(model::KvForm::Bf16, length + q, of).best(text[q])[0]);
+        }
+      }
+      return first;
+    };
+    const auto refused = [&](Kinds of) {
+      std::string why;
+      try {
+        copy.int8_kinds(of);
+      } catch (const std::invalid_argument& e) {
+        why = e.what();
+      }
+      return why;
+    };
+    if (!int8) {
+      reads({});
+      CHECK(refused(kOne).contains("only [] can change"));
+      continue;
+    }
+    const std::vector<uint32_t> both = reads(kBoth);
+    copy.int8_kinds(kOne);
+    CHECK(reads(kOne) != both);
+    CHECK(refused({}).contains("asked for []: only [\"mixer_in\"] can change"));
+    reads(kOne);
+    copy.int8_kinds(kBoth);
+    CHECK(reads(kBoth) == both);
+  }
+}
+
 // A copy whose last card multiplies a product in int8 that the model does not name for the pass does not start.
 void one_form(std::span<l0::Context* const> ctx) {
   const small::SmallFamily family({.int8_by_room = true});
   const model::CopyAsk ask{.max_len = 80, .requests = 1, .pool_pages = 10, .kv = model::KvForm::Bf16};
-  mqb::engine::Copy::Prompt prompt;
-  prompt.cut.rows = {{0, small::kPromptRows}};
-  prompt.cut.multiple = 8, prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
-  prompt.split = [n = uint32_t(ctx.size())](uint32_t rows, uint32_t) { return mqb::fiber::UbersMeerFiber::whole(n, rows); };
-  prompt.waits = model::Wait::Word;
   std::string why;
   try {
-    mqb::engine::Copy copy(ctx, family, {}, ask, prompt, {});
+    mqb::engine::Copy copy(ctx, family, {}, ask, whole_rows(uint32_t(ctx.size())), {});
   } catch (const std::logic_error& e) {
     why = e.what();
   }
@@ -830,6 +925,8 @@ int main() {
   std::vector<l0::Context*> all{&first};
   for (uint32_t r = 1; r < 4; ++r) all.push_back(views.emplace_back(std::make_unique<l0::Context>(first, r)).get());
   one_form(std::span(all).first(2));
+  for (const uint32_t cards : {1u, 2u, 4u})
+    for (const uint32_t requests : {1u, 3u}) kinds(std::span(all).first(cards), requests);
   small::drafts_wrong_from(UINT32_MAX);
   for (const uint32_t cards : {1u, 2u, 4u}) {
     for (const uint32_t requests : {1u, 2u, 8u, 16u}) {
@@ -847,6 +944,14 @@ int main() {
       refused(s);
       small::drafts_wrong_from(UINT32_MAX);
       std::printf("small_family_served_test: %u card%s, %u requests OK\n", cards, cards == 1 ? "" : "s", requests);
+    }
+    for (const uint32_t requests : {1u, 16u}) {   // experts whole on a card between cut ones, some of them the CPU's
+      if (cards == 1) continue;
+      Server s(all, cards, requests, {.defers = requests == 16, .whole_experts = true, .host_experts = true});
+      together(s, requests);
+      ends(s);
+      cached(s);
+      std::printf("small_family_served_test: %u cards, %u requests with layers of experts whole on a card OK\n", cards, requests);
     }
     for (const uint32_t requests : {1u, 4u, 16u})
       for (const uint32_t line : {0u, 3u}) files(all, cards, requests, line);
@@ -888,6 +993,8 @@ int main() {
   }
   full_queue(all);
   spread(all);
+  overtakes(all);
+  for (const uint32_t cards : {1u, 2u}) shown_before(all, cards);
   recomputed(all);
   warmed(all);
   grown_or_paused(all, 2, true, true);

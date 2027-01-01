@@ -29,9 +29,6 @@ static_assert(kQwen4Fits.ok, kQwen4Fits.error);
 constexpr Check kFlashNextFits = fits(kFlashNext, "src/model/flash_next/config.jsonc", kFlashNextLimits);
 static_assert(kFlashNextFits.ok, kFlashNextFits.error);
 
-constexpr std::array kInt8Products{Int8Products{.products = kInt8Mixers}, Int8Products{.products = kInt8Residuals},
-                                   Int8Products{.products = kInt8Experts}};
-
 class Family final : public ModelFamily {
  public:
   Family(const Settings& settings, const Limits& limits, const Qwen4ExpDesc& desc) : desc_(desc) {
@@ -45,7 +42,6 @@ class Family final : public ModelFamily {
     info_.drafters = kDrafters;
     info_.passes = kPasses;
     info_.limits = &limits;
-    info_.int8_products = kInt8Products;
     info_.kv_forms = kForms;
     info_.media = true;
     info_.options = kOptions;
@@ -57,7 +53,7 @@ class Family final : public ModelFamily {
     if (t.ends_with("_text")) t.remove_suffix(5);
     return t == desc_.model_type;
   }
-  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override {
+  CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const override {
     return ask_of(desc_, crossings_of(desc_, ask.requests, mqb::speculation::wants_head(ask.drafter), cards));
   }
   FamilyCard::Memory plan(const CheckpointFacts& c, const CopyAsk& ask, uint32_t rank, uint32_t cards) const override {
@@ -68,7 +64,7 @@ class Family final : public ModelFamily {
                                             mqb::prefill::Room& room) const override {
     const Model m = model_of(c, ask, cards);
     room = qwen4::room_of(m, 0);
-    const uint32_t hidden = m.desc.hidden, rows = cards > 1 ? q4_tp_card(m.desc, rank).vocab : m.desc.vocab;
+    const uint32_t hidden = m.desc.hidden, rows = m.part(rank).vocab;
     const auto* const some = &mqb::speculation::kNoMemory;
     return std::make_shared<mqb::speculation::PlannedTaps>(mqb::speculation::PlannedTaps::Facts{
         .rows = {.layers = ask.taps.layers, .slots = uint32_t(ask.taps.layers.size()), .hidden = hidden},
@@ -82,11 +78,11 @@ class Family final : public ModelFamily {
   }
   AtWidth at_width(const CheckpointFacts& c, const CopyAsk& ask, std::span<const size_t> spare) const override {
     const Model m = model_of(c, ask, uint32_t(spare.size()));
-    return qwen4::at_width(m, std::string(c.dir), room_of(m, spare), mqb::experts::host_available(), ask.chunk_rows);
+    return qwen4::at_width(m, std::string(c.dir), spare, mqb::experts::host_free(ask.host_free), ask.chunk_rows);
   }
   HostTable host_table(const CheckpointFacts& c, const CopyAsk& ask, std::span<const size_t> spare) const override {
     const Model m = model_of(c, ask, uint32_t(spare.size()));
-    return qwen4::host_table(m, std::string(c.dir), room_of(m, spare));
+    return qwen4::host_table(m, std::string(c.dir), spare);
   }
   // The pool grows into the expert cache by whole segments, which begin behind a whole number of them.
   PoolGrowth pool_growth(const CopyAsk& ask, uint32_t cards) const override {
@@ -107,12 +103,6 @@ class Family final : public ModelFamily {
   }
 
  private:
-  // A card's bytes for its share: the least it takes and what the start has beside that.
-  static std::array<size_t, kQ4TpCards> room_of(const Model& m, std::span<const size_t> spare) {
-    std::array<size_t, kQ4TpCards> bytes{};
-    for (uint32_t r = 0; r < spare.size(); ++r) bytes[r] = least(m, r).on_card() + spare[r];
-    return bytes;
-  }
   const Qwen4ExpDesc& desc_;
   FamilyInfo info_;
 };

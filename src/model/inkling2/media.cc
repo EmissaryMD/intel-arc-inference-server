@@ -18,16 +18,11 @@ constexpr uint64_t kMostPixels = 4'194'304;
 class Pictures final : public img::PictureUnits {
  public:
   Pictures(const mqb::media_tower::Ask& ask, const mqb::media_tower::ImageTower& tower)
-      : dir_(ask.dir), cfg_(inkling_processor_config(dir_)), desc_(tower_desc(dir_, tower)),
+      : PictureUnits(tower), dir_(ask.dir), cfg_(inkling_processor_config(dir_)), desc_(tower_desc(dir_, tower)),
         most_(img::most_tiles_of(dir_, cfg_.tile, desc_.tile(), ask.bounds.most != 0 ? ask.bounds.most : kMostPixels, UINT32_MAX)) {
     describe(dir_, desc_.out, {.pad = mqb::media_tower::token_id(ask.served, cfg_.image_token)},
              {.least = 0, .most = uint64_t(most_) * cfg_.tile * cfg_.tile}, false, most_,
              uint32_t(inkling_grid(1080, 1920, cfg_, UINT32_MAX).tokens()));
-  }
-
-  mqb::media_tower::Tower::Memory memory() const override { return tower_memory(desc_, patches_most()); }
-  std::unique_ptr<mqb::media_tower::Tower> tower(l0::Context& card) const override {
-    return make_tower(card, dir_, desc_, patches_most());
   }
 
  protected:
@@ -40,6 +35,8 @@ class Pictures final : public img::PictureUnits {
   mqb::media_tower::Input patches(img::Picture picture) const override {
     return img::input_of(preprocess_inkling(picture, cfg_, desc_.tower.patch, most_), desc_.tower.merge);
   }
+
+  img::TowerPlan plan() const override { return tower_plan(desc_, patches_most()); }
 
  private:
   uint32_t patches_most() const { return most_ * desc_.tower.merge * desc_.tower.merge; }

@@ -1,6 +1,6 @@
 #pragma once
 // A copy of a model of the registry as the server's scheduler has it (mqb::serve::ServedCopy): the copy on its cards
-// (mqb/engine/copy.h), Berghain's rounds over its cards, drafters and prompt pass, its chats' bytes and its pages. It
+// (mqb/engine/copy.h), MQBAndermatt's rounds over its cards, drafters and prompt pass, its chats' bytes and its pages. It
 // names no model and no number of cards.
 #include <chrono>
 #include <cstdint>
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "mqb/berghain/round.h"
+#include "mqb/andermatt/round.h"
 #include "mqb/engine/copy.h"
 #include "mqb/engine/sides/batch_drafters.h"
 #include "mqb/engine/sides/batch_prompts.h"
@@ -45,12 +45,15 @@ class MqbServed final : public ServedCopy {
   void warm();
   // Once behind the start's last allocation: a prompt of one row, and the copy as it was loaded behind it. The driver
   // brings every buffer of a card back before the card's next launch, those it moved to swap while the start pinned host
-  // memory too; that wait belongs to the start and not to the first request. Says on stderr how long it took.
+  // memory too; that wait belongs to the start and not to the first request. Says on stderr how long it took. Slow while the machine
+  // swapped (Conductor::suspect), it runs again; a third such row throws common::HostShort.
+  // Behind a first row that was slow so, on any number of cards, the lists it decodes with are held against each other
+  // (lists_differ): a list that computes other rows than the plain step throws common::HostShort too.
   void settle_memory();
   mqb::engine::Copy& copy() { return *copy_; }
 
   void reset_to_load() override;
-  berghain::Round& rounds() override { return *rounds_; }
+  andermatt::Round& rounds() override { return *rounds_; }
   uint32_t max_len() override { return copy_->max_len(); }
   uint32_t step_rows() override { return step_rows_; }
   uint32_t vocab() override { return family_.info().vocab; }
@@ -105,7 +108,7 @@ class MqbServed final : public ServedCopy {
   bool share_page(uint32_t r, uint32_t index, uint32_t from) override { return conductor().share_page(r, index, from); }
 
  private:
-  struct Clock final : berghain::Clock {
+  struct Clock final : andermatt::Clock {
     double ms() override {
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
@@ -122,7 +125,7 @@ class MqbServed final : public ServedCopy {
   Clock clock_;
   std::unique_ptr<mqb::engine::BatchPrompts> prompts_;
   std::unique_ptr<mqb::engine::BatchDrafters> drafters_;
-  std::unique_ptr<berghain::Round> rounds_;
+  std::unique_ptr<andermatt::Round> rounds_;
   struct Loaded {
     Drafter of;
     uint32_t source = 0;

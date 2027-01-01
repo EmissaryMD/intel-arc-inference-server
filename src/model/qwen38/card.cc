@@ -15,6 +15,7 @@
 #include "mqb/blocks/launch_list.h"
 #include "mqb/blocks/top_logits.h"
 #include "mqb/mnemosyne/mqb_copier.h"
+#include "mqb/serve/rooms.h"
 
 namespace model::q38 {
 
@@ -48,71 +49,53 @@ static mqb::blocks::BestIds best_ids(const Shape& d) { return {best_variant(d), 
 bool holds_coarse(const Shape& d) { return kQwen38.short_head_on(d.cards) && d.pending(); }
 
 Lists lists_for(const Shape& d, const CopyAsk& ask, bool coarse) {
-  ListsAsk a;
-  a.card = d.card;
-  a.cards = d.cards;
-  a.requests = d.requests;
-  a.pages = d.pages;
-  a.kv = d.kv;
-  a.step_head = d.step_head;
-  a.taps = !d.taps.empty();
-  a.draft_most = ask.draft_most;
-  a.most = ask.step_rows;
-  a.trees = d.trees;
-  a.one_form = d.one_form;
-  a.deterministic = ask.deterministic;
-  a.coarse = coarse;
-  a.built = mqb::blocks::KernelSet::built;
-  a.mover = mqb::blocks::RowMover::built();
-  const uint32_t scratch = lists_of(a).scratch_rows;
+  const mqb::andermatt::ListsAsk of = mqb::andermatt::lists_ask(ask, kQwen38, d.cards);
   // the best ids of a step's rows, where every card has the kernel and the attention's scratch holds their parts
+  const uint32_t scratch = scratch_rows(lists_of(*d.card, d.kv, coarse, of), d.cards);
   bool best = true;
   Shape at = d;
   for (at.rank = 0; at.rank < at.cards; ++at.rank) best = best && !best_variant(at).empty();
   const size_t part = model::q38::DecodeScratchDims::sizes(0, *d.card, scratch).attn_part;
-  if (best)
-    a.best = [ids = best_ids(d), part](uint32_t rows) {
-      return ids.parts_bytes(rows) + size_t(rows) * ids.width * 8 <= part;
-    };
-  return lists_of(a);
+  return lists_of(*d.card, d.kv, coarse, of, [&, ids = best_ids(d)](uint32_t rows) {
+    return best && ids.parts_bytes(rows) + size_t(rows) * ids.width * 8 <= part;
+  });
 }
 
 // A second landing, laid out for 32 rows, where a list of the model's has more than 8 or a block drafter's own cross.
 std::vector<LandingAsk> landings_of(const Shape& d, const Lists& lists) {
   std::vector<LandingAsk> out;
-  if (d.cards == 1) return out;
   for (const mqb::fiber::UbersMeerFiber::Box& b :
-       tp_boxes(*d.card, lists.step_rows > kM || !d.taps.empty()))
+       tp_boxes(*d.card, most_rows(lists.rows) > kM || !d.taps.empty()))
     out.push_back({.rows = b.rows, .row_bytes = b.landing_bytes / b.rows, .counter_bytes = b.counter_bytes, .own_bytes = b.own_bytes});
   return out;
 }
 
 FamilyCard::Memory memory_of(const Shape& d, const Lists& lists, size_t weights) {
   const ModelDesc& c = *d.card;
-  FamilyCard::Memory m;
-  m.weights = weights;
-  if (d.pass == mqb::prefill::Pass::L0Int8) m.int8.push_back(kInt8Linears);
-  const size_t R = d.requests;
+  using Group = mqb::serve::Rooms::Group;
+  std::vector<mqb::mnemosyne::PoolLayers> layers{kv_layers(c, c.fa_layers, d.kv)};
+  if (d.step_head) layers.push_back(kv_layers(*d.whole, 1, d.kv, true));
+  mqb::serve::Rooms m(kQwen38, d.cards, d.requests, d.max_len, d.pool_pages);
   const model::q38::PersistentSizes p = model::q38::PersistentDims::sizes(d.kv_rows(), c, d.kv);
-  m.kv = p.kv_k + p.kv_v + R * d.table_pages() * 4;
-  m.state = p.control + R * (p.gdn_state + p.conv_ring);
-  if (d.pending()) m.state += R * 2 * kernels::delta::gdn_pend_parity_bytes(c.gdn_layers, c.gdn_k_heads, c.gdn_v_heads);
-  m.scratch = model::q38::DecodeScratchDims::sizes(d.kv_rows(), c, d.scratch_rows).total() + R * sizeof(RequestWords) +
-              sizeof(RowsWords) + sizeof(DraftWords) + mqb::speculation::TappedSteps::bytes(d.step_taps());
+  m.weights(weights).pool(layers).once(Group::State, p.control).each_request(Group::State, p.gdn_state + p.conv_ring);
+  if (d.pending()) m.each_request(Group::State, 2 * kernels::delta::gdn_pend_parity_bytes(c.gdn_layers, c.gdn_k_heads, c.gdn_v_heads));
+  m.once(Group::Scratch, model::q38::DecodeScratchDims::sizes(d.kv_rows(), c, d.scratch_rows))
+      .each_request(Group::Scratch, sizeof(RequestWords))
+      .once(Group::Scratch, sizeof(RowsWords) + sizeof(DraftWords));
   if (d.step_head) {
     const model::q38::MtpSizes h =
         d.cards > 1 ? model::q38::MtpDims::tp_sizes(d.kv_rows(), c, *d.whole, d.kv, d.requests, d.shared_rows)
                     : model::q38::MtpDims::sizes(d.kv_rows(), c, d.kv, d.requests, d.shared_rows);
-    m.kv += h.kv_k + h.kv_v;
-    m.scratch += h.hctl + h.hh + h.dh + h.logits;
+    m.once(Group::Scratch, h.hctl + h.hh + h.dh + h.logits);
   }
-  if (lists.has(Form::OwnTree)) m.scratch += kernels::delta::gdn_tree_scratch_bytes(c.gdn_v_heads);
-  if (lists.step_rows > kWideRows) {
+  if (lists.has(Form::OwnTree)) m.once(Group::Scratch, kernels::delta::gdn_tree_scratch_bytes(c.gdn_v_heads));
+  if (most_rows(lists.rows) > kWideRows) {
     const model::q38::ChainSizes e = model::q38::deep_chain_sizes(c);
-    m.scratch += e.gdn_x + e.conv_x;
+    m.once(Group::Scratch, e.gdn_x + e.conv_x);
   }
-  m.scratch += Prompt::bytes_of(d);
-  return m;
+  FamilyCard::Memory all = m.once(Group::Scratch, Prompt::bytes_of(d) + mqb::speculation::TappedSteps::bytes(d.step_taps())).memory();
+  all.int8 = d.forms().kinds;
+  return all;
 }
 
 Card::Card(l0::Context& ctx, const Shape& shape, Lists lists, Weights weights, const CardSeat& seat)
@@ -122,7 +105,7 @@ Card::Card(l0::Context& ctx, const Shape& shape, Lists lists, Weights weights, c
       taps_(*this),
       landings_(seat.landings.begin(), seat.landings.end()),
       stepped_(shape.requests),
-      kernels_(ctx, false) {
+      kernels_(ctx, 1) {
   const ModelDesc& d = *s_.shape.card;
   for (uint32_t r = 0; r < s_.shape.requests; ++r) layout_.slots.push_back({s_.shape.max_len, s_.shape.step_head});
   for (const CardSeat::Landing& l : landings_)
@@ -134,7 +117,7 @@ Card::Card(l0::Context& ctx, const Shape& shape, Lists lists, Weights weights, c
     now.fill(coarse_->ptr(), 1u, 64);
   }
   if (lists_.has(Form::OwnTree)) tree_states_ = device(kernels::delta::gdn_tree_scratch_bytes(d.gdn_v_heads));
-  if (lists_.step_rows > kWideRows) {
+  if (step_rows() > kWideRows) {
     const model::q38::ChainSizes e = model::q38::deep_chain_sizes(d);
     chain_state_ = device(e.gdn_x);
     chain_conv_ = device(e.conv_x);
@@ -148,8 +131,7 @@ Card::Card(l0::Context& ctx, const Shape& shape, Lists lists, Weights weights, c
     b.ring_bytes = s_.ring_bytes();
     b.taps = &s_.taps;
     b.kv = s_.kept.kv_lay;
-    b.kv_k = s_.kept.kv_k.ptr();
-    b.kv_v = s_.kept.kv_v.ptr();
+    b.kv_at = s_.kept.kv_at();
     kept_ = std::make_unique<KeptPaths>(ctx, d, b);
   } else if (s_.shape.step_head) {
     if ((hidden_ = mqb::blocks::RowMover::make(ctx))) {
@@ -177,8 +159,7 @@ FamilyCard::Memory Card::memory() const {
   Memory m = memory_of(s_.shape, lists_, s_.weights.bytes);
   m.scratch += prompt_.bytes() - Prompt::bytes_of(s_.shape);   // the weights' second form, in the memory left over
   m.later = prompt_.image_bytes();
-  m.int8.clear();
-  if (prompt_.int8_linears()) m.int8.push_back(kInt8Linears);
+  m.int8 = prompt_.int8();
   return m;
 }
 
@@ -194,7 +175,7 @@ std::vector<ListWords> Card::words(const ListKey& key) {
     const RequestAt& q = s_.requests.at(key.requests[0]);
     return std::vector<ListWords>{{&(q.card->*first), &(q.words->*first), bytes}};
   };
-  switch (form(key).form) {
+  switch (form(key)) {
     case Form::Own:
     case Form::OwnTree: return own(&RequestWords::step, s_.shape.step_head ? 2 * sizeof(Control) : sizeof(Control));
     case Form::Settle: return own(&RequestWords::step, sizeof(Control));
@@ -213,7 +194,7 @@ std::vector<ListWords> Card::words(const ListKey& key) {
 }
 
 uint32_t Card::record(const ListKey& key, uint32_t, l0::CmdList& into) {
-  switch (form(key).form) {
+  switch (form(key)) {
     case Form::Own:
     case Form::OwnTree:
     case Form::Rows:
@@ -248,9 +229,9 @@ void Card::record_path(l0::CmdList& into) {
   const RequestAt& q = s_.requests[0];
   auto* const pend = reinterpret_cast<uint16_t*>(q.pending);
   const size_t taps = s_.shape.tap_rows().row_bytes() / kWord;
-  const model::q38::KvLayout& L = s_.kept.kv_lay;
-  const model::q38::KvLayer kv = L.layer(s_.kept.kv_k.ptr(), s_.kept.kv_v.ptr(), 0);
-  const size_t kv_row = L.row_bytes() / kWord;
+  const model::q38::PoolRows& L = s_.kept.kv_lay;
+  const PoolRows::Layer kv = L.layer(s_.kept.kv_at(), 0, 0);
+  const size_t kv_row = L.row_bytes(0, RowOf::K) / kWord, kv_layer = L.layer_bytes(0, RowOf::K) / kWord;
   struct Job {
     void* rows;
     size_t half, layer, row, width;
@@ -263,8 +244,8 @@ void Card::record_path(l0::CmdList& into) {
       {q.ring, 0, s_.ring_bytes() / d.gdn_layers / kWord, d.gdn_conv_dim(), d.gdn_conv_dim(), 1,
        model::q38::PersistentDims::kConvRing, d.gdn_layers},
       {s_.taps.at(), 0, 0, taps, taps, 0, 0, 1},
-      {kv.k, 0, L.layer_rows() / kWord, kv_row, kv_row, 1, 0, d.fa_layers},
-      {kv.v, 0, L.layer_rows() / kWord, kv_row, kv_row, 1, 0, d.fa_layers},
+      {kv[RowOf::K], 0, kv_layer, kv_row, kv_row, 1, 0, d.fa_layers},
+      {kv[RowOf::V], 0, kv_layer, kv_row, kv_row, 1, 0, d.fa_layers},
   };
   for (const Job& j : jobs) {
     mqb::blocks::run(kernels_, mqb::blocks::Launch{into},
@@ -285,21 +266,13 @@ void Card::record_ring(l0::CmdList& into) {
 // --- a step ----------------------------------------------------------------------------------------------------------
 
 uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
-  const Form f = form(key).form;
+  const Form f = form(key);
   if (f == Form::Settle) {   // no row: the ones that wait go into the state
     s_.requests.at(runs[0].request).words->step.n_active = 0;
     return 0;
   }
-  for (const StepRun& r : runs) {
-    if (s_.shape.step_head && r.pos == 0)   // a chat's first step stands behind a prompt of one row at least
-      throw std::logic_error("Qwen3.8-27B: the drafting head reads the row before a step's first, and there is none at 0");
-    for (const uint32_t id : r.ids)
-      if (id >= Qwen35::kVocab)
-        throw std::invalid_argument("Qwen3.8-27B: id " + std::to_string(id) + " is outside the vocabulary");
-    if (f == Form::Rows && r.ids.size() > kM)
-      throw std::logic_error("Qwen3.8-27B: a run of " + std::to_string(r.ids.size()) +
-                             " rows in a list of several requests, which takes 8 of each");
-  }
+  if (s_.shape.step_head && std::ranges::contains(runs, 0u, &StepRun::pos))   // a chat's first step stands behind a prompt of one row at least
+    throw std::logic_error("Qwen3.8-27B: the drafting head reads the row before a step's first, and there is none at 0");
   if (f == Form::Rows || f == Form::RowsTree) set_rows(key, runs);
   else set_own(key, runs[0]);
   ++steps_;
@@ -320,13 +293,13 @@ void Card::set_own(const ListKey& key, const StepRun& r) {
   };
   fill(w.step, r.pos);
   if (s_.shape.step_head) fill(w.head, r.pos - 1);
-  if (form(key).form != Form::OwnTree) return;
+  if (form(key) != Form::OwnTree) return;
   mqb::draft_tree::describe(w.step.tree, r.parent);
 }
 
 void Card::set_rows(const ListKey& key, std::span<const StepRun> runs) {
   const uint32_t M = rows_of(key);
-  const bool tree = form(key).form == Form::RowsTree;
+  const bool tree = form(key) == Form::RowsTree;
   RowsWords& w = *s_.rows_words(s_.words_host);
   mqb::blocks::RowRuns of;
   uint32_t n = 0;
@@ -371,18 +344,18 @@ void Card::set_rows(const ListKey& key, std::span<const StepRun> runs) {
 
 StepRows Card::step_rows(const ListKey& key, uint32_t) {
   const ListRow& row = lists_.rows.at(key.list);
-  const ListForm& f = form(key);
+  const Form f = form(key);
   const uint32_t M = row.rows;
-  if (f.form == Form::Best) {
+  if (f == Form::Best) {
     auto* const ids = best_rows_.at(M)->as<uint32_t>();
     return {.rows = M, .width = best_->width, .ids = ids, .values = ids + size_t(M) * best_->width,
             .real = 0x7FFFFFFFu,   // the kernel's empty place
             .first = s_.head_first()};
   }
-  Control& c = f.form == Form::Rows || f.form == Form::RowsTree ? s_.rows_words(s_.words_host)->step
+  Control& c = f == Form::Rows || f == Form::RowsTree ? s_.rows_words(s_.words_host)->step
                                                                 : s_.requests.at(key.requests[0]).words->step;
   StepRows a{.rows = M, .ids = ids_out(c, M)};   // ids of the whole vocabulary: a card's argmax adds its first row
-  if (s_.shape.cards > 1) a.values = values_out(c, M);
+  a.values = values_out(c, M);
   if (row.logits) {
     a.logits = s_.scratch.logits.ptr();
     a.logits_row = size_t(s_.head_rows()) * 4;
@@ -392,7 +365,7 @@ StepRows Card::step_rows(const ListKey& key, uint32_t) {
 }
 
 void Card::stepped(const ListKey& key, bool ended) {
-  if (form(key).form == Form::Settle && ended) s_.requests.at(key.requests[0]).words->step.gdn_pend &= ~kCount;
+  if (form(key) == Form::Settle && ended) s_.requests.at(key.requests[0]).words->step.gdn_pend &= ~kCount;
 }
 
 // --- what a request keeps --------------------------------------------------------------------------------------------
@@ -407,7 +380,7 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
     const RequestAt& q = s_.requests.at(k.request);
     Stepped& s = stepped_[k.request];
     Control& c = q.words->step;
-    const Form f = form(k.list).form;
+    const Form f = form(k.list);
     s.path.clear();
     s.hidden.reset();
     // a list of the request's own that an earlier keep of this step named may still run: it moves nothing then
@@ -425,8 +398,8 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
     // where the mover's list would: in front of the card's next submission, so behind the step that wrote the row and
     // ahead of the draft that reads it; a later keep of the step takes its place, and it goes with a request that is
     // reset (Card::told, Card::forget).
-    if (s.hidden && lists_.hidden != UINT32_MAX) {
-      name(lists_.hidden, k.request);
+    if (const uint32_t copies = lists_.find(Form::Hidden); s.hidden && copies != UINT32_MAX) {
+      name(copies, k.request);
       run.back().variant = s.hidden->first;
     }
     bool chain = true;
@@ -436,15 +409,16 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
       q.words->kept = c;
       std::ranges::copy(k.path, q.words->kept.tree.path);
       q.words->kept.tree.path_n = uint32_t(k.path.size());
-      name(lists_.path, k.request);
+      name(lists_.find(Form::OwnPath), k.request);
     }
     if (M > kWide && f == Form::Own && k.rows > kWide) {   // the next step's conv window reads them in the ring
       q.words->kept = c;
       q.words->kept.ring_commit = k.rows;
-      name(lists_.ring, k.request);
+      name(lists_.find(Form::Ring), k.request);
     }
   }
-  if (lists_.moved == UINT32_MAX) return;
+  const uint32_t moved = lists_.find(Form::Moved);
+  if (moved == UINT32_MAX) return;
   // the moves of every request the step had and that is kept so far
   const uint64_t step = stepped_[kept.front().request].step;
   mover().clear();
@@ -463,20 +437,20 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
   // a keep taken back leaves none: the list may be named already, and then moves nothing
   const bool some = !mover().empty();
   mover().fill();
-  if (some) run.push_back({.list = lists_.moved});
+  if (some) run.push_back({.list = moved});
 }
 
 void Card::path_lists(const ListKey& step, std::span<const StepRun> runs, std::vector<ListKey>& run) const {
-  ListKey key{.list = lists_.moved};
-  if (form(step).form == Form::OwnTree) {
-    key = {.list = lists_.path, .n = 1};
+  ListKey key{.list = lists_.find(Form::Moved)};
+  if (form(step) == Form::OwnTree) {
+    key = {.list = lists_.find(Form::OwnPath), .n = 1};
     key.requests[0] = uint8_t(runs[0].request);
   }
   run.push_back(key);
 }
 
 void Card::no_path(const ListKey& step, std::span<const StepRun> runs) {
-  if (form(step).form == Form::OwnTree) {
+  if (form(step) == Form::OwnTree) {
     s_.requests.at(runs[0].request).words->kept.tree.path_n = 0;
     return;
   }
@@ -529,9 +503,10 @@ void Card::state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot
 }
 
 std::vector<mqb::speculation::CardRows> Card::kv_tensors() const {
-  model::q38::pieces::KvMemory head;
-  if (s_.head) head = {s_.head->kv_k.as<uint8_t>(), s_.head->kv_v.as<uint8_t>(), &s_.head->kv_lay};
-  return model::q38::pieces::kv_tensors({s_.kept.kv_k.as<uint8_t>(), s_.kept.kv_v.as<uint8_t>(), &s_.kept.kv_lay}, head);
+  std::vector<mqb::mnemosyne::PoolLayers> groups{s_.kept.kv_lay.layers(0)};
+  std::vector<void*> at{s_.kept.kv_k.ptr(), s_.kept.kv_v.ptr()};
+  if (s_.head) groups.push_back(s_.head->kv_lay.layers(0)), at.insert(at.end(), {s_.head->kv_k.ptr(), s_.head->kv_v.ptr()});
+  return kv_rows(s_.kept.kv_lay.positions(), std::move(groups)).tensors(at);
 }
 
 }  // namespace model::q38

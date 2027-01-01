@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -44,9 +43,8 @@ constexpr std::array kModel = std::to_array<L>({
        for (uint32_t j = 0; j < 2 * axis; ++j)
          f[j] = 1.0f / std::pow(float(d.tower.theta), float(2 * (2 * (j % axis) + j / axis)) / float(d.head()));
      }},
-    // the bias of every product: there is none, and the queries', keys' and values' is the widest
-    {.to = &Weights::zero, .bytes_of = [](const TowerDesc& d) { return size_t(std::max(3 * d.tower.width, d.out)) * 2; },
-     .made = [](const TowerDesc&, const loader::Named&, std::span<std::byte> to) { std::memset(to.data(), 0, to.size()); }},
+    // no product of it has a bias
+    img::zeros_line<Weights, 3>(&Weights::zero),
     img::width_line(&Weights::pre, "vision_encoder.ln_pre"),
     img::width_line(&Weights::post, "pre_mm_projector_norm"),
     // The release's merger reads a channel's four patches side by side; the rows here lie patch behind patch, so its
@@ -99,7 +97,7 @@ img::Scratch room(const TowerDesc& d, uint32_t patches) {
   mqb::media_tower::Cut c;
   // the merger reads the last norm's rows four as one, up to the 256-row tile past the last
   return img::scratch(c, {.rows = patches, .hidden = t.width, .heads = t.heads, .head_dim = d.head(),
-                          .xn_least = size_t(pad_n(patches / (t.merge * t.merge))) * d.merged(),
+                          .xn_least = size_t(pad_n(patches / (t.merge * t.merge))) * d.merged(), .stream = t.stream,
                           .sums = std::max({pad_n(3 * t.width), pad_n(kernels::media::epi_sums(Epi::GatedSilu, t.mlp)), pad_n(t.projector), pad_n(d.out)}),
                           .act = std::max({t.mlp, t.width, t.projector}), .out = d.out, .in = pad_k(d.patch_dim())});
 }
@@ -133,11 +131,11 @@ class Tower final : public img::Vit {
         },
         [&](uint32_t) { return std::span<const img::Segment>(whole); },
         [&](uint32_t l) {
-          if (l == 0) w.keep(stages, "block0", w.x(), rows, H);
+          if (l == 0) w.keep_x(stages, "block0", rows, H);
         });
-    w.keep(stages, "last", w.x(), rows, H);
+    w.keep_x(stages, "last", rows, H);
 
-    w.norm(kNorm, w.x(), w.xn(), w_.post.as<uint16_t>(), zero, rows);
+    w.norm_x(kNorm, w.xn(), w_.post.as<uint16_t>(), zero, rows);
     const uint32_t merged = d_.merged(), inner = d_.tower.projector;
     w.chunks(in.out.rows(), [&](uint32_t r0, uint32_t r) {
       w.linear(w.xn() + size_t(r0) * merged, r, merged, w_.merge.as<uint16_t>(), H, zero, Epi::Bias, w.act());
@@ -177,13 +175,8 @@ TowerDesc tower_desc(const std::string& dir, const mqb::media_tower::ImageTower&
 
 bool has_tower(const std::string& dir) { return mqb::media_tower::holds_tower(dir, kConfig, kTensors); }
 
-mqb::media_tower::Tower::Memory tower_memory(const TowerDesc& d, uint32_t patches) {
-  Weights w;
-  return {.weights = table_of(w, d, nullptr).bytes(loader::Place::Card), .scratch = room(d, patches).bytes};
-}
-
-std::unique_ptr<mqb::media_tower::Tower> make_tower(l0::Context& card, const std::string& dir, const TowerDesc& d, uint32_t patches) {
-  return std::make_unique<Tower>(card, dir, d, patches);
+img::TowerPlan tower_plan(const TowerDesc& d, uint32_t patches) {
+  return img::plan_of<Weights, Tower>(d, patches, room(d, patches).bytes, [](Weights& w, const TowerDesc& of) { return table_of(w, of, nullptr); });
 }
 
 }  // namespace model::mistral5

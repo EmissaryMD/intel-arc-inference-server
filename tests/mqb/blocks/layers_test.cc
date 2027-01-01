@@ -122,8 +122,8 @@ struct Prompt {
   const float* const rope = static_cast<const float*>(room.at(3 << 20));
   const void* const table = room.at(4 << 20);
   const uint32_t* const positions = static_cast<const uint32_t*>(room.at(5 << 20));
-  const model::q38::KvLayer bf16{room.at(8 << 20), room.at(16 << 20)};
-  const model::q38::KvLayer int8{room.at(8 << 20), room.at(16 << 20), room.at(24 << 20), room.at(25 << 20)};
+  const mqb::blocks::CacheRows bf16{room.at(8 << 20), room.at(16 << 20)};
+  const mqb::blocks::CacheRows int8{room.at(8 << 20), room.at(16 << 20), room.at(24 << 20), room.at(25 << 20)};
   const uint16_t* const q = s.pf_q.as<uint16_t>();
   float* const o = s.pf_o.as<float>();
 
@@ -134,7 +134,7 @@ struct Prompt {
 
   void writer(const std::string& name) {
     const uint32_t C = 200, all = q_heads + kv_heads;
-    const auto now = [&](const model::q38::KvLayer& kv, const void* pages, bool kv_only, bool int8_q, const uint32_t* rpos) {
+    const auto now = [&](const mqb::blocks::CacheRows& kv, const void* pages, bool kv_only, bool int8_q, const uint32_t* rpos) {
       return launches([&] {
         model::q38::attn_prep_chunk(cx, kc, s, d, C, words, products, small, rope, kv, pages, kv_only, int8_q, rpos);
       });
@@ -166,7 +166,7 @@ struct Prompt {
            cx.launch(kc(kernels::attention::pf_attn_prep_kv8_variant(q_heads, kv_heads, true),
                "attention_step_prep_kv8"), all, C, 1,
                      {PtrArg(words), PtrArg(products), PtrArg(small), PtrArg(rope), PtrArg(q), PtrArg(nullptr),
-                      PtrArg(int8.k), PtrArg(int8.v), PtrArg(int8.ks), PtrArg(int8.vs), PtrArg(positions)});
+                      PtrArg(int8.k), PtrArg(int8.v), PtrArg(int8.k_scales), PtrArg(int8.v_scales), PtrArg(positions)});
          }),
          name + ": the writer, int8 cache, positions");
     same(now(int8, table, false, true, positions), launches([&] {
@@ -174,7 +174,7 @@ struct Prompt {
                "attention_step_prep_kv8"),
                      all, C, 1,
                      {PtrArg(words), PtrArg(products), PtrArg(small), PtrArg(rope), PtrArg(q), PtrArg(nullptr),
-                      PtrArg(int8.k), PtrArg(int8.v), PtrArg(int8.ks), PtrArg(int8.vs), PtrArg(q_scales()), PtrArg(table),
+                      PtrArg(int8.k), PtrArg(int8.v), PtrArg(int8.k_scales), PtrArg(int8.v_scales), PtrArg(q_scales()), PtrArg(table),
                       PtrArg(positions)});
          }),
          name + ": the writer, int8 cache, int8 queries, pages, positions");
@@ -183,7 +183,7 @@ struct Prompt {
   // A walk's launch over `n` rows from row `r` of a chunk at `pos`: `k`, `v` bf16 rows, and with `ks` the scales of an int8
   // cache's; `qs`: int8 queries.
   void walk_row(const std::string& binary, uint32_t rows_a_group, uint32_t z, uint32_t pos, uint32_t r, uint32_t n,
-                uint32_t rows, const void* k, const void* v, const model::q38::KvLayer& kv, bool qs, const void* pages) {
+                uint32_t rows, const void* k, const void* v, const mqb::blocks::CacheRows& kv, bool qs, const void* pages) {
     std::vector<KernelArg> a;
     const void* const q_at = qs ? static_cast<const void*>(reinterpret_cast<const int8_t*>(q) + size_t(r) * q_heads * kWidth)
                                 : q + size_t(r) * q_heads * kWidth;
@@ -194,14 +194,14 @@ struct Prompt {
     ptr(q_at);
     if (qs) ptr(qs_at);
     ptr(k);
-    if (kv.int8()) a.push_back({&kv.ks, sizeof(void*)});
+    if (kv.scaled()) a.push_back({&kv.k_scales, sizeof(void*)});
     ptr(v);
-    if (kv.int8()) a.push_back({&kv.vs, sizeof(void*)});
+    if (kv.scaled()) a.push_back({&kv.v_scales, sizeof(void*)});
     ptr(o_at);
     for (const uint32_t* w : std::initializer_list<const uint32_t*>{&from, &n, &rows, &model::q38::kFoldSpan})
       a.push_back({w, sizeof(uint32_t)});
     if (pages) ptr(pages);
-    cx.launch(kc(kernels::attention::span_fold(binary), kv.int8() ? "attention_prompt_kv8" : "attention_prompt"),
+    cx.launch(kc(kernels::attention::span_fold(binary), kv.scaled() ? "attention_prompt_kv8" : "attention_prompt"),
               (n + rows_a_group - 1) / rows_a_group, kv_heads, z, std::span<const KernelArg>(a));
   }
   // The int8 cache's rows [0, positions) widened to bf16 words.
@@ -220,8 +220,8 @@ struct Prompt {
 
   void walk(const std::string& name) {
     const bool one = q_heads == 24;
-    const auto now = [&](uint32_t pos, uint32_t C, const model::q38::KvLayer& kv, mqb::prefill::Pass b, const void* pages) {
-      return launches([&] { model::q38::attn_chunk(cx, kc, s, pos, C, q, kv, b, pages); });
+    const auto now = [&](uint32_t pos, uint32_t C, const mqb::blocks::CacheRows& kv, mqb::prefill::Pass b, const void* pages) {
+      return launches([&] { model::q38::attn_chunk(cx, kc, s, pos, C, q, kv, b == mqb::prefill::Pass::L0Int8, pages); });
     };
     using enum mqb::prefill::Pass;
     const std::string eight = kernels::attention::pf_flash_attn_variant(q_heads, kv_heads);
@@ -281,7 +281,7 @@ struct Prompt {
            const std::string split = kernels::attention::pf_flash_attn_kv8_raw_split_variant(q_heads, kv_heads);
            widen_row(split, pos + 100, nullptr);
            cx.launch(kc(kernels::attention::span_fold(split), "attention_prompt_kv8"), 13, kv_heads, spans,
-                     {PtrArg(q), PtrArg(wide_k()), PtrArg(int8.ks), PtrArg(wide_v()), PtrArg(int8.vs), PtrArg(parts),
+                     {PtrArg(q), PtrArg(wide_k()), PtrArg(int8.k_scales), PtrArg(wide_v()), PtrArg(int8.v_scales), PtrArg(parts),
                       arg_val(pos), arg_val(uint32_t(100)), arg_val(uint32_t(256)),
                       PtrArg(parts + size_t(spans) * q_heads * 104 * kWidth), arg_val(model::q38::kFoldSpan)});
            merge(100, 104);
@@ -292,7 +292,7 @@ struct Prompt {
            cx.launch(kc(kernels::attention::span_fold(kernels::kv_paged(kernels::attention::pf_flash_attn_kv8_split_i8s_variant(q_heads, kv_heads))),
                         "attention_prompt_kv8"),
                      5, kv_heads, spans,
-                     {PtrArg(q), PtrArg(q_scales()), PtrArg(int8.k), PtrArg(int8.ks), PtrArg(int8.v), PtrArg(int8.vs),
+                     {PtrArg(q), PtrArg(q_scales()), PtrArg(int8.k), PtrArg(int8.k_scales), PtrArg(int8.v), PtrArg(int8.v_scales),
                       PtrArg(parts), arg_val(pos), arg_val(uint32_t(40)), arg_val(uint32_t(256)),
                       PtrArg(parts + size_t(spans) * q_heads * 40 * kWidth), arg_val(model::q38::kFoldSpan), PtrArg(table)});
            merge(40, 40);
@@ -306,12 +306,13 @@ struct Prompt {
     const float* const signs = static_cast<const float*>(room.at(40 << 20));
     void* const values = room.at(41 << 20);
     float* const scales = static_cast<float*>(room.at(48 << 20));
-    same(launches([&] { model::q38::attn_gate_chunk(cx, kc, s, C, false, products, out, nullptr, nullptr, nullptr); }), launches([&] {
+    const mqb::blocks::Operand turned{mqb::blocks::Operand::Form::Rotated, q_heads * kWidth, {.bf16 = out, .values = values, .scales = scales, .signs = signs}};
+    same(launches([&] { model::q38::attn_gate_chunk(cx, kc, s, C, false, products, {.K = q_heads * kWidth, .at = {.bf16 = out}}); }), launches([&] {
            cx.launch(kc(kernels::attention::pf_attn_variant(q_heads, kv_heads), "attention_prompt_gate"), q_heads, C, 1,
                      {PtrArg(o), PtrArg(products), PtrArg(out), arg_val(slot)});
          }),
          name + ": the gate");
-    same(launches([&] { model::q38::attn_gate_chunk(cx, kc, s, C, true, products, out, signs, values, scales); }), launches([&] {
+    same(launches([&] { model::q38::attn_gate_chunk(cx, kc, s, C, true, products, turned); }), launches([&] {
            cx.launch(kc(kernels::fp32_form(kernels::attention::pf_attn_gate_kv8_variant(q_heads, kv_heads), fp32_operands()),
                         "attention_prompt_gate_kv8_quant"),
                      1, C, 1,

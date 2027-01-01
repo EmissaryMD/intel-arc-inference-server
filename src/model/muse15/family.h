@@ -25,7 +25,7 @@ class Family final : public ModelFamily {
  public:
   const FamilyInfo& info() const override;
   bool takes(const CheckpointFacts& checkpoint) const override;
-  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override;
+  CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const override;
   std::shared_ptr<mqb::speculation::Taps> beside(const CheckpointFacts& checkpoint, const CopyAsk& ask, uint32_t rank,
                                             uint32_t cards, mqb::prefill::Room& room) const override;
   FamilyCard::Memory plan(const CheckpointFacts& checkpoint, const CopyAsk& ask, uint32_t rank,

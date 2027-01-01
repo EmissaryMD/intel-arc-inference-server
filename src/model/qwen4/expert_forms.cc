@@ -13,6 +13,7 @@
 
 #include "model/flash_next/cpu_expert.h"
 #include "model/qwen4/layout.h"
+#include "model/qwen4/sizes.h"
 
 namespace model::qwen4 {
 namespace {
@@ -57,12 +58,34 @@ const mqb::experts::cpu::Expert* Int4Experts::on_cpu(const ExpertWidths& w) cons
   return flash_next::cpu_expert(w.hidden, w.inter);
 }
 
+// Each distinct expert once for every row that chose it, from a plan for more rows or several requests'; one row too where
+// the lists' product sums as the rows' does. Not beside a shared expert in bf16, the drafting layer's.
+ExpertRows::Order Int4Experts::order(uint32_t rows, bool several, const ExpertWeights& w) const {
+  if (w.shared_format) return Order::Each;
+  if (several || rows > kVerifyRows) return Order::Planned;
+  return rows > 1 || kernels::experts::moe_union_one_row(sh_) ? Order::Once : Order::Each;
+}
+
+// The router's rows lie at the pitch of its product: a build of its own, one sub-group a row.
+Binding Int4Experts::route(const ExpertWidths&, uint32_t rows) const {
+  return {.binary = kernels::experts::pf_route_gemm_variant(sh_), .entry = "experts_step_table_route", .y = rows};
+}
+mqb::blocks::ExpertShape Int4Experts::shape_of(const ExpertWidths& w) {
+  return {.experts = w.experts, .per_row = w.chosen, .tile = kPfTm, .item = kernels::experts::pf_moe::kItemM, .shared = true,
+          .together = kernels::experts::kPfMoeI8Wgm};
+}
+mqb::blocks::ExpertSort Int4Experts::sort(const ExpertWidths& w) const {
+  return {.binary = kernels::experts::pf_moe_sort_mw_variant(w.experts, w.chosen), .lanes = 0};
+}
+
 // Several requests' rows on one card, and on two from 32 rows on, sum each row's experts in the order the plain step
 // does, in kRowsMoeChunks pieces; so do the planned lists of Flash-Next.
 Binding Int4Experts::bind(ExpertPart part, const ExpertStep& s) const {
   const ExpertRows& r = s.rows;
   const ExpertWidths& w = s.widths;
   const uint32_t M = r.rows;
+  if (part == ExpertPart::Route)
+    return {.binary = kernels::experts::route_variant(M, sh_, r.cpu), .entry = "experts_step_table_route", .lanes = kernels::experts::route_lanes(sh_), .y = M};
   const bool planned = r.order == Order::Planned, once = r.order == Order::Once;
   const bool scalar = planned && r.several && (!w.split || kernels::tp_deep_rows(M));
   std::string v;
@@ -89,6 +112,7 @@ Binding Int4Experts::bind(ExpertPart part, const ExpertStep& s) const {
               .lanes = once ? kernels::experts::moe_down_union_wg(sh_) : w.split ?
                   kernels::experts::tp_moe_down_wg(sh_) : kernels::experts::moe_table_down_wg(sh_),
               .x = w.hidden / 16, .y = M, .host = r.table};
+    case ExpertPart::Route:
     case ExpertPart::Finish: break;
   }
   const uint32_t lanes = planned ? kernels::experts::kWideMoeFinishWg : kernels::cards::kTpFinishWg;
@@ -169,7 +193,7 @@ Int3Experts::Bytes Int3Experts::bytes(const ExpertWidths& w) const {
 }
 Binding Int3Experts::bind(ExpertPart part, const ExpertStep& s) const {
   Binding b = Int4Experts::bind(part, s);
-  if (part != ExpertPart::Finish || s.rows.order == Order::Planned) b.binary += "_X3";
+  if (part != ExpertPart::Route && (part != ExpertPart::Finish || s.rows.order == Order::Planned)) b.binary += "_X3";
   return b;
 }
 void Int3Experts::more_up(const ExpertStep& s, ArgList& a) const { a.ptr(s.room.turned); }
@@ -178,6 +202,7 @@ void Int3Experts::before_up(const ExpertStep& s, Recorder& to) const {
 }
 // The routed experts' rows in place; the block that lies across the cut is finished through the cards' boxes.
 void Int3Experts::before_down(const ExpertStep& s, Recorder& to) const {
+  if (!s.inner) throw std::logic_error("an int3 layer's rotation is built for a card's part of the experts");
   const mqb::blocks::ExpertMail& m = *s.inner;
   ArgList a = args(s.room.inner, m.out, m.in, m.state);
   to.run({kernels::experts::rot_h_variant(s.rows.rows, true, sh_), "experts_rotate_int3_h", 16, kernels::experts::kRotTpGroups, s.widths.chosen, s.rows.rows},
@@ -212,6 +237,7 @@ bool Int3Experts::products(const ExpertChunk& c, Recorder& to) const {
   const mqb::blocks::ExpertTable& t = c.table;
   const uint32_t items = c.items(), inner = 2 * w.inter, sorted = c.sorted();
   const bool table = W.table != nullptr, first = c.part != Part::Second;
+  if (!c.words) throw std::logic_error("an int3 layer's rotation is built for a card's part of the experts");
   const kernels::experts::ExpertDims e = dims(w);
   const std::string i8 = kernels::experts::pf_moe_i8_gu_variant(e, table, true);
   if (first && c.int8)   // every row's output bf16 or fp32: the turn's operand
@@ -282,21 +308,52 @@ const mqb::blocks::ExpertFormat& bf16_expert() {
   return form;
 }
 
-ExpertWidths expert_widths(const Qwen4ExpDesc& card, bool split) {
-  return {.experts = card.experts, .chosen = card.top_k, .hidden = card.hidden, .inter = card.moe_inter, .shared = true,
-          .split = split};
+mqb::experts::Facts routed_of(const Qwen4ExpDesc& one, uint32_t cards) {
+  if (one.dense()) return {};
+  Qwen4ExpDesc on = one;
+  on.cards = cards;   // the settings say by it what the int8 pass multiplies in int8
+  mqb::experts::Facts of{.experts = one.experts, .chosen = one.top_k, .hidden = one.hidden, .inter = one.moe_inter, .shared = true,
+                         .draft = &expert_format(one, kQ4MtpLayer), .draft_shared = &bf16_expert(), .settings = &*q4_settings(one).experts,
+                         .stay = one.forms.int8(),   // the CPU computes int4 blocks only, and over the link int8 ones are read too slowly
+                         .int8 = on.int8(ProductKind::Experts)};
+  for (uint32_t l = 0; l < one.layers; ++l) of.layers.push_back(&expert_format(one, l));
+  for (uint32_t l = 0; l < one.layers; ++l)   // the pass has the products as wide as every layer's lie
+    of.int8 = of.int8 && kernels::experts::pf_moe_i8_built(dims(mqb::experts::widths(of, l, cards)));
+  return of;
+}
+uint32_t q4_widest_expert(const Qwen4ExpDesc& card) {
+  if (card.dense()) return 0;
+  Qwen4ExpDesc one = card;
+  one.moe_inter *= card.cards;
+  return mqb::experts::widest(routed_of(one, card.cards), card.cards);   // the drafting layer's rows have room of their own
 }
 
+// The descriptor's experts whole: a card's part of a model says what the card holds.
+static ExpertWidths widths_of(const Qwen4ExpDesc& d) {
+  return {.experts = d.experts, .chosen = d.top_k, .hidden = d.hidden, .inter = d.moe_inter, .shared = true};
+}
 static mqb::blocks::ExpertFormat::Bytes shared_bytes(const Qwen4ExpDesc& d) {
-  ExpertWidths w = expert_widths(d, false);
+  ExpertWidths w = widths_of(d);
   w.inter = d.shared_inter;
   return (d.forms.shared == Q4Form::Bf16 ? bf16_expert() : expert_format(d, kQ4MtpLayer)).bytes(w);
 }
 size_t q4_gate_up_block_bytes(const Qwen4ExpDesc& d, uint32_t layer) {
-  return d.dense() ? 0 : expert_format(d, layer).bytes(expert_widths(d, false)).up;
+  return d.dense() ? 0 : expert_format(d, layer).bytes(widths_of(d)).up;
 }
 size_t q4_down_block_bytes(const Qwen4ExpDesc& d, uint32_t layer) {
-  return d.dense() ? 0 : expert_format(d, layer).bytes(expert_widths(d, false)).down;
+  return d.dense() ? 0 : expert_format(d, layer).bytes(widths_of(d)).down;
+}
+size_t q4_expert_weights(const Qwen4ExpDesc& one, uint32_t rank, uint32_t cards) {
+  if (one.dense()) return 0;
+  const mqb::experts::Facts of = routed_of(one, cards);
+  size_t n = mqb::experts::held_bytes(of, rank, cards);
+  for (uint32_t l = 0; l < one.layers; ++l) {
+    const mqb::experts::Lies at = mqb::experts::lies(of, l, cards);
+    Qwen4ExpDesc part = one;
+    if (at.cut) part.shared_inter /= cards;
+    if (at.on(rank)) n += shared_bytes(part).both();
+  }
+  return n;
 }
 size_t q4_shared_gate_up_bytes(const Qwen4ExpDesc& d) { return shared_bytes(d).up; }
 size_t q4_shared_down_bytes(const Qwen4ExpDesc& d) { return shared_bytes(d).down; }

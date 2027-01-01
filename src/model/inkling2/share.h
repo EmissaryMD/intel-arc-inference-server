@@ -20,15 +20,18 @@
 #include "model/inkling2/tensors.h"
 #include "model/inkling2/inkling2.h"
 #include "model/model_family.h"
+#include "mqb/blocks/attention.h"
 #include "mqb/blocks/best_ids.h"
 #include "mqb/blocks/buffers.h"
-#include "mqb/blocks/expert_layer.h"
-#include "mqb/blocks/linear.h"
+#include "mqb/blocks/step_product.h"
 #include "mqb/draft_tree/rows.h"
 #include "mqb/blocks/batch_rows.h"
 #include "mqb/blocks/control.h"
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/launch_list.h"
+#include "mqb/blocks/prompt_product.h"
+#include "mqb/experts/routed.h"
+#include "mqb/mnemosyne/pool_rows.h"
 #include "mqb/prefill/fp32_operands.h"
 #include "mqb/speculation/tapped_rows.h"
 
@@ -62,7 +65,7 @@ inline constexpr std::array<uint32_t, 4> kTapVisits{5, 23, 41, D::visit_count};
 inline constexpr size_t kTapRow = kTapVisits.size() * D::hidden * kBf16;
 
 // Card `rank` of the `cards` that share a copy: an equal part of every visit's heads (with their caches, rings and k
-// and v histories) and of every expert's width. The rest of the walk and the head are whole on every card.
+// and v histories); of the experts mqb::experts::lies says what it has. The rest of the walk and the head are whole on every card.
 struct Part {
   uint32_t rank = 0, cards = 1;
   constexpr bool split() const { return cards > 1; }
@@ -71,41 +74,33 @@ struct Part {
   constexpr uint32_t q_n() const { return q_heads() * D::head_dim; }
   constexpr uint32_t kv_n() const { return kv_heads() * D::head_dim; }
   constexpr uint32_t rel_n() const { return q_heads() * D::relative_dim; }
-  constexpr uint32_t inter() const { return D::inter / cards; }
   // The card's first head: where its rows begin in the per-head tensors every card holds whole.
   constexpr size_t first_q() const { return size_t(rank) * q_heads(); }
   constexpr size_t first_kv() const { return size_t(rank) * kv_heads(); }
 };
-
-// The experts as such a card holds them.
-constexpr mqb::blocks::ExpertWidths expert_widths(const Part& p) {
-  return {.experts = D::experts, .chosen = D::top_k, .hidden = D::hidden, .inter = p.inter(), .split = p.split()};
-}
 
 // What a share is made for: CopyAsk's part of the memory.
 struct Shape {
   uint32_t requests = 1, max_len = 0, pool_pages = 0, lanes = 1;
   uint32_t prompt_rows = 0;   // the prompt buffers' rows: a chunk's most
   bool kv8 = false;         // the full visits' rows in int8
-  bool int8_pass = false;   // the int8 prompt pass
+  mqb::blocks::PromptForms forms{};   // what the prompt pass multiplies in which form
   bool taps = false;        // the lists leave a drafter's rows
   bool own_drafter = false; // ... for the model's own drafter, which lies on the card too
   bool trees = false;       // the lists that verify draft trees
   uint32_t step_rows = kRows;   // the widest step's (lists.h)
   mqb::prefill::Cut cut{};       // of a prompt, on these cards at this pass
-  // The images that wait for their save at once: with one lane two, so that a chunk is not held up by the save of the
-  // point before it.
-  uint32_t images() const { return std::max(lanes, 2u); }
+  uint32_t images() const { return mqb::prefill::room_for(cut, prompt_rows, requests).images; }   // that wait for their save at once
 };
 Shape shape_of(const CopyAsk& ask, uint32_t cards);
+// What the model says of its experts; `int8`: the prompt pass multiplies them in int8 where their format takes it.
+mqb::experts::Facts routed_of(const D& d, bool int8);
 // The rows a drafter reads of a copy of that shape: behind a step's list and a prompt's chunks.
 mqb::speculation::TappedSteps::Facts step_taps(const Shape& shape);
 mqb::speculation::TappedPrompts::Facts prompt_taps(const Shape& shape);
 
 using mqb::blocks::Buffer;
 
-// The groups of products the int8 prompt pass multiplies in int8 (FamilyInfo::int8_products).
-inline constexpr std::string_view kInt8Attention = "attention", kInt8Experts = "experts";
 // The buffers, once as their bytes (T: size_t) and once as the allocations (T: Buffer; null where the bytes are 0).
 template <class T>
 struct WeightsOf {
@@ -148,14 +143,12 @@ struct PromptOf {                     // one lane's
 };
 struct Sizes {
   WeightsOf<size_t> weights{};
-  size_t loaded = 0;                  // the checkpoint's, its head's 2-bit copy with them
   KvOf<size_t> kv{};
   StateOf<size_t> state{};
   ScratchOf<size_t> scratch{};
   PromptOf<size_t> prompt{};          // a lane's
   uint32_t lanes = 1;
-  size_t taps = 0;                    // the rows a drafter reads
-  FamilyCard::Memory memory() const;
+  FamilyCard::Memory all{};           // the share's
 };
 // `loaded`: the bytes of the tables' slots (tensors.h).
 Sizes sizes(const D& d, size_t loaded, const Shape& shape, const Part& part);
@@ -240,8 +233,6 @@ class Share {
   const mqb::loader::Table::Placed& tensor(const std::string& name) const { return tensors_.at(name); }
   const void* weight(const std::string& name) const { return tensor(name).at; }
   const void* scales(const std::string& name) const { return tensor(name).scales; }
-  // Layer l's routed experts in the card's memory, and their form.
-  mqb::blocks::ExpertWeights experts(uint32_t l) const;
   // The head's rows ranked: whole on every card.
   static mqb::blocks::BestId best_id(uint32_t rows);
   static mqb::blocks::BestIds best_ids();
@@ -250,11 +241,8 @@ class Share {
   const void* head_weight(const std::string& name, size_t first, size_t width) const;
   View view(uint32_t request) const;
   // A visit's rows of a request's caches: a window visit's ring, a full visit's rows of the pool.
-  struct Cache {
-    void *k, *v, *ks, *vs;   // ks, vs: int8 rows' scales (null: bf16 rows)
-  };
-  Cache cache(const Inkling2Visit& visit, const View& view) const;
-  size_t kv_rows() const;   // the pool's positions
+  mqb::blocks::CacheRows cache(const Inkling2Visit& visit, const View& view) const;
+  std::array<void*, 4> full_at() const;   // the allocations of `full`
   // Bytes a request in the rings and histories.
   size_t ring_stride() const { return size.state.ring_k / shape.requests; }
   size_t conv_kv_stride() const { return size.state.conv_k / shape.requests; }
@@ -265,6 +253,7 @@ class Share {
   const D desc;
   const Shape shape;
   const Part part;
+  const mqb::mnemosyne::PoolRows full;   // the full visits' rows on the pool's pages
 
  private:
   Weights loaded_;
@@ -284,20 +273,26 @@ class Share {
   Words& card_words() const { return *state.words->as<Words>(); }
   Words& host_words() const { return *words_host->as<Words>(); }
 
-  // The int8 pass's rotated linears by weight name, and each NVFP4 layer's s4 copy (null: the layer has none).
-  struct Rotated {
-    const std::byte* data = nullptr;
-    uint32_t K = 0, N = 0, columns = 0;
-  };
-  std::map<std::string, Rotated> rotated;
+  // The linears that a prompt multiplies over turned int8 rows, by weight name, and each NVFP4 layer's s4 copy (null: the layer has
+  // none).
+  std::map<std::string, mqb::blocks::Matrix> turned;
   std::array<const void*, D::layers> s4_experts{};
-  mqb::blocks::KernelSet kernels{ctx, false};
+  // The prompt pass reads the layer's rows as int8, whichever card has its experts.
+  bool int8_experts(uint32_t layer) const {
+    return shape.forms.int8(ProductKind::Experts) && desc.expert_format[layer] == common::ExpertFpFormat::Nvfp4;
+  }
+  mqb::experts::Routed experts;   // a layer each; their weights once loaded() has run
+  mqb::blocks::KernelSet kernels{ctx, 1};
 
  private:
   void build_candidate_head();
   void rotate_linears();
   void rotate_experts();
+  void place_experts();
 };
+
+// What a position leaves in the full visits, and the allocations that hold it, KvOf's in their order.
+mqb::mnemosyne::PoolRows pool_layout(const D& d, const Shape& shape, const Part& part);
 
 // The model's own drafter (dspark.cc): its scratch on a copy of `max_len` positions, and what of that is written once;
 // every request's context.
@@ -312,7 +307,7 @@ std::string far_attention(const Part& part, uint32_t rows, bool kv8, bool tree);
 inline constexpr const char* kTreeForm = "_TREE";
 // The row counts of the lists that verify draft trees, and whether the build holds every kernel of theirs.
 inline constexpr std::array<uint32_t, 2> kTreeRows{kRows, kStepRows};
-bool trees_built(const Part& part, bool kv8);
+bool trees_built(const Part& part, bool kv8, const std::function<bool(const std::string&)>& built);
 
 inline void* at(const Buffer& mem, size_t offset = 0) { return mem ? mem->as<std::byte>() + offset : nullptr; }
 

@@ -11,18 +11,27 @@
 // Held: golden::KeepBar (forced_judge.h), for the ids and the median row's cosine. A generated text is graded up to its first
 // end-of-turn id.
 //   --most-ulp N   how far below fp32's top another id may lie, for a model with a bar of its own
+//   --by-kind      of the int8 pass, in one load: the prompts read with none of the kinds of products in int8 that the plug-in has
+//                  both ways (prompt.int8_products), with each of them alone, and as the settings say; a line a kind with the two
+//                  distances its entry holds
+//   --last K       nothing is held: at places among the reference's ids, the row behind the text so far with all of it read by the
+//                  prompt pass, with its last K ids as steps, and with every id behind the prompt as one; how far each lies from
+//                  fp32's row, the bf16 reference beside them, and the first two from each other
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
 #include "golden/family_run.h"
 #include "golden/forced_judge.h"
+#include "model/limits.h"
 
 namespace {
 using namespace family;
@@ -75,10 +84,11 @@ struct Case {
 struct Spread {
   double kl = 0, ulp = 0;   // the mean KL; the most an id that is not fp32's top lies below it
   uint32_t others = 0;      // such ids
+  std::vector<double> apart;   // by how many ulp fp32's top two stand otherwise apart, a row
   golden::CosRows cos;
 };
 
-bool judge(Run& t, const Case& c, const golden::KeepBar& bar, bool stepped) {
+bool judge(Run& t, const Case& c, const golden::KeepBar& bar, bool stepped, Spread* said = nullptr) {
   const uint32_t used = std::min(c.width, t.family().info().vocab_used);
   const uint32_t graded = uint32_t(golden::turn_end(c.forced.data(), c.forced.size()));
   std::vector<float> row;
@@ -101,6 +111,10 @@ bool judge(Run& t, const Case& c, const golden::KeepBar& bar, bool stepped) {
     s.kl += kl_of(f32, other, used) / of;
     s.cos.c.push_back(golden::row_cos(f32, other, used));
     const golden::JudgedRow j = golden::judge_row(f32, c.width, used);
+    uint32_t next = j.top == 0 ? 1 : 0;
+    for (uint32_t v = 0; v < used; ++v)
+      if (v != j.top && f32[v] > f32[next]) next = v;
+    s.apart.push_back(std::abs((double(other[j.top]) - other[next]) - (double(f32[j.top]) - f32[next])) / j.ulp);
     if (j.d.contains(pick)) return;
     const double below = (double(f32[j.top]) - double(f32[pick])) / j.ulp;
     ++s.others, s.ulp = std::max(s.ulp, below);
@@ -140,13 +154,102 @@ bool judge(Run& t, const Case& c, const golden::KeepBar& bar, bool stepped) {
   if (!alone) std::printf(", twice the reference's own %.4f", 2 * own_kl);
   std::printf("%s\n", ok ? "" : "  FAIL");
   std::fflush(stdout);
+  if (said) *said = std::move(all[0]);
   return ok;
+}
+
+using Kinds = model::Forms<model::ProductKind>;
+// The prompts read with one set of kinds after the other.
+bool by_kind(Run& t, const std::vector<Case>& cases, const golden::KeepBar& bar) {
+  const model::FamilyInfo& info = t.family().info();
+  const Kinds usual = info.settings->prompt.int8_kinds(true, t.card_count()), both_ways = info.limits->by.at(t.card_count()).both_ways;
+  Kinds none = usual;
+  none.bits &= ~both_ways.bits;
+  std::vector<std::pair<std::string, Kinds>> sets{{"none", none}};
+  template for (constexpr std::meta::info m : common::enumerators<model::ProductKind>())
+    if (both_ways.has([:m:])) {
+      Kinds one = none;
+      one.add([:m:]);
+      sets.emplace_back(common::enum_name([:m:]), one);
+    }
+  sets.emplace_back("the settings'", usual);
+  bool ok = true;
+  for (const auto& [name, kinds] : sets) {
+    std::printf("-- in int8: %s\n", name.c_str());
+    t.copy().int8_kinds(kinds);
+    double worst = 0;
+    std::vector<double> apart;
+    for (const Case& c : cases) {
+      Spread s;
+      ok &= judge(t, c, bar, false, &s);
+      worst = std::max(worst, s.ulp);
+      apart.insert(apart.end(), s.apart.begin(), s.apart.end());
+    }
+    std::ranges::nth_element(apart, apart.begin() + std::ptrdiff_t(apart.size() / 2));
+    std::printf("-- %s: worst %.2f, median %.2f bf16 ulp over %zu rows\n", name.c_str(), worst, apart.at(apart.size() / 2), apart.size());
+  }
+  return ok;
+}
+// How far a row lies from another over the ten ids the first has best, what those logits share left out.
+double ten_apart(const float* a, const float* b, uint32_t n) {
+  std::vector<uint32_t> top(n);
+  std::iota(top.begin(), top.end(), 0u);
+  std::ranges::partial_sort(top, top.begin() + 10, std::greater{}, [&](uint32_t i) { return a[i]; });
+  double mean = 0, most = 0;
+  for (int k = 0; k < 10; ++k) mean += (double(b[top[k]]) - a[top[k]]) / 10;
+  for (int k = 0; k < 10; ++k) most = std::max(most, std::abs(double(b[top[k]]) - a[top[k]] - mean));
+  return most;
+}
+
+void places(Run& t, const std::vector<Case>& cases, uint32_t last) {
+  constexpr uint32_t kPlaces = 8;   // a text
+  constexpr const char* kWays[] = {"read", "last as steps", "all as steps", "bf16 reference", "read to last as steps"};
+  std::vector<double> far[std::size(kWays)], kl[std::size(kWays)];
+  for (const Case& c : cases) {
+    const uint32_t used = std::min(c.width, t.family().info().vocab_used);
+    const uint32_t graded = uint32_t(golden::turn_end(c.forced.data(), c.forced.size()));
+    for (uint32_t p = 1; p <= kPlaces; ++p) {
+      const uint32_t i = std::max(last, (graded - 1) * p / kPlaces);
+      const Ids text = join(c.prompt, std::span(c.forced).first(i));
+      const float* const f32 = c.rows[0] + size_t(i) * c.width;
+      std::vector<float> rows[3];
+      const uint32_t steps[] = {0, last, i};
+      for (int w = 0; w < 3; ++w) {
+        const size_t read = text.size() - steps[w];
+        t.prompt(0, std::span(text).first(read));
+        rows[w].resize(t.cards().facts().vocab);
+        t.conductor().read_head(0, rows[w].data(), rows[w].size());
+        if (steps[w] != 0) t.conductor().set_pending(0, text[read]);
+        for (size_t k = read; k < text.size(); ++k) t.one(0, text[k], &rows[w], k + 1 < text.size() ? &text[k + 1] : nullptr);
+      }
+      std::printf("  %s + %u:", c.name.c_str(), i);
+      const auto say = [&](int w, const float* a, const float* b) {
+        far[w].push_back(ten_apart(a, b, used)), kl[w].push_back(kl_of(a, b, used));
+        std::printf(" %s %.2f (KL %.4f)%s", kWays[w], far[w].back(), kl[w].back(), w == 4 ? "\n" : ",");
+      };
+      for (int w = 0; w < 3; ++w) say(w, f32, rows[w].data());
+      if (c.rows.size() > 1 && c.shared[1] >= i) say(3, f32, c.rows[1] + size_t(i) * c.width);
+      say(4, rows[0].data(), rows[1].data());
+      std::fflush(stdout);
+    }
+  }
+  for (size_t w = 0; w < std::size(kWays); ++w) {
+    if (far[w].empty()) continue;
+    std::ranges::sort(far[w]), std::ranges::sort(kl[w]);
+    const size_t n = far[w].size();
+    std::printf("%-22s %zu places: logits median %.2f, worst %.2f; KL median %.4f, worst %.4f\n", kWays[w], n, far[w][n / 2], far[w].back(),
+                kl[w][n / 2], kl[w].back());
+  }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
   golden::KeepBar bar;
+  bool kinds = false;
+  uint32_t last = 0;
   Args args(argc, argv, [&](int& i) {
+    if (std::string(argv[i]) == "--by-kind") return kinds = true;
+    if (std::string(argv[i]) == "--last" && i + 1 < argc) return (last = uint32_t(std::stoul(argv[++i]))) != 0;
     if (std::string(argv[i]) != "--most-ulp" || i + 1 >= argc) return false;
     bar.most_ulp = std::stod(argv[++i]);
     return true;
@@ -161,6 +264,15 @@ int main(int argc, char** argv) {
   if (args.requests == 0) args.requests = 1;
   Run t(args, uint32_t(longest), 1);
   golden::load_end_of_turn(args.files[0]);
+  if (last != 0) {
+    places(t, cases, last);
+    return 0;
+  }
+  if (kinds) {
+    CHECK(args.int8_pass);
+    CHECK(by_kind(t, cases, bar));
+    return 0;
+  }
   bool ok = true;
   for (const Case& c : cases) {
     ok &= judge(t, c, bar, false);

@@ -40,8 +40,8 @@ struct Step {
 // The drafting layer on one card: its lists, recorded once a step and number of rows, or once a set of requests.
 class StepPart final : public Part {
  public:
-  StepPart(l0::Context& ctx, Taps& taps, std::span<const PassList> lists, uint32_t steps)
-      : ctx_(ctx), head_(*taps.step_head()), share_(taps.head()), requests_(taps.requests()), steps_(steps),
+  StepPart(l0::Context& ctx, Taps& taps, std::span<const PassList> lists, uint32_t steps, uint32_t cards)
+      : ctx_(ctx), cards_(cards), head_(*taps.step_head()), share_(taps.head()), requests_(taps.requests()), steps_(steps),
         lists_(lists.begin(), lists.end()), copies_(l0::CmdList::immediate_copy(ctx)),
         row_(ctx, l0::MemKind::Host, size_t(share_.rows) * 4) {
     const uint32_t most = head_.bound() ? head_.kept_sets() : 1;
@@ -72,7 +72,7 @@ class StepPart final : public Part {
       l0::CmdList into = head_.grouped() ? l0::CmdList::regular_grouped(ctx_) : l0::CmdList::regular(ctx_);
       const std::vector<model::ListWords> words = head_.words(s.list);
       into.group([&] { for (const model::ListWords& w : words) into.copy(w.card, w.host, w.bytes); });
-      k.lists[at].holds = record_step(head_, s.list, into);
+      k.lists[at].holds = record_step(head_, s.list, cards_, into);
       into.group([&] { for (const model::ListWords& w : words) into.copy(w.host, w.card, w.bytes); });
       into.close();
       k.lists[at].list = std::make_unique<l0::CmdList>(std::move(into));
@@ -125,6 +125,7 @@ class StepPart final : public Part {
   };
 
   l0::Context& ctx_;
+  const uint32_t cards_;
   StepHead& head_;
   const Head share_;
   const uint32_t requests_, steps_;
@@ -153,7 +154,7 @@ class StepDrafter final : public Drafter {
     f_.stages = f_.most;
     f_.key = kMtp;
     for (uint32_t c = 0; c < taps.size(); ++c)
-      parts_.push_back(std::make_unique<StepPart>(*ctx[c], *taps[c], f_.passes.lists, f_.stages));
+      parts_.push_back(std::make_unique<StepPart>(*ctx[c], *taps[c], f_.passes.lists, f_.stages, uint32_t(taps.size())));
     // the lists of the first requests, so the first draft of a chat records none
     for (uint32_t l = 0; l < f_.passes.lists.size(); ++l) {
       std::vector<Block> blocks;

@@ -9,6 +9,7 @@
 #include "common/bf16.h"
 #include "common/parallel_for.h"
 #include "mqb/media_tower/config.h"
+#include "mqb/media_tower/image/patches.h"
 #include "mqb/media_tower/image/units.h"
 
 namespace model::mistral5 {
@@ -58,7 +59,7 @@ std::vector<Taps> blended(uint32_t in, uint32_t out) {
 
 // numpy's fp32 steps: x / 255, less the mean, by the deviation.
 constexpr std::array kMean{0.48145466f, 0.4578275f, 0.40821073f}, kDeviation{0.26862954f, 0.26130258f, 0.27577711f};
-uint16_t level(float v, uint32_t channel) { return common::f32_to_bf16((v / 255.0f - kMean[channel]) / kDeviation[channel]); }
+uint16_t level(int channel, float v) { return common::f32_to_bf16((v / 255.0f - kMean[channel]) / kDeviation[channel]); }
 
 }  // namespace
 
@@ -133,23 +134,7 @@ std::vector<float> resize_area(const img::Image& image, uint32_t out_h, uint32_t
 
 img::Patches preprocess(const img::Image& image, const ProcessorConfig& cfg, uint32_t side) {
   const img::PatchGrid grid = patch_grid(image.height, image.width, cfg, side);
-  const uint32_t p = cfg.patch, m = cfg.merge, wide = grid.w * p;
-  const std::vector<float> rgb = resize_area(image, grid.h * p, wide);
-  img::Patches out;
-  out.grid_t = 1, out.grid_h = grid.h, out.grid_w = grid.w;
-  out.bf16.resize(rgb.size());
-  common::parallel_for(grid.h / m, 0, [&](size_t tiles) {
-    uint16_t* to = &out.bf16[tiles * m * grid.w * p * p * 3];
-    for (uint32_t tile = 0; tile < grid.w / m; ++tile)
-      for (uint32_t k = 0; k < m * m; ++k) {
-        const float* const from = &rgb[((tiles * m + k / m) * p * wide + (tile * m + k % m) * p) * 3];
-        for (uint32_t c = 0; c < 3; ++c)
-          for (uint32_t y = 0; y < p; ++y)
-            for (uint32_t x = 0; x < p; ++x) *to++ = level(from[(size_t(y) * wide + x) * 3 + c], c);
-      }
-  }, &img::image_threads());
-  out.digest = img::patches_digest(1, grid.h, grid.w, out.bf16);
-  return out;
+  return img::cut_patches(resize_area(image, grid.h * cfg.patch, grid.w * cfg.patch), grid, {.patch = cfg.patch, .merge = cfg.merge}, level);
 }
 
 uint64_t preprocess_bytes(uint32_t height, uint32_t width, const img::PatchGrid& grid, const ProcessorConfig& cfg) {

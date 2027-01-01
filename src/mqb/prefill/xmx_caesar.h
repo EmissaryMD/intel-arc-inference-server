@@ -61,6 +61,8 @@ class Copy {
   // further walk of the call through stored_wait.
   virtual void storing(uint32_t request, bool image) = 0;
   virtual void stored_wait(uint32_t request) = 0;
+  // Every list of a call has ended, `what` it was: throws as fail() does where a card waited for another's rows in vain.
+  virtual void crossed(const char* what) { (void)what; }
   // A request whose state a failed call took: it is reset before it is read again.
   virtual void lose(uint32_t request) = 0;
   // A call's bound, and what a copy does whose lists passed it (the cards are restarted before the next call).

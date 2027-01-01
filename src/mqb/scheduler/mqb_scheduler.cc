@@ -1,7 +1,6 @@
 #include "mqb/scheduler/mqb_scheduler.h"
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -30,11 +29,8 @@
 namespace mqb::scheduler {
 namespace {
 
-// The unit a waiting prompt's rest is counted in when the prompts beside an answer take turns (Impl::turns).
-constexpr uint32_t kTurnRows = 192;
-
 // A request of the scheduler: a Job with everything about it.
-struct Req final : Job, berghain::Text {
+struct Req final : Job, andermatt::Text {
   // Restoring: it has its place, and what the prefix cache restores of its prompt is still on its way from host memory,
   // beside the other requests' steps; its place gets no call until that has ended (SlotCacheIface::filling).
   enum class State { Waiting, Restoring, Reading, Writing };
@@ -65,7 +61,7 @@ struct Req final : Job, berghain::Text {
   bool awaited = false;
   uint32_t read_from = 0;
   bool fresh = false;             // granted with its whole prompt restored: nothing has been drawn from its end
-  uint64_t read = 0, passed = 0;  // the rows of its prompt read since its grant, and those read for others meanwhile
+  uint64_t passed = 0;            // the rows of other prompts read since its grant
 
   // ---- its text. `kept`: every id passed to on_token since it was granted. `pending`: its last id, which its place is
   // to consume next; `told`: on_fed knows it (or never will). `fed`: ids that go in behind it whatever the model says,
@@ -82,6 +78,7 @@ struct Req final : Job, berghain::Text {
   std::string error;
 
   bool again = false;     // computed again after a failed call (Impl::lost)
+  uint32_t host_short = 0;   // ... after calls in a row that came late while the machine swapped
   bool alone = false;     // ... which read its prompt: that shares no call then, so no other prompt fails it twice
   bool resumed = false;   // granted again after a pause or a failed call
   uint64_t parked = 0;    // its session in host memory until then (SlotCacheIface::park; 0: none), up to parked_at
@@ -187,9 +184,9 @@ struct Lane {
   uint32_t first = 0, places = 0;   // its places are [first, first + places)
   std::vector<ReqP> jobs;           // of the step: the answers, then the prompts
   size_t answers = 0;
-  std::vector<berghain::Writing> writing;
-  std::vector<berghain::Reading> reading;
-  std::span<const berghain::Round::Outcome> out;
+  std::vector<andermatt::Writing> writing;
+  std::vector<andermatt::Reading> reading;
+  std::span<const andermatt::Round::Outcome> out;
   std::exception_ptr error;
   double t0 = 0, ms = 0;
   double after = 0;                 // ms from the end of its last step to this one's start
@@ -316,15 +313,14 @@ struct MQBScheduler::Impl {
   void place_waiting();
   void steal(uint32_t lane, size_t n, std::vector<ReqP>& into);
   bool plan(Lane& l);
-  void turns(std::vector<ReqP>& prompts, bool answers) const;
   void run(Lane& l);
   void take_in(Lane& l);
-  void wrote(const ReqP& j, const berghain::Round::Outcome& o);
-  void did_read(const ReqP& j, const berghain::Round::Outcome& o);
+  void wrote(const ReqP& j, const andermatt::Round::Outcome& o);
+  void did_read(const ReqP& j, const andermatt::Round::Outcome& o);
   void expects();
   bool somebody_waits();
   void finish(const ReqP& j, Finish::Reason reason, std::string error = {});
-  void lost(const ReqP& j, const std::string& error);
+  void lost(const ReqP& j, const std::string& error, bool host_short);
   void requeue(const ReqP& j);
   ReqP who_leaves(uint32_t slot) const;
   bool pause(uint32_t slot);
@@ -432,7 +428,7 @@ std::shared_ptr<Job> MQBScheduler::submit(SchedRequest r) {
   j->req = std::move(r);
   j->eos = &s.eos;
   j->clock = [&s] { return s.now(); };
-  if (!j->req.sampling.greedy || j->req.sampling.banning())
+  if (!j->req.sampling.greedy || j->req.sampling.banned)   // a list still empty may get its ids later
     j->sampler.emplace(j->req.sampling, s.places.copy(0).vocab_used());
   if (j->req.reads) {
     const SchedRequest::Reads& asked = *j->req.reads;
@@ -598,6 +594,7 @@ bool MQBScheduler::Impl::tick() {
       }
       l->cv.notify_all();
     } else {
+      if (l->answers < l->jobs.size()) ready_now();   // a prompt call goes first: the last step's text does not wait for it
       run(*l);
       ready_now();   // a step that waited for no card
       take_in(*l);
@@ -671,10 +668,10 @@ bool MQBScheduler::Impl::plan(Lane& l) {
   }
   std::erase_if(writes, [](const ReqP& j) { return !j->writing(); });   // a later one's growth paused it, or ended it
   std::erase_if(prompts, [](const ReqP& j) { return j->finished() || j->state != Req::State::Reading; });
-  turns(prompts, !writes.empty());
+  std::ranges::sort(prompts, {}, &Req::order);
   for (const ReqP& j : writes) {
     const uint32_t r = local(uint32_t(j->slot));
-    berghain::Writing w{.request = r, .burst = j->burst, .text = j.get()};
+    andermatt::Writing w{.request = r, .burst = j->burst, .text = j.get()};
     if (j->fed_at == j->fed.size()) j->fed.clear(), j->fed_at = 0;
     w.fed = std::span<const uint32_t>(j->fed).subspan(j->fed_at);
     if (j->sampler) {
@@ -690,8 +687,8 @@ bool MQBScheduler::Impl::plan(Lane& l) {
   l.answers = l.jobs.size();
   for (const ReqP& j : prompts) {
     const uint32_t s = uint32_t(j->slot);
-    berghain::Reading r{.request = local(s), .from = j->read_from, .points = j->points, .burst = j->burst,
-                        .alone = j->alone};
+    andermatt::Reading r{.request = local(s), .from = j->read_from, .points = j->points, .burst = j->burst,
+                        .alone = j->alone, .passed = j->passed};
     r.ids = std::span<const uint32_t>(j->req.prompt).subspan(j->prefilled, j->pass_end - j->prefilled);
     if (j->req.reads) {
       r.sets = j->req.reads->sets;
@@ -714,20 +711,6 @@ bool MQBScheduler::Impl::plan(Lane& l) {
   }
   if (!l.jobs.empty()) return l.stepped = true;
   return std::exchange(l.stepped, false);   // once more when the last request has left
-}
-
-// The order the waiting prompts take their turns in: the oldest first. Beside answers the next ones are a prompt that has
-// seen as many rows of others read as its own prompt holds, then those with the fewest rows left, in steps of a power
-// of two, so prompts of about one length go in the order they came.
-void MQBScheduler::Impl::turns(std::vector<ReqP>& prompts, bool answers) const {
-  std::ranges::sort(prompts, {}, &Req::order);
-  if (!answers || prompts.size() < 3) return;
-  const auto turn = [](const ReqP& j) {
-    const uint32_t rest = j->pass_end - j->prefilled;
-    if (j->passed >= j->read + rest) return -1;
-    return rest <= kTurnRows ? 0 : int(std::bit_width((rest - 1) / kTurnRows));
-  };
-  std::ranges::stable_sort(prompts.begin() + 1, prompts.end(), {}, turn);
 }
 
 bool MQBScheduler::Impl::somebody_waits() {
@@ -776,13 +759,13 @@ void MQBScheduler::Impl::take_in(Lane& l) {
                "{:.2f} ms after the last step; {}\n",
                l.t0, l.ms, l.answers, rows, jobs.size() - l.answers, l.after, l.took);
   const std::string failure(l.copy->rounds().failure());
+  const bool host_short = l.copy->rounds().host_short();
   std::vector<ReqP> gone;
   for (size_t i = 0; i < jobs.size(); ++i) {
-    const berghain::Round::Outcome& o = l.out[i];
+    const andermatt::Round::Outcome& o = l.out[i];
     const ReqP& j = jobs[i];
     if (i >= l.answers) {
       j->fin.prefill_ms += o.read_ms;
-      j->read += o.read;
       j->passed += rows - o.read;
     }
     try {
@@ -790,7 +773,7 @@ void MQBScheduler::Impl::take_in(Lane& l) {
         gone.push_back(j);
         j->alone = i >= l.answers;
       } else if (o.refused) {
-        using By = berghain::Refused::By;
+        using By = andermatt::Refused::By;
         const By by = o.refused->by;
         j->ends = Finish::Error;
         j->error = o.refused->why;
@@ -807,12 +790,13 @@ void MQBScheduler::Impl::take_in(Lane& l) {
     else ready_later(j);
   }
   for (const ReqP& j : gone)
-    if (!j->finished()) lost(j, failure);
+    if (!j->finished()) lost(j, failure, host_short);
 }
 
 // The ids an answer's place has consumed, and the one it consumes next.
-void MQBScheduler::Impl::wrote(const ReqP& j, const berghain::Round::Outcome& o) {
+void MQBScheduler::Impl::wrote(const ReqP& j, const andermatt::Round::Outcome& o) {
   if (o.ids.empty() && o.fed == 0) return;
+  j->host_short = 0;
   if (const auto& d = o.drafts; d.verified != 0) {
     auto at = std::ranges::find(j->fin.drafts, d.source, &DraftCounts::source);
     if (at == j->fin.drafts.end()) at = j->fin.drafts.insert(at, {.source = std::string(d.source)});
@@ -833,7 +817,7 @@ void MQBScheduler::Impl::wrote(const ReqP& j, const berghain::Round::Outcome& o)
 }
 
 // The rows of a prompt that are in: a snapshot where they end, and with the prompt's end its first id.
-void MQBScheduler::Impl::did_read(const ReqP& j, const berghain::Round::Outcome& o) {
+void MQBScheduler::Impl::did_read(const ReqP& j, const andermatt::Round::Outcome& o) {
   if (o.read == 0) return;
   j->expected.reset();
   j->prefilled += o.read;
@@ -1227,7 +1211,7 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
   const bool first = j->fin.granted == 0;
   if (first) j->fin.granted = now();   // a paused request's grant again: its first one stands
   j->state = Req::State::Reading;
-  j->read = j->passed = 0;
+  j->passed = 0;
   j->max_tokens = std::min(j->max_tokens, c.max_len() - j->asked);
   if (!j->resumed) j->pass_end = j->asked - (j->req.split_last && chats ? 1 : 0);
   std::vector<uint32_t>& prompt = j->req.prompt;
@@ -1516,11 +1500,14 @@ void MQBScheduler::Impl::requeue(const ReqP& j) {
 
 // A failed call took the request's state. Where the cards are well (one card's part came too late), it is computed again
 // once: its prompt from the prefix cache or the prompt pass, the ids it has sent behind it, so its text goes on where it
-// stood.
-void MQBScheduler::Impl::lost(const ReqP& j, const std::string& error) {
+// stood. Calls the machine's swapping made late (`host_short`) are counted apart: two in a row, with no step of the request
+// between them, are computed again.
+void MQBScheduler::Impl::lost(const ReqP& j, const std::string& error, bool host_short) {
   try {
     if (!common::card_faulted()) {
-      if (std::exchange(j->again, true))
+      if (host_short && ++j->host_short > 2)
+        return finish(j, Finish::Error, error + " - a third time in a row; " + common::host_memory_advice());
+      if (!host_short && std::exchange(j->again, true))
         return finish(j, Finish::Error, error + " - a second time; " + common::late_advice(error));
       const int slot = j->slot;
       requeue(j);

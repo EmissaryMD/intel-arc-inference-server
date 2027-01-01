@@ -19,6 +19,7 @@
 #include "common/bf16.h"
 #include "common/expert_fp.h"
 #include "model/mistral5/tensors.h"
+#include "mqb/experts/facts.h"
 #include "mqb/loader/snapshot.h"
 
 namespace {
@@ -32,8 +33,9 @@ struct Card {
 Card card(const Mistral5Desc& d, uint32_t rank, uint32_t cards, bool draft, std::shared_ptr<const ld::Checkpoint> c,
           const mqb::experts::Tier* tier = nullptr) {
   Card out;
-  const mqb::experts::Tier all = mqb::experts::whole(d.expert_blocks(), d.experts.count);
-  out.t = std::make_unique<ld::Table>(table_of(out.w, d, draft, tier ? *tier : all, {rank, cards}, std::move(c)));
+  const mqb::experts::Facts experts{.experts = d.experts.count, .layers = std::vector<const mqb::blocks::ExpertFormat*>(d.expert_blocks())};
+  const ld::Residence residence = mqb::experts::residence(experts, rank, cards, tier ? std::span<const uint8_t>(tier->vram) : std::span<const uint8_t>());
+  out.t = std::make_unique<ld::Table>(table_of(out.w, d, draft, residence, {rank, cards}, std::move(c)));
   return out;
 }
 

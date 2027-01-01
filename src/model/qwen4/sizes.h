@@ -11,6 +11,7 @@
 #include "common/enum_reflect.h"
 #include "model/qwen4/qwen4exp.h"
 #include "mqb/mnemosyne/kv_form.h"
+#include "mqb/mnemosyne/pool_rows.h"
 #include "mqb/serve/memory_plan.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/fiber/ubers_meer_sums.h"
@@ -21,14 +22,17 @@
 
 // The device memory of Qwen4-35B-A3B and Qwen3.8-Flash-Next as device-free arithmetic: the weights (the loader's one
 // formula, model/qwen4/layout.h), the persistent state, the decode and the prompt pass's scratch, the MTP head's buffers,
-// the K/V pool, the crossings of two cards and the routed experts' budget. model/qwen4/plan.cc makes a start's plan of
-// them. Host only (tests/model/qwen4/qwen4exp_plan_test.cc).
+// the K/V pool and the crossings of two cards. model/qwen4/plan.cc makes a start's plan of them. Host only
+// (tests/model/qwen4/qwen4exp_plan_test.cc).
 //
 // **Routed experts that do not all fit** (a long context, or int4 experts: 64.17 GB at g64 against ~62 GB usable on two
 // B70s) go to pinned host memory, the expert-offload tier; `require_fits` refuses a plan by bytes, naming the parts.
 namespace mqb::fiber::tp {
 struct Layout;   // mqb/fiber/tp_protocol.h
 }  // namespace mqb::fiber::tp
+namespace mqb::experts {
+struct Facts;   // mqb/experts/facts.h
+}  // namespace mqb::experts
 
 namespace model::qwen4 {
 namespace gs = mqb::blocks::gpu_state;
@@ -161,9 +165,11 @@ struct ScratchSizes {
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<ScratchSizes, SnapTensor>().empty(), gs::sizes_problem<ScratchSizes, SnapTensor>());
-// x_rot's bytes into moe_h (int3 experts): after the [rows][11][moe_inter] SwiGLU rows of `card`'s width.
+// The widest part of a routed expert that a card of `card`'s copy has, of any layer: the rows between the products are as wide.
+uint32_t q4_widest_expert(const model::Qwen4ExpDesc& card);
+// x_rot's bytes into moe_h (int3 experts): after the [rows][11][that width] SwiGLU rows.
 inline size_t x_rot_offset(const model::Qwen4ExpDesc& card, uint32_t rows) {
-  return size_t(rows) * (card.top_k + 1) * card.moe_inter * 2;
+  return size_t(rows) * (card.top_k + 1) * q4_widest_expert(card) * 2;
 }
 // `rows`: kM (1) without the MTP head, kVerifyRows (4) with it - every M-strided term x rows.
 ScratchSizes scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows = kM);
@@ -200,9 +206,9 @@ inline uint32_t pf_ld(uint32_t N) { return pf_pad256(N); }
 inline uint32_t pf_dense_rows(uint32_t pos, uint32_t C) {
   return pos > kPfDenseLast ? 0u : (C < kPfDenseLast + 1 - pos ? C : kPfDenseLast + 1 - pos);
 }
-// A chunk whose select is the deep one (sparse_attention_select_cand + sparse_attention_select_from_cand): a short chunk whose last row sees at
-// least kSelDeep blocks.
-bool pf_select_deep(uint32_t pos, uint32_t C);
+// A chunk whose select is the deep one (sparse_attention_select_cand + sparse_attention_select_from_cand): one of few rows
+// (the settings' prompt.choice_slices) whose last row sees at least kSelDeep blocks, as many as the slices keep.
+bool pf_select_deep(const model::Qwen4ExpDesc& d, uint32_t cards, uint32_t pos, uint32_t C);
 // The scratch bytes of the recurrent layer's block (mqb::blocks::PromptDelta) over C rows -
 // its rows (xb), the ring's last ones (seed), the gates and beta, the factors A2, w and u, the state's output (o)
 // The prompt pass's GDN walk (model/qwen4/prompt.cc gdn_rows) calls the block on at most the settings'
@@ -309,18 +315,15 @@ inline size_t pf_diag_at(uint32_t qsa_index, uint32_t rows = kPfC) { return size
 inline bool pf_fold_moe(const model::Qwen4ExpDesc& d, uint32_t l, uint32_t end) {
   return !d.dense() && l + 1 < end && l + 1 != d.ple_layer;
 }
-// `--prefill-backend l0-int8` (desc.pf_int8): the four int4 dense linears (GDN qkv||z and out_proj,
+// `--prefill-backend l0-int8` where it has the mixers in int8 (desc.int8): the four int4 dense linears (GDN qkv||z and out_proj,
 // QSA q||gate||k||v and o_proj) on the rotated int8 walk. pf_int8_max_k: the widest rotated K among them (a tp card's
 // at the card's shapes) - prefill::Int8State's max_k. pf_int8_bytes: what a prefilling device holds for it at `rows` chunk
 // rows - Int8State's int8 rows, row scales and rotated weight slab, the signs at each rotated K and every layer's
 // per-column scales (ws and its inverse, fp32; all of the descriptor's layers), and the residuals' up linears in int8
-// (hc_up_i8_bytes); 0 without desc.pf_int8. The walk's launches a linear: one quantiser, then a requant + linear_prompt_int8 a 1024-column slab.
-// The groups of products it multiplies in int8 (FamilyInfo::int8_products): the four mixer linears, the residuals' up
-// linear, the routed experts.
-inline constexpr std::string_view kInt8Mixers = "mixers", kInt8Residuals = "residuals", kInt8Experts = "experts";
+// (hc_up_i8_bytes); each 0 where its kind is not in int8. The walk's launches a linear: one quantiser, then a requant + linear_prompt_int8 a 1024-column slab.
 uint32_t pf_int8_max_k(const model::Qwen4ExpDesc& d);
 size_t pf_int8_bytes(const model::Qwen4ExpDesc& d, uint32_t rows);
-// A device's prefill scratch + the int8 walk's (pf_int8_bytes): what `prefill` plans into DevicePlan::prefill_scratch.
+// A device's prefill scratch + the int8 walk's (pf_int8_bytes): of a share's Memory::scratch.
 size_t prefill_state(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows = kPfC);
 
 // --- the MTP head, the verify and draft lists ------------------------------------------------------
@@ -488,6 +491,11 @@ static_assert(gs::sizes_problem<PoolSizes, SnapTensor>().empty(), gs::sizes_prob
 // The card's pool at pool_pages(d, max_len) (`pages`: at that many instead), its rows pool_rows'; `head` the MTP head's
 // descriptor where the card holds it (its KV is one card's whole even on a tp card), null elsewhere. Every member one
 // 64-byte line it does not use. Throws std::invalid_argument above kMaxSeqs requests.
+// What a position leaves in the QSA layers of the card and in the MTP head (`head` its descriptor, null: the model runs none;
+// `head_here` false: the other card holds it), and the allocations that hold it, in the order kv, kv_scale, idx_keys, mtp_kv,
+// mtp_kv_scale, mtp_idx_keys: a layer after a layer, each its K rows then its V rows.
+mqb::mnemosyne::PoolRows pool_layout(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t rows,
+                                     const model::Qwen4ExpDesc* head, bool head_here = true);
 PoolSizes pool_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
                      const model::Qwen4ExpDesc* head = nullptr, uint32_t pages = 0);
 // The pool's rows of a layer (`pages` x kKvPage; pool_rows: at pool_ceiling, the layout leaves room for every page it
@@ -499,10 +507,9 @@ inline uint32_t pool_rows(const model::Qwen4ExpDesc& d, uint32_t max_len) {
 
 // --- the pool's growth into the expert cache ---------------------------------------------------------------------
 // The pool's tensors are reserved address ranges at its ceiling (mqb/mnemosyne/kv_elastic.h): each is slices a page fills
-// pool_page_bytes of - per QSA layer of the device its K and V, with --kv-cache int8 their scales, its indexer keys;
-// then the head's (`head` as pool_sizes), then with d.pool_long the RoPE table - in that order (Qwen4ExpPool's slices).
-std::vector<size_t> pool_page_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
-                                    const model::Qwen4ExpDesc* head = nullptr);
+// a part of (pool_layout's page), then with d.pool_long the RoPE table.
+// A page's bytes in each of a card's tensors, the head's among them where it lies there (`head`: its descriptor).
+std::vector<size_t> page_of(const model::Qwen4ExpDesc& card, const model::Qwen4ExpDesc* head);
 // The pool's loans, over every card's tensors: one card, or both tp cards with the head's on card 1.
 mqb::experts::Segment pool_seg(const model::Qwen4ExpDesc& d, bool tp, bool mtp);
 // With lists of draft trees: the key of the block each row of such a list completes, [its QSA layers][kTreeKeys] slots
@@ -567,23 +574,9 @@ inline constexpr uint32_t kSnapTailRows = 3;   // the open block's raw keys (idx
 size_t state_snapshot_bytes(const model::Qwen4ExpDesc& d, bool mtp);
 std::vector<SnapRun> state_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, bool mtp);
 // --- the planner ---------------------------------------------------------------------------------------
-// One device's plan in memory_line()'s components: model = weights + RoPE; kv = KV + indexer keys + tails;
-// decode_state = control + GDN state + conv ring + PLE state + the decode scratch.
-struct DevicePlan : mqb::serve::MemoryComponents {
-  uint32_t device = 0, first = 0, end = 0;   // its layers [first, end)
-  size_t weights = 0, rope = 0, state = 0, scratch = 0;
-  bool mtp = false;                          // the MTP head's weights are in `weights` (the last device)
-  // apply_tier: its layers' routed experts in VRAM / all of them, and the non-resident ones'
-  // bytes (in pinned host memory, not in `weights`)
-  uint32_t vram_experts = 0, routed_experts = 0;
-  size_t host_experts = 0;
-};
 // The bytes of the four int4 mixer linears' slabs made at load, layers [first, end) of a device
 // (Q4DevicePart::mixer_weights): bf16, or under the int8 pass the rotated int8 columns linear_prompt_int8_requant writes.
 size_t mixer_slab_bytes(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end);
-std::array<size_t, model::kQ4TpCards> reserve_mixer_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
-                                                 std::vector<DevicePlan>& plan,
-                                                 const std::array<size_t, model::kQ4TpCards>& capacity);
 // The bytes of the hyper-connection slabs made at load, layers [first, end) of a device (Q4DevicePart::hc_slabs): each
 // layer block's down slab and up hi||lo slab in bf16. Without them a chunk walked past prefill::kPfSmallMaxRows rows (or
 // row-split) unpacks both from the int8 form again; at most prompt.direct_rows rows take them too. Reserved after the mixer
@@ -593,33 +586,6 @@ size_t hc_slab_bytes(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t e
 // row count and on every card, whatever memory is left, so a row rounds alike in a chunk of any length and at every
 // context, number of requests and drafter.
 size_t hc_up_i8_bytes(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end);
-std::array<size_t, model::kQ4TpCards> reserve_hc_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
-                                              std::vector<DevicePlan>& plan,
-                                              const std::array<size_t, model::kQ4TpCards>& capacity);
-// Each device's mixer and hyper-connection slab bytes in `plan` (those with a prefill scratch): what reserve_mixer_slabs
-// and reserve_hc_slabs take where the room is there. The planner takes them off the cards before the experts when it keeps
-// the slabs resident.
-std::array<size_t, model::kQ4TpCards> resident_slab_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
-                                                          const std::vector<DevicePlan>& plan);
-// Whether every device's plan fits its capacity.
-bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, model::kQ4TpCards>& device_bytes);
-// Throws std::runtime_error naming the bytes and each device's capacity when the plan does not fit.
-void require_fits(const std::vector<DevicePlan>& p, const std::array<size_t, model::kQ4TpCards>& device_bytes);
-
-// --- the routed experts (mqb/experts/tier.h) ----------------------------------------------------------------------
-// What the plan (a card each; every expert counted in its weights) leaves the routed experts of the layers on `device_bytes`
-// a card. The MTP head's experts count with the rest (resident). Under p.tp a card holds half of every expert, and the
-// reads are a card's: the hyper-connections, router, indexer and PLE whole, the rest halved. A token's reads leave out
-// the K/V and the indexer's keys, which grow with the context. The int3 layers are held whole first: the CPU computes
-// int4 experts only.
-mqb::experts::Budget expert_budget(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, const std::vector<DevicePlan>& plan,
-                                   const std::array<size_t, model::kQ4TpCards>& device_bytes);
-// The experts that lie in host memory; `card`: the card's descriptor, whose expert is a half under tp.
-size_t host_bytes(const mqb::experts::Tier& t, const model::Qwen4ExpDesc& card);
-// The plan with a tier: each device's weights (and model) less its layers' non-resident experts' blocks; each device
-// adds the read ahead's memory (mqb::experts::ahead_bytes).
-void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const mqb::experts::Tier& t);
-
 // --- tensor parallel (`--parallel tp`) -----------------------------------------------------------------
 inline constexpr uint32_t kTpOutSlices = 4;   // kernels::cards::kTpOutS
 // The two landings a card's lists of up to `rows` rows cross through (the other card writes them), kVerifyRows or a wide

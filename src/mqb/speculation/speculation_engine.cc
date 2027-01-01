@@ -255,7 +255,7 @@ struct SpeculationEngine::State {
 
   // ---- what a draft left -----------------------------------------------------------------------------------------
   void tell(const Drafted& d, Request r) {
-    for (Taps* t : taps) t->drafted(r, d.pos, d.chain.ids);
+    if (!d.chain.ids.empty()) cards.drafted(r, d.pos, d.chain.ids);
   }
   static Drafted fresh(const Ask& k) {
     Drafted d;
@@ -789,9 +789,9 @@ void SpeculationEngine::points_over() {
     for (uint32_t c = 0; x.d && c < s_->n_cards(); ++c) x.d->part(c).points_over();
 }
 
-std::vector<std::shared_ptr<void>> record_step(StepHead& head, const StepList& list, l0::CmdList& into) {
+std::vector<std::shared_ptr<void>> record_step(StepHead& head, const StepList& list, uint32_t cards, l0::CmdList& into) {
   std::vector<std::shared_ptr<void>> holds;
-  const StepHead::Handed h = head.handed(list);
+  const StepHead::Handed h = cards == 1 ? StepHead::Handed{} : head.handed(list);
   const auto event = static_cast<ze_event_handle_t>(h.event);
   if (head.layer_here()) {
     holds.push_back(head.layer(list, into));

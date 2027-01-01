@@ -68,14 +68,14 @@ class Host {
   static constexpr uint32_t kRows = kHostRows;   // the most rows a hand-off carries
   static constexpr uint32_t kFew = 4;                           // the plain verify step's most rows: what is timed beside one
 
-  // `parts`: a card each, over `cards` (views of one Level Zero context); copied here. `expert`: what computes
-  // an expert of theirs, in the model's own form. Measures, decides, logs one line and starts the host thread. Construct
+  // `parts`: a card each, over `cards` (views of one Level Zero context); copied here. `experts` [layer]: what computes
+  // an expert of the layer, in the model's own form and as wide as the cards hold it. Measures, decides, logs one line and starts the host thread. Construct
   // only where some layer has a mirror (Part::in_host).
   // `pool_of`: another request's route of the same engine (several requests in flight) - this one runs its experts on
   // that route's pool, one route's batch at a time: two pools pinned to the same cores spin against each other.
   // It takes that route's startup costs (the CPU's, the link's, a hand-off's) rather than timing its own.
   Host(const std::vector<l0::Context*>& cards, std::span<const Part* const> parts,
-       const cpu::Expert& expert, HostMode mode, const Host* pool_of = nullptr);
+       std::span<const cpu::Expert* const> experts, HostMode mode, const Host* pool_of = nullptr);
   ~Host();
   Host(const Host&) = delete("runs its own threads; pass it by reference");
   Host& operator=(const Host&) = delete("runs its own threads; pass it by reference");
@@ -123,6 +123,8 @@ class Host {
   void decide(bool log);
   void find_missing();   // whether some card's table has an expert in host memory (reads_host)
   bool route();   // dec and on_ for mode_ from the costs; true when on_ changed
+  // The first card with a layer in host memory: the costs are measured on that layer (li).
+  uint32_t first(uint32_t& li) const;
   // A hand-off's CPU experts appended to `jobs` (the order the lists number them in); returns how many.
   uint32_t collect(const Card& c, uint32_t M, uint32_t li, std::vector<cpu::Job>& jobs);
   void loop();
@@ -132,7 +134,8 @@ class Host {
 
   HostMode mode_;
   Shape shape_;
-  cpu::Expert expert_;
+  std::vector<cpu::Expert> experts_;   // [layer]
+  uint32_t inter_ = 0;                 // the inner width of the experts the costs are of
   std::vector<uint32_t> ids_;     // collect(): a layer's distinct experts ...
   std::vector<uint8_t> in_host_;  // ... and which of them lie in its mirror
   std::vector<Card> cards_;
@@ -145,7 +148,8 @@ class Host {
   cpu::Isa isa_ = cpu::Isa::Avx2;
   size_t gate_up_ = 0, down_ = 0;   // the bytes of an expert's two blocks in host memory
   uint32_t share_ = 1;   // the cards that hand off the same layer at once: the startup measurement's batch
-  // Costs in microseconds: an expert on the CPU at M rows, one over the link, a hand-off at M rows.
+  // Costs in microseconds: an expert on the CPU at M rows, one over the link, a hand-off at M rows. One of another width takes
+  // the CPU and the link longer alike, so the split of a layer's misses is made for one width.
   std::array<double, kRows + 1> cpu_us_{}, hand_us_{};
   std::array<double, kRows + 1> startup_cpu_us_{};   // cpu_us_ as measure() left it
   double pcie_us_ = 0.0;
@@ -162,5 +166,13 @@ class Host {
   std::atomic<bool> quit_{false};
   std::thread th_;
 };
+
+// Before a list of `rows` rows runs whose host side is `host` (null: none), of so many `variants`, the second half of which hand off:
+// the first card's call readies the host. Returns what the list's variant rises by for this step.
+inline uint32_t hands_off(Host* host, uint32_t rank, uint32_t rows, uint32_t variants) {
+  if (host == nullptr) return 0;
+  if (rank == 0) host->before_step(rows);
+  return host->on(rows) ? variants / 2 : 0;
+}
 
 }  // namespace mqb::experts

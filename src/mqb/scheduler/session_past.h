@@ -7,13 +7,13 @@
 #include <optional>
 #include <span>
 
-#include "mqb/berghain/copy.h"
-#include "mqb/berghain/prompt_lookup.h"
+#include "mqb/andermatt/copy.h"
+#include "mqb/andermatt/prompt_lookup.h"
 #include "mqb/speculation/sessions/session_store.h"
 
 namespace mqb::scheduler {
 
-class SessionPast final : public berghain::Past {
+class SessionPast final : public andermatt::Past {
  public:
   explicit SessionPast(speculation::SessionStore::Client store) : store_(std::move(store)) {}
   std::span<const uint32_t> after(std::span<const uint32_t> text) override;

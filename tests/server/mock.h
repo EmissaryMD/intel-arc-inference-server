@@ -25,12 +25,17 @@
 struct MockTok : mqb::chat::TokIface {
   std::vector<std::string> vocab;
   std::map<std::string, uint32_t> index;
+  // The formats' call markers are one id each from the start, as in a real tokenizer: a server asks for them with a request, and
+  // how the words seen later are numbered must not depend on that.
+  static constexpr std::array<std::string_view, 3> kCalls{"<tool_call>", "[TOOL_CALLS]", "<|content_invoke_tool_json|>"};
+  static constexpr uint32_t kCallId = 248047;
   // the scheduler path encodes on HTTP threads while the tick thread streams pieces.
   std::recursive_mutex mu;
 
   uint32_t id_of(const std::string& word) {
     std::lock_guard<std::recursive_mutex> lock(mu);
     if (word == "<|im_end|>") return 248046;
+    if (const auto call = std::ranges::find(kCalls, word); call != kCalls.end()) return kCallId + uint32_t(call - kCalls.begin());
     const auto it = index.find(word);
     if (it != index.end()) return it->second;
     const uint32_t id = 1000 + static_cast<uint32_t>(vocab.size());
@@ -71,6 +76,7 @@ struct MockTok : mqb::chat::TokIface {
   std::string piece(uint32_t id) {
     std::lock_guard<std::recursive_mutex> lock(mu);
     if (id == 248046) return "<|im_end|>";
+    if (id >= kCallId && id < kCallId + kCalls.size()) return std::string(kCalls[id - kCallId]) + " ";
     const auto raw_it = raw_pieces.find(id);
     if (raw_it != raw_pieces.end()) return raw_it->second;
     const std::string& word = vocab.at(id - 1000);

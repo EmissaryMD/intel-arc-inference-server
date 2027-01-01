@@ -12,7 +12,7 @@
 
 #include "kernels/media/kernels.h"
 #include "mqb/media_tower/image/desc.h"
-#include "mqb/media_tower/units.h"
+#include "mqb/media_tower/image/units.h"
 
 namespace model::muse {
 
@@ -24,7 +24,8 @@ struct TowerDesc : img::Desc {
   bool operator==(const TowerDesc&) const = default;
 };
 // What its kernels (media_layer_norm_1536, media_flash_attn_hd96, media_tower_int4_int8) are compiled for.
-inline constexpr mqb::media_tower::ImageBuilt kBuilt{.width = 1536, .heads = kernels::media::kHeads, .merge = kernels::media::kMerge};
+inline constexpr mqb::media_tower::ImageBuilt kBuilt{.width = 1536, .heads = kernels::media::kHeads, .merge = kernels::media::kMerge,
+                                                       .fp32 = true};
 
 // The settings' tower with what only the checkpoint says; throws naming a field of config.json that is another tower's.
 TowerDesc tower_desc(const std::string& dir, const mqb::media_tower::ImageTower& tower);
@@ -35,8 +36,6 @@ bool has_tower(const std::string& dir);
 void check_tower_layout(const std::string& dir);
 
 // The card memory for pictures of up to `patches` patches, and the tower that makes them.
-mqb::media_tower::Tower::Memory tower_memory(const TowerDesc& d, uint32_t patches);
-std::unique_ptr<mqb::media_tower::Tower> make_tower(l0::Context& card, const std::string& dir, const TowerDesc& d,
-                                         uint32_t patches);
+mqb::media_tower::image::TowerPlan tower_plan(const TowerDesc& d, uint32_t patches);
 
 }  // namespace model::muse

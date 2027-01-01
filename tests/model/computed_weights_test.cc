@@ -49,6 +49,9 @@ void compute(Table& t) {
   }
 }
 
+// The experts of `layers` layers, a part of each on every card and all of them in its memory.
+mqb::loader::Residence cut(uint32_t layers, uint32_t experts, Share share) { return {.items = experts, .shares = std::vector<Share>(layers, share)}; }
+
 // `plan` makes at least one table, and each of them computes something.
 template <class F>
 void held(const std::string& name, F&& plan) {
@@ -82,7 +85,7 @@ int main(int argc, char** argv) {
       for (const model::Qwen4ExpDesc* const d : {&model::qwen4exp(), &model::qwen4_moe()})
         held((d == &model::qwen4exp() ? "Qwen3.8-Flash-Next" : "Qwen4-35B-A3B") + on, [&] {
           model::qwen4::Q4DevicePart w;
-          (void)model::qwen4::table_of(w, *d, {.max_len = kLen, .head = true}, mqb::experts::whole(d->layers, d->experts), share, nullptr);
+          (void)model::qwen4::table_of(w, *d, {.max_len = kLen, .head = true}, cut(d->layers, d->experts, share), share, nullptr);
         });
       held("Muse Glimmer 1.5" + on, [&] {
         model::muse::Weights w;
@@ -90,27 +93,27 @@ int main(int argc, char** argv) {
       });
       held("Mistral 5" + on, [&] {
         model::mistral5::Weights w;
-        (void)model::mistral5::table_of(w, mistral5, true, mqb::experts::whole(mistral5.expert_blocks(), mistral5.experts.count), share, nullptr);
+        (void)model::mistral5::table_of(w, mistral5, true, cut(mistral5.expert_blocks(), mistral5.experts.count, share), share, nullptr);
       });
       held("Inkling 2 Mini with its drafter" + on, [&] {
         model::inkling2::Weights w;
-        (void)model::inkling2::table_of(w, model::Inkling2Desc{}, true, share, nullptr);
+        (void)model::inkling2::table_of(w, model::Inkling2Desc{}, true, cut(model::Inkling2Desc::layers, model::Inkling2Desc::experts, share), share, nullptr);
       });
     }
-  held("Qwen's image tower", [] { (void)model::qwen_vision::tower_memory({.tower = *model::kQwen38.media.image, .out = 5120}, 4); });
-  held("Inkling's image tower", [] { (void)model::inkling2::tower_memory({.tower = *model::kInkling2.media.image, .out = 2304}, 4); });
-  held("Mistral 5's image tower", [] { (void)model::mistral5::tower_memory({.tower = *model::kMistral5.media.image, .out = 3072}, 4); });
+  held("Qwen's image tower", [] { (void)model::qwen_vision::tower_plan({.tower = *model::kQwen38.media.image, .out = 5120}, 4).memory; });
+  held("Inkling's image tower", [] { (void)model::inkling2::tower_plan({.tower = *model::kInkling2.media.image, .out = 2304}, 4).memory; });
+  held("Mistral 5's image tower", [] { (void)model::mistral5::tower_plan({.tower = *model::kMistral5.media.image, .out = 3072}, 4).memory; });
   held("Muse's image tower", [] {
     model::muse::TowerDesc d;
     d.tower = *model::kMuse15.media.image;
     d.out = 6656;
     d.full_attn.assign(d.tower.layers, true);
-    (void)model::muse::tower_memory(d, 4);
+    (void)model::muse::tower_plan(d, 4).memory;
   });
 #ifdef B70_LFM3
   for (const bool int8 : {false, true})
     held(int8 ? "d1, the int8 pass" : "d1", [&] {
-      (void)model::d1::Card::plan(model::lfm3_desc(common::json::parse(kD1OmniConfig)), int8, 4096);
+      (void)model::d1::Card::plan(model::lfm3_desc(common::json::parse(kD1OmniConfig)), int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0, 4096);
     });
   held("d1's sound tower", [] {
     model::d1::snd::Desc d{.tower = *model::kD1.media.audio, .out = 2048, .attends = {}};

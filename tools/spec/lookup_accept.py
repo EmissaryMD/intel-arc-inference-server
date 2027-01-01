@@ -29,7 +29,7 @@ verify counts the iterations that verified; the speed-up counts every iteration,
 verify(K + 1) for a verify (the lookup's draft cost is host-side and ~0) and 1 for a plain
 step.
 
-**The matcher** is src/mqb/berghain/prompt_lookup.h's semantics with no candidate cap: the
+**The matcher** is src/mqb/andermatt/prompt_lookup.h's semantics with no candidate cap: the
 longest earlier match of the context's suffix, capped at --max-match (64), the most recent
 occurrence on ties, a draft only when the match is >= n; the continuation copies forward
 from the match (overlapping a repeat: a run of one id drafts that id again).

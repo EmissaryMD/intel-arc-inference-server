@@ -8,7 +8,7 @@
 // <oracle dir> holds one directory a case (case.json, rgb.u8, ids.u32, patches.bf16, out.f32 and out.bf16, the stages
 // the same). Every case is encoded twice on one tower built for the largest.
 //
-//   1. bytes: the tower's two allocations are the planned ones (tower_memory)
+//   1. bytes: the tower's two allocations are the planned ones (tower_plan)
 //   2. refusals: a picture over the patches it was made for, a grid of more than one frame and an odd grid throw
 //   3. the pixels: preprocess() of the case's picture gives the encoder's grid and its patches, every bf16 word; and
 //      the ids: place() makes the encoder's [IMG], [IMG_BREAK] and [IMG_END] of a prompt of one [IMG] and this picture
@@ -216,9 +216,9 @@ int main(int argc, char** argv) {
   uint32_t most = 0;
   for (const Case& c : cases) most = std::max(most, c.patches());
   l0::Context ctx(0);
-  const mqb::media_tower::Tower::Memory plan = m5::tower_memory(d, most);
+  const mqb::media_tower::Tower::Memory plan = m5::tower_plan(d, most).memory;
   std::printf("vision tower: weights %zu B, scratch %zu B for %u patches\n", plan.weights, plan.scratch, most);
-  const auto tower = m5::make_tower(ctx, snap, d, most);
+  const auto tower = m5::tower_plan(d, most).make(ctx, snap);
   CHECK(tower->memory().weights == plan.weights && tower->memory().scratch == plan.scratch);
   TowerRun encode(ctx, *tower, d.patch_dim(), d.out);
   CHECK(encode.refuses(2, 2, 2));              // more than one frame

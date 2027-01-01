@@ -1,6 +1,7 @@
 #pragma once
-// The lists of Qwen4-35B-A3B and Qwen3.8-Flash-Next as data: the table the card engine takes (model::ListRow), and for
-// each of its rows what the recorder and the words of a step need to know. Host arithmetic, no device.
+// The lists of Qwen4-35B-A3B and Qwen3.8-Flash-Next as data: the rows their kernels are built for, out of which the platform
+// makes the table (mqb/andermatt/lists.h), and for each of its lists what the recorder and the words of a step need to know.
+// Host arithmetic, no device.
 //
 // Every request has buffers of its own (its state, its rows' scratch, its Control), and a list's launches are bound to
 // them. A list of several requests runs what is one product for all rows (the embedding, the linears, the experts, the
@@ -11,12 +12,12 @@
 // writes the kept rows' slots.
 #include <cstdint>
 #include <functional>
-#include <string>
 #include <vector>
 
 #include "model/model_family.h"
 #include "model/qwen4/qwen4exp.h"
 #include "model/qwen4/sizes.h"
+#include "mqb/andermatt/lists.h"
 
 namespace model::qwen4 {
 
@@ -40,26 +41,9 @@ struct ListForm {
   bool tree = false;        // Wide, Shared: its requests' rows are draft trees
 };
 
-// What a copy has, as the table needs it.
-struct ListsAsk {
-  uint32_t cards = 1, requests = 1;
-  bool head = false;          // the MTP head drafts
-  uint32_t draft_most = 0;    // the drafts a step verifies at most
-  bool trees = false;         // a block drafter's drafts may branch
-  bool host_experts = false;  // a part of the experts can be computed on the host: a second variant of a list
-  bool deterministic = false;
-  uint32_t step_rows = UINT32_MAX;   // CopyAsk's
-  // Whether the best ids of the first `rows` rows of a list can be read on every card (null: no).
-  std::function<bool(uint32_t rows)> best{};
-  // Which binaries are built, by name (kernels::path's files).
-  std::function<bool(const std::string&)> built{};
-};
-
-struct Lists {
-  std::vector<ListRow> rows;
+struct Lists : mqb::andermatt::ListTable {
   std::vector<ListForm> forms;            // [rows.size()]
   std::vector<uint32_t> stages;           // the row stages the table uses, ascending
-  uint32_t deepest = 1;                   // the most rows a request's run has: its pending id and its drafts
   const ListForm& form(const ListKey& key) const { return forms.at(key.list); }
   const ListRow& row(const ListKey& key) const { return rows.at(key.list); }
   // The rows of place `place` of a Shared list, and its first row in it.
@@ -68,14 +52,11 @@ struct Lists {
   uint32_t first(const ListKey& key, uint32_t place) const;
   // Whether that place's rows are a wide form (a Keep list writes their ring slots).
   bool rings(const ListKey& key, uint32_t place) const;
-  // The Keep lists of a request: the ring slots (UINT32_MAX: no wide form), the head's row after `kept` rows.
-  uint32_t rings_list = UINT32_MAX, settle_list = UINT32_MAX, head_row_list = UINT32_MAX;
-  uint32_t path_list = UINT32_MAX;        // UINT32_MAX: no list takes trees
-  uint32_t tree_rows() const;             // the rows of the widest list of trees (0: none)
-  uint32_t head_row(uint32_t kept) const { return head_row_list + kept - 1; }
+  uint32_t head_row(uint32_t kept) const { return find(Form::HeadRow) + kept - 1; }   // the head's row after `kept` rows
 };
 
-Lists lists_of(const Qwen4ExpDesc& d, const ListsAsk& ask);
+// `best`: whether the best ids of the first so many rows of a list can be read on every card (none: no).
+Lists lists_of(const Qwen4ExpDesc& d, const mqb::andermatt::ListsAsk& ask, const std::function<bool(uint32_t rows)>& best = {});
 
 // The names a list of trees runs under: the chain build's with this behind it.
 inline constexpr const char* kTree = "_TREE";

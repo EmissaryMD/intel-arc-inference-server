@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -136,6 +137,9 @@ class UbersMeerFiber {
   // drafter's lies on the last.
   static constexpr uint32_t layer_card(uint32_t n, uint32_t cards) { return n % cards; }
   static constexpr uint32_t drafter_card(uint32_t cards) { return cards - 1; }
+  // What crosses at every unit or layer has two landings in turn: the landing of the `n`th such crossing. A card sends into one again
+  // only behind the arrival of the crossing between, which the receiver sent when it had read this one.
+  static constexpr uint32_t landing_of(uint32_t n) { return n % 2; }
   // The card that rows crossing between a pair go to.
   static uint32_t other(uint32_t rank, uint32_t cards) {
     if (cards != 2 || rank > 1) throw std::logic_error("rows of a pair of cards on " + std::to_string(cards) + " cards");
@@ -248,6 +252,12 @@ class UbersMeerFiber {
         if (from != to) out.push_back({from, to, rows, kind});
     return out;
   }
+  // The entries of a partial sum's crossing where only card `one` has a part of it (nothing: every card has one): the others
+  // send nothing.
+  static std::vector<Copy> sent_by(std::optional<uint32_t> one, std::vector<Copy> all) {
+    if (one) std::erase_if(all, [&](const Copy& c) { return c.from != *one; });
+    return all;
+  }
   // The plan's entries of one kind.
   std::vector<Copy> plan(Kind kind, std::span<const Rows> prompts = {}) const {
     std::vector<Copy> out;
@@ -267,6 +277,23 @@ class UbersMeerFiber {
         for (const Rows& r : reads(to, prompts)) out.push_back({from, to, r, Kind::Sum});
         if (split()) out.push_back({from, to, own(from), Kind::Finished});
       }
+    return out;
+  }
+  // The tiles of `tile` rows of card `rank`'s part of the sum over `rows` rows that some other card reads, which it computes and sends
+  // first, and those only this card reads, beside the crossing. Neighbours are one run.
+  std::pair<std::vector<Rows>, std::vector<Rows>> tiles_in_turn(uint32_t rank, uint32_t rows, uint32_t tile,
+                                                                std::span<const Rows> prompts = {}) const {
+    std::vector<bool> crosses((rows + tile - 1) / tile, false);
+    for (const Copy& c : plan(Kind::Sum, prompts))
+      if (c.from == rank)
+        for (uint32_t i = c.rows.first / tile; i * tile < c.rows.end(); ++i) crosses[i] = true;
+    std::pair<std::vector<Rows>, std::vector<Rows>> out;
+    for (uint32_t i = 0; i < crosses.size(); ++i) {
+      std::vector<Rows>& to = crosses[i] ? out.first : out.second;
+      const uint32_t first = i * tile, count = std::min(rows, first + tile) - first;
+      if (!to.empty() && to.back().end() == first) to.back().count += count;
+      else to.push_back({first, count});
+    }
     return out;
   }
   // The entries of `plan` that card `from` sends, of one kind.
@@ -379,7 +406,7 @@ class UbersMeerFiber {
                             uint32_t lane_rows, uint32_t bf16, uint32_t int8, uint32_t landing) {
     const size_t one = size_t(lane_rows) * width * 2;
     return sum_crossing(unit, group, std::move(to), form, width, {bf16, int8, landing, size_t(lane_rows) * width},
-                        size_t(unit & 1u) * (cards - 1) * one, one);
+                        size_t(landing_of(unit)) * (cards - 1) * one, one);
   }
 
   // The cards' command lists and events as the recorder needs them. One implementation over Level Zero serves every
@@ -495,6 +522,8 @@ class UbersMeerFiber {
       uint32_t card() const { return card_; }
       uint32_t chunk() const { return chunk_; }
       uint32_t lane() const { return chunk_ % x_.shape_.lanes; }
+      // The same card's crossings of another chunk of the walk, one whose rows this step's commands take too.
+      At of(uint32_t chunk) const { return At(x_, card_, chunk); }
       // This card's commands so far wrote its rows of the crossing, and were its last to use the crossing's
       // destination for something else: its rows go to the cards the entries name. Every card of a crossing calls
       // it, one with no rows to send too where the destination is Dst::Busy.
@@ -676,6 +705,7 @@ class UbersMeerFiber {
       sent_[card].push_back({chunk, sent});
     }
     void arrive(uint32_t card, uint32_t chunk, const Crossing& c) {
+      if (c.rows.empty()) return;   // nothing crosses: a point that one card has no event of
       const bool kept = c.src == Src::Kept;   // its own copy: waited for at the chunk's end
       // the copies whose rows land on this card, and its own
       for (uint32_t from = 0; from < shape_.cards; ++from)
@@ -735,6 +765,7 @@ class UbersMeerFiber {
     size_t landing_bytes = 0;   // one landing
     size_t counter_bytes = 0;   // one counter array; a card has a sender's and a reader's
     size_t own_bytes = 0;       // a card's own part kept beside the landings (the folded row); 0: none
+    bool words = false;         // its landings hold zeros between two calls (model::LandingAsk::words)
   };
   static constexpr size_t kLandingAlign = 4096, kMailboxAlign = 64;
   static constexpr size_t mailbox_up(size_t v, size_t a) { return (v + a - 1) / a * a; }

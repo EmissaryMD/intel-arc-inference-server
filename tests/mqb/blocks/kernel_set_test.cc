@@ -17,7 +17,7 @@ int main() {
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens
   ze_null::cards(1);
   l0::Context ctx;
-  mqb::blocks::KernelSet set(ctx, false);
+  mqb::blocks::KernelSet set(ctx, 1);
   CHECK(set.has("support_noop", "support_noop"));
   CHECK(!set.has("support_noop", "no_such_entry"));
   bool threw = false;

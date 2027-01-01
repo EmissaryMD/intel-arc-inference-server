@@ -29,7 +29,7 @@ summaries 0.1).
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Two cards, `tp` | 157 | 162 | 184 | 199 | 129 | 171 | 118 | 132 | 165 |
+| Two cards, `tp` | 158 | 168 | 190 | 199 | 129 | 158 | 118 | 136 | 163 |
 
 The model drafts with its own MTP layer, inside the checkpoint.
 
@@ -37,15 +37,15 @@ The model drafts with its own MTP layer, inside the checkpoint.
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 188 | 216 | 254 | 264 | 110 | 252 | 75 | 116 | 250 |
-| Two cards, `tp` | 294 | 339 | 393 | 412 | 180 | 382 | 114 | 172 | 363 |
+| One card | 184 | 221 | 254 | 242 | 93 | 259 | 74 | 132 | 241 |
+| Two cards, `tp` | 291 | 334 | 393 | 418 | 168 | 382 | 116 | 152 | 361 |
 
 ### Qwen4-35B-A3B
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 344 | 403 | 369 | 520 | 250 | 304 | 184 | 323 | 455 |
-| Two cards, `tp` | 424 | 489 | 455 | 649 | 314 | 370 | 232 | 403 | 559 |
+| One card | 349 | 403 | 374 | 545 | 259 | 296 | 184 | 344 | 464 |
+| Two cards, `tp` | 440 | 492 | 469 | 705 | 321 | 402 | 233 | 404 | 576 |
 | Two cards, `tp`, W8A16 | 339 | 374 | 354 | 519 | 267 | 320 | 188 | 307 | 446 |
 
 W8A16 is the high-precision export `urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ`: every quantised linear is int8,
@@ -61,7 +61,7 @@ original, over 46 agentic contexts in fp32:
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Two cards, `tp` | 280 | 348 | 335 | 359 | 200 | 237 | 162 | 193 | 344 |
+| Two cards, `tp` | 296 | 348 | 359 | 405 | 226 | 254 | 159 | 253 | 354 |
 
 At the model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) with `--kv-cache int8`:
 
@@ -73,8 +73,8 @@ At the model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) wit
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 207 | 234 | 243 | 279 | 145 | 221 | 131 | 145 | 239 |
-| Two cards, `tp` | 287 | 329 | 327 | 385 | 198 | 306 | 184 | 214 | 342 |
+| One card | 214 | 244 | 242 | 281 | 156 | 232 | 132 | 150 | 246 |
+| Two cards, `tp` | 287 | 325 | 334 | 383 | 208 | 303 | 179 | 199 | 307 |
 | One card, DSpark drafter | 141 | 152 | 201 | 183 | 94 | 153 | 93 | 106 | 140 |
 | Two cards, `tp`, DSpark drafter | 187 | 207 | 252 | 253 | 127 | 192 | 115 | 129 | 210 |
 
@@ -84,9 +84,9 @@ The DSpark rows run `--spec mtp`, the drafter inside the model's own release; th
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 140 | 166 | 156 | 186 | 116 | 123 | 79 | 122 | 182 |
+| One card | 142 | 171 | 156 | 186 | 114 | 128 | 80 | 129 | 180 |
 | One card, DSpine drafter | 142 | 168 | 212 | 230 | 87 | 102 | 58 | 123 | 170 |
-| Two cards, `tp` | 209 | 253 | 243 | 287 | 153 | 174 | 116 | 147 | 272 |
+| Two cards, `tp` | 217 | 259 | 260 | 301 | 163 | 189 | 113 | 192 | 273 |
 
 The DSpine row runs `--spec dflash --draft-model urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound`, up to 15 drafts a
 step; the others run DFlash 2.
@@ -99,38 +99,38 @@ rows with a 16-request cell and 8 in the others.
 
 | Model | Setup | 1 request | 2 | 4 | 8 | 16 |
 |---|---|---:|---:|---:|---:|---:|
-| Mistral 5 Nano | Two cards, `tp` | 163 | 243 | 316 | 371 | 453 |
-| Muse Glimmer 1.5 30B | One card | 134 | - | - | 354 | - |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | 208 | - | - | 515 | 593 |
-| Qwen4-35B-A3B | One card | 320 | 428 | 513 | 638 | - |
-| Qwen4-35B-A3B | Two cards, `tp` | 395 | - | - | 797 | 876 |
-| Qwen4-35B-A3B | Two cards, `replica` | 313 | 615 | 772 | 910 | - |
+| Mistral 5 Nano | Two cards, `tp` | 166 | 243 | 316 | 381 | 444 |
+| Muse Glimmer 1.5 30B | One card | 133 | - | - | 345 | - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 198 | - | - | 507 | 591 |
+| Qwen4-35B-A3B | One card | 321 | 428 | 513 | 624 | - |
+| Qwen4-35B-A3B | Two cards, `tp` | 406 | - | - | 795 | 857 |
+| Qwen4-35B-A3B | Two cards, `replica` | 323 | 615 | 772 | 898 | - |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | 319 | 406 | 505 | 612 | - |
-| Qwen3.8-Flash-Next | Two cards, `tp` | 226 | 297 | 344 | 395 | 435 |
-| Qwen3.8-27B | One card | 135 | - | - | 353 | - |
-| Qwen3.8-27B | Two cards, `tp` | 195 | - | - | 477 | 522 |
-| Qwen3.8-27B | Two cards, `replica` | - | - | - | - | 623 |
-| Inkling 2 Mini | One card | 176 | - | - | 240 | - |
-| Inkling 2 Mini | Two cards, `tp` | 255 | - | - | 390 | 412 |
-| Inkling 2 Mini | Two cards, `replica` | - | - | - | - | 446 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 227 | 297 | 344 | 400 | 433 |
+| Qwen3.8-27B | One card | 134 | - | - | 358 | - |
+| Qwen3.8-27B | Two cards, `tp` | 194 | - | - | 483 | 522 |
+| Qwen3.8-27B | Two cards, `replica` | - | - | - | - | 602 |
+| Inkling 2 Mini | One card | 183 | - | - | 272 | - |
+| Inkling 2 Mini | Two cards, `tp` | 254 | - | - | 388 | 414 |
+| Inkling 2 Mini | Two cards, `replica` | - | - | - | - | 502 |
 
 What one request sees, as medians at each level:
 
 | Model | Setup | Decode per request at 1 / 8 / 16 | First token at 1 / 8 / 16, ms |
 |---|---|---:|---:|
-| Mistral 5 Nano | Two cards, `tp` | 200 / 67 / 36 | 111 / 205 / 241 |
-| Muse Glimmer 1.5 30B | One card | 229 / 71 / - | 88 / 141 / - |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | 337 / 100 / 57 | 65 / 103 / 105 |
-| Qwen4-35B-A3B, int8 KV cache | One card | 411 / 103 / - | 58 / 86 / - |
-| Qwen4-35B-A3B | Two cards, `tp` | 489 / 133 / 76 | 47 / 66 / 88 |
+| Mistral 5 Nano | Two cards, `tp` | 205 / 69 / 41 | 113 / 207 / 305 |
+| Muse Glimmer 1.5 30B | One card | 232 / 72 / - | 88 / 141 / - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 346 / 109 / 59 | 67 / 105 / 139 |
+| Qwen4-35B-A3B, int8 KV cache | One card | 395 / 104 / - | 60 / 87 / - |
+| Qwen4-35B-A3B | Two cards, `tp` | 502 / 132 / 76 | 50 / 69 / 89 |
 | Qwen4-35B-A3B W8A16, int8 KV cache | Two cards, `tp` | 389 / 97 / - | 61 / 87 / - |
-| Qwen3.8-Flash-Next | Two cards, `tp` | 289 / 58 / 34 | 126 / 170 / 220 |
-| Qwen3.8-27B | One card | 172 / 58 / - | 133 / 190 / - |
-| Qwen3.8-27B | Two cards, `tp` | 253 / 80 / 42 | 104 / 146 / 149 |
-| Qwen3.8-27B | Two cards, `replica` | - / - / 62 | - / - / 197 |
-| Inkling 2 Mini | One card | 232 / 33 / - | 190 / 226 / - |
-| Inkling 2 Mini | Two cards, `tp` | 333 / 57 / 29 | 130 / 155 / 162 |
-| Inkling 2 Mini | Two cards, `replica` | - / - / 35 | - / - / 237 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 283 / 57 / 34 | 139 / 184 / 248 |
+| Qwen3.8-27B | One card | 174 / 61 / - | 133 / 200 / - |
+| Qwen3.8-27B | Two cards, `tp` | 261 / 84 / 42 | 114 / 156 / 160 |
+| Qwen3.8-27B | Two cards, `replica` | - / - / 60 | - / - / 190 |
+| Inkling 2 Mini | One card | 235 / 43 / - | 189 / 242 / - |
+| Inkling 2 Mini | Two cards, `tp` | 336 / 61 / 29 | 130 / 164 / 166 |
+| Inkling 2 Mini | Two cards, `replica` | - / - / 44 | - / - / 238 |
 
 ## The prompt pass
 
@@ -140,27 +140,27 @@ flag alone); **bf16** is the default pass, and the only one of Mistral 5 Nano.
 
 | Model | Setup | Pass | 4k prompt | 32k prompt |
 |---|---|---|---:|---:|
-| Mistral 5 Nano | Two cards, `tp` | bf16 | 7,283 | 7,362 |
+| Mistral 5 Nano | Two cards, `tp` | bf16 | 7,223 | 7,274 |
 | Muse Glimmer 1.5 30B | One card | bf16 | 2,177 | 1,912 |
-| Muse Glimmer 1.5 30B | One card | int8 | 3,819 | 3,072 |
+| Muse Glimmer 1.5 30B | One card | int8 | 3,814 | 3,073 |
 | Muse Glimmer 1.5 30B | Two cards, `tp` | bf16 | 4,056 | 3,678 |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | int8 | 6,993 | 5,740 |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | int8 | 6,991 | 5,726 |
 | Qwen4-35B-A3B | One card | bf16 | 11,101 | 9,915 |
-| Qwen4-35B-A3B | One card | int8 | 12,923 | 12,020 |
+| Qwen4-35B-A3B | One card | int8 | 12,905 | 11,990 |
 | Qwen4-35B-A3B | Two cards, `tp` | bf16 | 16,344 | 17,914 |
-| Qwen4-35B-A3B | Two cards, `tp` | int8 | 18,554 | 20,677 |
+| Qwen4-35B-A3B | Two cards, `tp` | int8 | 18,578 | 20,657 |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | bf16 | 12,616 | 14,568 |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | int8 | 16,792 | 19,246 |
 | Qwen3.8-Flash-Next | Two cards, `tp` | bf16 | 6,422 | 6,995 |
-| Qwen3.8-Flash-Next | Two cards, `tp` | int8 | 7,696 | 8,876 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | int8 | 7,691 | 8,882 |
 | Inkling 2 Mini | One card | bf16 | 5,941 | 5,024 |
-| Inkling 2 Mini | One card | int8 | 6,274 | 5,180 |
+| Inkling 2 Mini | One card | int8 | 6,275 | 5,172 |
 | Inkling 2 Mini | Two cards, `tp` | bf16 | 8,216 | 8,048 |
-| Inkling 2 Mini | Two cards, `tp` | int8 | 11,023 | 10,109 |
+| Inkling 2 Mini | Two cards, `tp` | int8 | 11,017 | 10,086 |
 | Qwen3.8-27B | One card | bf16 | 2,173 | 1,782 |
-| Qwen3.8-27B | One card | int8 | 3,535 | 2,964 |
+| Qwen3.8-27B | One card | int8 | 3,449 | 2,885 |
 | Qwen3.8-27B | Two cards, `tp` | bf16 | 3,852 | 3,337 |
-| Qwen3.8-27B | Two cards, `tp` | int8 | 6,508 | 5,322 |
+| Qwen3.8-27B | Two cards, `tp` | int8 | 6,513 | 5,329 |
 
 The context is sized for the prompt: `--max-len 65536` for W8A16's bf16 row, `--max-len 131072` for Mistral 5
 Nano, whose run holds the 120k prompt too, and `--max-len 33280` for the others. A larger context can plan narrower prompt chunks and read a little slower: on two cards Qwen4-35B-A3B takes
@@ -174,7 +174,7 @@ Longer prompts on Inkling 2 Mini:
 | One card | int8 | 5,029 | 3,915 |
 | Two cards, `tp` | int8 | 8,397 | 6,817 |
 
-A 120k prompt on Mistral 5 Nano (two cards `tp`) reads at 6,831 t/s, and the answer after it decodes at 108 t/s without a
+A 120k prompt on Mistral 5 Nano (two cards `tp`) reads at 6,753 t/s, and the answer after it decodes at 108 t/s without a
 drafter.
 
 A 1,039,547-token prompt on Qwen4-35B-A3B (two cards `tp`, `--kv-cache int8`) reads at 5,980 t/s, and the answer after

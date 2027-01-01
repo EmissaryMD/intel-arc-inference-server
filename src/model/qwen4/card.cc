@@ -46,15 +46,16 @@ Crossings crossings_of(const Qwen4ExpDesc& d, uint32_t requests, bool head, uint
 
 CrossingAsk ask_of(const Qwen4ExpDesc& d, const Crossings& c) {
   CrossingAsk a;
-  const auto landing = [&](uint32_t rows, size_t bytes, size_t counters, size_t own) {
-    a.landings.push_back({.rows = rows, .row_bytes = (bytes + rows - 1) / rows, .counter_bytes = counters, .own_bytes = own});
+  const auto landing = [&](uint32_t rows, size_t bytes, size_t counters, size_t own, bool words = false) {
+    a.landings.push_back({.rows = rows, .row_bytes = (bytes + rows - 1) / rows, .counter_bytes = counters, .own_bytes = own,
+                          .words = words});
   };
   for (const uint32_t rows : c.widths) {
     const Landings w = landings_of(d, rows);
     landing(rows, w.mixers, w.mixers_ctr, 0);
-    landing(rows, w.experts, w.experts_ctr, w.slots);
+    landing(rows, w.experts, w.experts_ctr, w.slots, !d.dense());   // a dense model's cross behind flags
   }
-  if (c.rotation) landing(kTpRows64, rotation_bytes(d), 0, 0);
+  if (c.rotation) landing(kTpRows64, rotation_bytes(d), 0, 0, true);
   if (c.head) {
     landing(c.head, size_t(c.head) * d.hidden * 2, 0, 0);
     a.events = 1;
@@ -84,7 +85,7 @@ Card::Stage::Stage(l0::Context& ctx, const Qwen4ExpDesc& card, const Qwen4ExpDes
 
 Card::Card(l0::Context& ctx, std::shared_ptr<Copy> copy, const CardSeat& seat)
     : ctx_(ctx), copy_(std::move(copy)), seat_(seat), events_(seat.events.begin(), seat.events.end()),
-      desc_(seat.cards > 1 ? q4_tp_card(copy_->loaded.desc, seat.rank) : copy_->loaded.desc),
+      desc_(q4_card(copy_->loaded.desc, seat.rank, seat.cards)),
       cross_(crossings_of(copy_->loaded.desc, copy_->loaded.desc.seqs, copy_->model.head, seat.cards)) {
   check_built(copy_->model, copy_->loaded, seat.rank);
   check_load(ctx, copy_->loaded, seat.rank);
@@ -141,18 +142,16 @@ Card::Card(l0::Context& ctx, std::shared_ptr<Copy> copy, const CardSeat& seat)
     stages_.push_back(std::make_unique<Stage>(ctx, desc_, one(), m.max_len, rows, has_head()));
     fresh(stages_.back()->buffers, 0);
   }
-  if (part().layers[0].expert_row)
-    experts_ = std::make_unique<mqb::experts::Experts>(ctx, part().experts, *q4_settings(desc_).experts,
-                                                     [this](const std::vector<uint64_t>& rows) {
-                                                       for (const auto& host : copy_->host_experts) host->set_rows(rank(), rows);
-                                                     });
+  experts_ = part().experts.loans(ctx, [this](const std::vector<uint64_t>& rows) {
+    for (const auto& host : copy_->host_experts) host->set_rows(rank(), rows);
+  });
   if (const std::string v = mqb::blocks::TopLogits::variant(desc_.vocab, desc_.vocab_used); !v.empty()) {
     best_ = std::make_unique<mqb::blocks::TopLogits>(ctx, v, desc_.vocab);
     const Qwen4ExpBuffers& b = requests_[0]->buffers;
     best_->warm(now, b.logits.ptr(), b.attn_part.ptr(), b.attn_part.size());
   }
   if (has_taps()) step_taps_ = {ctx, m.step_taps()};
-  if (const uint32_t rows = m.lists.tree_rows()) {
+  if (const uint32_t rows = m.lists.most(ListRole::Tree)) {
     const size_t bytes = size_t(rows) * sizeof(mqb::draft_tree::TreeRow);
     tree_.emplace(ctx, l0::MemKind::Device, bytes);
     tree_host_.emplace(ctx, l0::MemKind::Host, bytes);
@@ -168,7 +167,7 @@ void Card::bind_paths(uint32_t r) {
   const Qwen4ExpBuffers& b = q.buffers;
   const Qwen4ExpDesc& d = desc_;
   q.paths = mqb::blocks::PathMover::make(ctx_);
-  std::vector<void*> kv, scales, tails, wide, conv;
+  std::vector<void*> tails, wide, conv;
   std::array<std::array<std::vector<void*>, 3>, 2> pending;   // [half][k, v, decay and beta]
   const size_t head = size_t(d.gdn_head) * 2, k = d.gdn_k_heads * head, v = d.gdn_v_heads * head;
   constexpr size_t kHeld = 64;   // the rows a half holds (delta/step.cl's PR)
@@ -176,11 +175,9 @@ void Card::bind_paths(uint32_t r) {
   const size_t slot = idx_key_slot_bytes(d);
   for (uint32_t l = 0; l < d.layers; ++l) {
     if (d.is_qsa(l)) {
-      kv.insert(kv.end(), {b.k_layer(l), b.v_layer(l)});
-      if (kv_scale_row_bytes(d) != 0) scales.insert(scales.end(), {b.k_scale_layer(l), b.v_scale_layer(l)});
       tails.push_back(b.tail_layer(l));
       wide.push_back(b.wide_idx_layer(l));
-      auto* const keys = static_cast<uint8_t*>(pool_->idx_keys_layer(l));
+      uint8_t* const keys = pool_->layer(l)[mqb::mnemosyne::RowOf::Keys];
       q.paths->blocks(keys, slot, block, size_t(static_cast<uint8_t*>(pool_->tree_keys_layer(l)) - keys) / slot);
     } else {
       conv.push_back(b.conv_ring_layer(l));
@@ -192,8 +189,7 @@ void Card::bind_paths(uint32_t r) {
       }
     }
   }
-  q.paths->pool(std::move(kv), qwen4::kv_row_bytes(d));
-  if (!scales.empty()) q.paths->pool(std::move(scales), kv_scale_row_bytes(d));
+  q.paths->pool(pool_->lay.by_layer(pool_->at(), 0));
   q.paths->ring(std::move(tails), size_t(d.idx_dim) * 2, kIdxTail, 0);
   q.paths->run(std::move(wide), size_t(d.idx_n()) * 4);
   q.paths->ring(std::move(conv), size_t(d.conv_rows()) * 2, kConvRing, 0);
@@ -310,7 +306,7 @@ uint32_t Card::record(const ListKey& key, uint32_t reach, l0::CmdList& into) {
   const ListForm& f = t.form(key);
   Request& own = request(key.requests[0]);
   if (f.form == Form::Best) {
-    const Qwen4ExpBuffers& b = key.n == 1 ? own.buffers : stage(stage_rows(f.rows));
+    const Qwen4ExpBuffers& b = buffers(key.requests[0], key.n, stage_rows(f.rows));
     best_->record(into, b.logits.ptr(), f.rows, b.attn_part.ptr(), best_rows(key));
     return UINT32_MAX;
   }
@@ -327,35 +323,11 @@ uint32_t Card::record(const ListKey& key, uint32_t reach, l0::CmdList& into) {
 
 // --- a step -------------------------------------------------------------------------------------------------------
 
-void Card::check(const ListKey& key, std::span<const StepRun> runs) const {
-  const Lists& t = model().lists;
-  const ListForm& f = t.form(key);
-  const auto bad = [](const std::string& what) { throw std::invalid_argument("a step of this model: " + what); };
-  for (const StepRun& r : runs) {
-    if (f.form == Form::Settle) continue;
-    uint32_t width = f.rows;
-    if (f.form == Form::Shared) {
-      const auto place = std::ranges::find(key.requests.begin(), key.requests.begin() + key.n, uint8_t(r.request));
-      if (place == key.requests.begin() + key.n) bad(std::format("request {} is not in the list", r.request));
-      const uint32_t p = uint32_t(place - key.requests.begin());
-      width = t.width(key, p);
-      if (r.row0 != t.first(key, p))
-        bad(std::format("request {}'s rows start at {}, its place at {}", r.request, r.row0, t.first(key, p)));
-    }
-    if (r.ids.empty() || r.ids.size() > width)
-      bad(std::format("request {} brings {} rows for {}", r.request, r.ids.size(), width));
-    if (!f.tree && !mqb::draft_tree::is_chain(r.parent)) bad("a draft tree in a list of chains");
-    if (!r.parent.empty() && r.parent.size() != r.ids.size()) bad("a tree names a parent a row");
-    if (size_t(r.pos) + width > model().max_len)
-      bad(std::format("position {} and {} rows are past the context of {}", r.pos, width, model().max_len));
-    if (r.pos == 0 && (f.form == Form::Shared || (model().head && f.form != Form::First)))
-      bad("the first position has a list of its own");
-    for (const uint32_t id : r.ids)
-      if (id >= desc_.vocab * cards()) bad(std::format("id {} is outside the vocabulary", id));
-    const Request& q = request(r.request);
-    if (!qwen_vision::media_decodable(q.media.get(), r.pos, r.pos + uint32_t(r.ids.size()), desc_.hidden))
-      bad("image rows go through the prompt pass");
-  }
+// Rows a tower computed go through the prompt pass alone.
+void Card::check(std::span<const StepRun> runs) const {
+  for (const StepRun& r : runs)
+    if (!qwen_vision::media_decodable(request(r.request).media.get(), r.pos, r.pos + uint32_t(r.ids.size()), desc_.hidden))
+      throw std::invalid_argument("a step of this model: image rows go through the prompt pass");
 }
 
 // The head's K/V pass runs one position behind: its row r pairs the hidden row before position pos + r with that id.
@@ -445,7 +417,7 @@ void Card::set_tree(const ListKey& key, std::span<const StepRun> runs) {
 }
 
 uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
-  check(key, runs);
+  check(runs);
   if (model().lists.form(key).tree) set_tree(key, runs);
   for (const StepRun& r : runs) claim(r.request);
   const ListForm& f = model().lists.form(key);
@@ -475,14 +447,13 @@ uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
     }
     for (const Out::Idle& i : out.idle) copy_->rows[i.request].ready->host_signal();
   }
-  uint32_t variant = 0;
-  if (f.form != Form::Shared && !copy_->host_experts.empty()) {
-    mqb::experts::Host& host = *copy_->host_experts[runs[0].request];
-    if (rank() == 0) host.before_step(f.rows);
-    variant = host.on(f.rows) ? 1 : 0;
-  }
   out_.push_back(std::move(out));
-  return variant;
+  return 0;
+}
+
+mqb::experts::Host* Card::host_side(const ListKey& key) {
+  const bool own = model().lists.form(key).form != Form::Shared;
+  return own && !copy_->host_experts.empty() ? copy_->host_experts[key.requests[0]].get() : nullptr;
 }
 
 StepRows Card::step_rows(const ListKey& key, uint32_t run) {
@@ -504,7 +475,7 @@ StepRows Card::step_rows(const ListKey& key, uint32_t run) {
   StepRows a;
   a.rows = shared ? t.width(key, run) : f.rows;
   a.ids = sixteen ? c.wide_out : c.out_token;
-  if (cards() > 1) a.values = sixteen ? c.deep_out : c.out_value;
+  a.values = sixteen ? c.deep_out : c.out_value;
   a.logits_row = size_t(desc_.vocab) * 4;
   a.logits_first = rank() * desc_.vocab;
   a.logits = shared ? static_cast<const uint8_t*>(stage_of(f.stage).buffers.logits.ptr()) + t.first(key, run) * a.logits_row
@@ -543,8 +514,6 @@ void Card::stepped(const ListKey& key, bool ended) {
     request(r).control->gdn_pend &= ~kPendingRows;
     if (!ended && rank() == 0 && !copy_->rows.empty()) copy_->give_up(r);
   }
-  if (!ended && rank() == 0 && !copy_->host_experts.empty())
-    for (const uint32_t r : at->stepping) copy_->host_experts[r]->reset();
   out_.erase(at);
 }
 
@@ -552,8 +521,6 @@ void Card::stepped(const ListKey& key, bool ended) {
 
 void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
   const Lists& t = model().lists;
-  std::optional<Q4PleReader::Together> together;   // the reads of all requests start as one
-  if (rank() == 0 && !copy_->rows.empty()) together.emplace(copy_->loaded.ple_reader.get());
   for (const Kept& k : kept) {
     Request& q = request(k.request);
     Control& c = *q.control.host;
@@ -577,7 +544,7 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
       if (k.path.size() != k.rows || k.path[0] != 0) throw std::invalid_argument("a kept path names the row at each depth");
       for (uint32_t d = 0; d < k.rows; ++d) stood[d] = q.ids.at(k.path[d]);
       q.paths->keep(q.steps, {k.request, k.pos, q.row0, q.pages, ((q.parity ^ kPendingHalf) & kPendingHalf) >> 8}, k.path);
-      if (q.paths->stage()) name(t.path_list);
+      if (q.paths->stage()) name(t.find(Form::Path));
       if (rank() == 0 && !copy_->rows.empty()) copy_->rows[k.request].stage->note(k.pos, stood.data(), k.rows);
     }
     if (model().head && form != Form::First) name(t.head_row(k.rows));
@@ -592,17 +559,21 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
         (*q.head_ring_control)->pos = k.pos - 1;
         (*q.head_ring_control)->n_active = k.rows;
       }
-      name(t.rings_list);
+      name(t.find(Form::Rings));
     }
-    // the next step's first row is known
-    if (rank() == 0 && !copy_->rows.empty() && (!model().head || cards() <= q4_settings(desc_).ngram->ahead_drafter_cards))
-      copy_->rows[k.request].stage->ahead(k.pos + k.rows, &k.next, 0);
   }
+}
+
+void Card::comes(std::span<const NextIds> next) {
+  if (copy_->rows.empty()) return;
+  const Q4PleReader::Together together(copy_->loaded.ple_reader.get());   // the reads of all requests start as one
+  for (const NextIds& n : next)
+    copy_->rows[n.request].stage->ahead(n.pos, n.ids.data(), n.first, std::min(uint32_t(n.ids.size()), model().request_rows()) - n.first);
 }
 
 void Card::path_lists(const ListKey&, std::span<const StepRun> runs, std::vector<ListKey>& run) const {
   for (const StepRun& r : runs) {
-    ListKey key{.list = model().lists.path_list, .n = 1};
+    ListKey key{.list = model().lists.find(Form::Path), .n = 1};
     key.requests[0] = uint8_t(r.request);
     run.push_back(key);
   }

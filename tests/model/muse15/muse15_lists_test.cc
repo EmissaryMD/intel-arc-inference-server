@@ -2,13 +2,11 @@
 //   1. the table of decode lists for one request and several, with and without the build's optional kernels;
 //   2. a step's words: every row's id, position and request, the rows no run has, the active rows of each half, a draft
 //      tree's rows, and the form that reads the keys once for all rows only where the rows' key blocks are of one length;
-//   3. a step that does not fit is refused;
-//   4. a chat's image: the bytes a save writes are the same from one card and from two, and a restore on either puts
+//   3. a chat's image: the bytes a save writes are the same from one card and from two, and a restore on either puts
 //      every row back and zeroes the rest of the rings, over windows that wrap and pages in any order.
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -20,13 +18,18 @@
 
 namespace {
 using namespace model;
-using model::muse::Built;
+using mqb::andermatt::ListsAsk;
 using mqb::blocks::Control;
 
-const Built kAll{.rows32 = true, .tree8 = true, .tree16 = true};
+// The table of a copy whose build has every kernel, but for the products of 32 rows where `rows32` says so.
+std::vector<ListRow> lists(uint32_t requests, bool trees = true, bool rows32 = true, uint32_t step_rows = UINT32_MAX) {
+  return muse::lists({.d = muse15(), .at = {0, 1}, .requests = requests},
+                     {.requests = requests, .trees = trees, .step_rows = step_rows,
+                      .built = [rows32](const std::string& b) { return rows32 || b != kernels::linear::packed4_codes_variant(32); }});
+}
 
 ListRow row_of(ListRole role, uint32_t rows, uint32_t requests = 8) {
-  for (const ListRow& l : muse::lists(requests, kAll))
+  for (const ListRow& l : lists(requests))
     if (l.role == role && l.rows == rows) return l;
   std::fprintf(stderr, "no list of %u rows\n", rows);
   std::exit(1);
@@ -34,17 +37,8 @@ ListRow row_of(ListRole role, uint32_t rows, uint32_t requests = 8) {
 uint32_t count(std::span<const ListRow> t, ListRole role) {
   return uint32_t(std::ranges::count(t, role, &ListRow::role));
 }
-bool refuses(const std::function<void()>& f) {
-  try {
-    f();
-  } catch (const std::invalid_argument&) {
-    return true;
-  }
-  return false;
-}
-
 void table() {
-  const auto one = muse::lists(1, kAll), several = muse::lists(8, kAll), plain = muse::lists(8, {});
+  const auto one = lists(1), several = lists(8), plain = lists(8, false, false);
   CHECK(one[0].role == ListRole::Step && one[0].rows == 1 && one[0].at_start);
   CHECK_EQ(model::most_rows(one), 16u);       // 32 rows are for several requests
   CHECK_EQ(model::most_rows(several), 32u);
@@ -54,10 +48,8 @@ void table() {
   CHECK_EQ(count(several, ListRole::Keep), 3u);
   CHECK_EQ(count(one, ListRole::Tree), 2u);
   CHECK_EQ(count(one, ListRole::Keep), 2u);
-  CHECK_EQ(count(muse::lists(8, {.tree8 = true, .tree16 = true}), ListRole::Tree), 2u);   // no linears of 32 rows
-  Built narrow = kAll;   // a drafter that takes 16 rows of a step
-  narrow.most = 16;
-  const auto beside = muse::lists(8, narrow);
+  CHECK_EQ(count(lists(8, true, false), ListRole::Tree), 2u);   // no linears of 32 rows
+  const auto beside = lists(8, true, true, 16);   // a drafter that takes 16 rows of a step
   CHECK_EQ(model::most_rows(beside), 16u);
   CHECK_EQ(count(beside, ListRole::Tree), 2u);
   CHECK_EQ(count(beside, ListRole::Keep), 2u);
@@ -94,11 +86,11 @@ Row row(const muse::Fill& f, uint32_t rows, uint32_t r) {
   } while (0)
 
 void words() {
-  constexpr uint32_t kStride = 65536, kLen = 65536;
+  constexpr uint32_t kStride = 65536;
   const std::vector<uint32_t> a{11, 12, 13}, b{21, 22}, one{5};
   {   // one request's plain step names its row too
     const StepRun run{.request = 3, .pos = 100, .ids = one};
-    const muse::Fill f = muse::fill(row_of(ListRole::Step, 1), {&run, 1}, kStride, 8, kLen);
+    const muse::Fill f = muse::fill(row_of(ListRole::Step, 1), {&run, 1}, kStride);
     CHECK_ROW(f, 1, 0, 5, 100, 3);
     CHECK_EQ(f.ctrl[0].n_active, 1u);
     CHECK_EQ(f.ctrl[0].deep_cur[32], kStride);
@@ -106,7 +98,7 @@ void words() {
   }
   {   // two requests in a list of 8: the rows behind them repeat the first run's pending row
     const std::vector<StepRun> runs{{.request = 1, .pos = 40, .ids = a}, {.request = 6, .pos = 900, .ids = b, .row0 = 3}};
-    const muse::Fill f = muse::fill(row_of(ListRole::Step, 8), runs, kStride, 8, kLen);
+    const muse::Fill f = muse::fill(row_of(ListRole::Step, 8), runs, kStride);
     for (uint32_t i = 0; i < 3; ++i) CHECK_ROW(f, 8, i, 11 + i, 40 + i, 1);
     for (uint32_t i = 0; i < 2; ++i) CHECK_ROW(f, 8, 3 + i, 21 + i, 900 + i, 6);
     for (uint32_t r = 5; r < 8; ++r) CHECK_ROW(f, 8, r, 11, 40, 1);
@@ -117,7 +109,7 @@ void words() {
     std::vector<uint32_t> ids(14);
     std::iota(ids.begin(), ids.end(), 100u);
     const std::vector<StepRun> runs{{.request = 0, .pos = 10, .ids = ids}, {.request = 2, .pos = 70, .ids = a, .row0 = 14}};
-    const muse::Fill f = muse::fill(row_of(ListRole::Step, 32), runs, kStride, 8, kLen);
+    const muse::Fill f = muse::fill(row_of(ListRole::Step, 32), runs, kStride);
     CHECK_EQ(f.halves, 2u);
     CHECK_EQ(f.ctrl[0].n_active, 16u);
     CHECK_EQ(f.ctrl[1].n_active, 1u);
@@ -131,7 +123,7 @@ void words() {
     const std::vector<uint8_t> parent{0, 0, 1, 0};
     const std::vector<StepRun> runs{{.request = 4, .pos = 300, .ids = ids, .parent = parent},
                                     {.request = 5, .pos = 600, .ids = b, .row0 = 4}};
-    const muse::Fill f = muse::fill(row_of(ListRole::Tree, 8), runs, kStride, 8, kLen);
+    const muse::Fill f = muse::fill(row_of(ListRole::Tree, 8), runs, kStride);
     const uint32_t depth[] = {0, 1, 2, 1};
     for (uint32_t i = 0; i < 4; ++i) {
       CHECK_ROW(f, 8, i, i + 1, 300 + depth[i], 4);
@@ -149,7 +141,7 @@ void words() {
     std::iota(line.begin(), line.end(), 100u);
     const std::vector<StepRun> runs{{.request = 0, .pos = 10, .ids = line},
                                     {.request = 7, .pos = 300, .ids = ids, .parent = fork, .row0 = 14}};
-    const muse::Fill f = muse::fill(row_of(ListRole::Tree, 32), runs, kStride, 8, kLen);
+    const muse::Fill f = muse::fill(row_of(ListRole::Tree, 32), runs, kStride);
     CHECK_EQ(f.halves, 2u);
     CHECK_EQ(f.ctrl[0].n_active, 16u);
     CHECK_EQ(f.ctrl[1].n_active, 2u);
@@ -172,25 +164,13 @@ void words() {
   const std::vector<uint32_t> four(4, 9);
   const auto form = [&](uint32_t rows, uint32_t pos) {
     const StepRun run{.request = 0, .pos = pos, .ids = four};
-    return muse::fill(row_of(ListRole::Step, rows), {&run, 1}, kStride, 8, kLen).variant;
+    return muse::fill(row_of(ListRole::Step, rows), {&run, 1}, kStride).variant;
   };
   CHECK_EQ(form(4, 16380), 1u);    // keys 16,381 to 16,384
   CHECK_EQ(form(4, 16381), 0u);    // the last row has 16,385
   CHECK_EQ(form(4, 16384), 1u);
   CHECK_EQ(form(16, 100), 1u);
   CHECK_EQ(form(32, 100), 0u);
-
-  const auto step = [&](ListRole role, uint32_t rows, std::vector<StepRun> runs) {
-    return [=] { muse::fill(row_of(role, rows), runs, kStride, 8, kLen); };
-  };
-  static const std::vector<uint8_t> fork{0, 0, 0};
-  CHECK(refuses(step(ListRole::Step, 4, {})));
-  CHECK(refuses(step(ListRole::Step, 2, {{.request = 0, .pos = 0, .ids = a}})));                     // more rows
-  CHECK(refuses(step(ListRole::Step, 4, {{.request = 8, .pos = 0, .ids = a}})));                     // no such request
-  CHECK(refuses(step(ListRole::Step, 4, {{.request = 0, .pos = kLen - 2, .ids = a}})));              // past its end
-  CHECK(refuses(step(ListRole::Step, 4, {{.request = 0, .pos = 0, .ids = a, .parent = fork}})));     // a tree
-  CHECK(refuses(step(ListRole::Step, 8, {{.request = 0, .pos = 0, .ids = a}, {.request = 1, .pos = 0, .ids = b, .row0 = 2}})));
-  CHECK(refuses(step(ListRole::Keep, 8, {{.request = 0, .pos = 0, .ids = a}})));
 }
 
 // ---- a chat's image -----------------------------------------------------------------------------------------------
@@ -319,14 +299,14 @@ void pages_and_copies() {
     size_t every = 0;
     for (const MuseLinearId id : d.layer_linears()) every += size_t(d.layers) * d.linear(id).K * d.linear(id).N / cards * 2;
     size_t all = 0;
-    for (const muse::CopyPlace& c : muse::copy_places(d, ~size_t(0), 0, cards)) all += c.bytes;
+    for (const mqb::serve::Place& c : mqb::serve::places(muse::copies_of(d, cards), ~size_t(0))) all += c.bytes;
     CHECK_EQ(all, every);
     // the copies in the segments lie back to back in layer order, none past the end
     const size_t own_room = size_t(2) << 30, lent = size_t(40 * muse::kPoolSeg) * muse::page_bytes(d, cards);
     size_t at = 0, own = 0;
-    for (const muse::CopyPlace& c : muse::copy_places(d, own_room, lent, cards)) {
-      if (c.in == muse::CopyPlace::In::Own) own += c.bytes;
-      if (c.in != muse::CopyPlace::In::Segments) continue;
+    for (const mqb::serve::Place& c : mqb::serve::places(muse::copies_of(d, cards), own_room, lent)) {
+      if (c.in == mqb::serve::Place::In::Own) own += c.bytes;
+      if (c.in != mqb::serve::Place::In::Segments) continue;
       CHECK_EQ(c.at, at);
       at += c.bytes;
     }

@@ -450,6 +450,7 @@ void test_grid_recompute() {
     second.push_back(msg("user", "third"));
     const auto a = on.chat(second, 6), b = off.chat(second, 6);
     CHECK(a.status == 200 && b.status == 200);
+    CHECK(a.prompt_ids == b.prompt_ids);   // the stand-in numbers its words as they come: both servers saw them in one order
     CHECK(split || a.out_ids == b.out_ids);
     const uint32_t pass_end = split ? len - 1 : len;
     CHECK_EQ(a.cached, mqb::prefill::restore_grid_point(pass_end, kGrid));

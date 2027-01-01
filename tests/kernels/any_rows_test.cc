@@ -1106,7 +1106,7 @@ void token_attention(Dev& dv) {
       dv.go(kName, "sparse_attention_tokens_hist", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), arg_val(pass)});
     dv.go(kName, "sparse_attention_tokens_count", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts)});
     dv.go(kName, "sparse_attention_tokens_list", stride / 4096, rows, {p(wm), p(scores), arg_val(stride), p(hist), p(counts), p(list)});
-    if (mqb::blocks::KernelSet kernels(dv.ctx, false); kernels.has(kName, "sparse_attention_tokens_pick")) {
+    if (mqb::blocks::KernelSet kernels(dv.ctx, 1); kernels.has(kName, "sparse_attention_tokens_pick")) {
       const l0::Mem again = dv.zeros(size_t(rows) * stride * 4), tops = dv.zeros(size_t(rows) * (stride / 8) * 4), picked = dv.zeros(size_t(rows) * LIST * 4);
       dv.go(kName, "sparse_attention_tokens_score_tops", stride / 256, uint32_t(groups.size() / 2),
             {p(wm), p(pm), p(gm), p(a.iq), p(a.iw), p(keys), p(ks), p(again), arg_val(stride), p(hist), p(tops)});
@@ -1461,7 +1461,7 @@ void long_slices(Dev& dv) {
 // score, word for word. Rows of few and of all of the positions, among equals, one whose scores are all 0.
 void choice_by_tops(Dev& dv) {
   using namespace token_at;
-  mqb::blocks::KernelSet kernels(dv.ctx, false);
+  mqb::blocks::KernelSet kernels(dv.ctx, 1);
   if (!kernels.has(kName, "sparse_attention_tokens_pick")) return void(std::puts("choice by the largest of eight: not in this build"));
   constexpr uint32_t rows = 64;
   for (const uint32_t stride : {4096u, 32768u, 65536u, 122880u}) {
@@ -1498,7 +1498,7 @@ void endings(Dev& dv) {
   using namespace mqb::blocks;
   using End = DenseProduct::End;
   constexpr uint32_t K = 768, N = 3072, rows = 700, M = 768;   // the last tile of rows is not full
-  KernelSet kernels(dv.ctx, false);
+  KernelSet kernels(dv.ctx, 1);
   const Launch launch{dv.imm};
   const Streams streams{.hidden = N};
   const l0::Mem x = dv.up(normal16(size_t(M) * K, 1.0f)), slab = dv.up(normal16(size_t(K) * N, 0.3f)), add = dv.up(normal(size_t(M) * N, 8.0f)),

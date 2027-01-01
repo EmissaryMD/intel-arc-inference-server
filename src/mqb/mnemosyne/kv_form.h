@@ -22,7 +22,7 @@ KvCache parse_kv_cache(const char* v);   // "bf16" | "int8"; throws std::runtime
 // The slots' KV in pages (pool): every slot's full-attention KV - the main cache's layers
 // and the MTP head's - is pages of kKvPage positions. Slot q's region of the table is kv_pages(cap) entries from its
 // base (a multiple of kKvPage), and the table maps them to the pool's pages: position p of slot q is row
-// table[base_q / kKvPage + p / kKvPage] x kKvPage + p % kKvPage of every FA layer (KvLayout's rows and scales). The
+// table[base_q / kKvPage + p / kKvPage] x kKvPage + p % kKvPage of every FA layer (its rows and scales, PoolRows). The
 // kernels look a page up once per kKvPage keys. 2048 is the prefill chunk and the prefix cache's snapshot stride. One
 // slot has no table.
 inline constexpr uint32_t kKvPage = 2048;

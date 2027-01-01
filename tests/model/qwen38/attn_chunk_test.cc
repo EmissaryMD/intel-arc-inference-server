@@ -251,7 +251,7 @@ Row case_attn(Dev& d, uint32_t pos, uint32_t C) {
               " rounding at the store)\n", got_k.size(), got_q.size());
 
   composed::attn_chunk(d.cx, d.kc, d.s, pos, C, d.s.pf_q.as<uint16_t>(), dk.as<uint16_t>(), dv.as<uint16_t>());
-  attn_gate_chunk(d.cx, d.kc, d.s, C, /*int8_cache=*/false, dp.as<float>(), dout.as<uint16_t>(), nullptr, nullptr, nullptr);
+  attn_gate_chunk(d.cx, d.kc, d.s, C, /*int8_cache=*/false, dp.as<float>(), {.K = kOutN, .at = {.bf16 = dout.ptr()}});
   d.cx.wait();
   std::vector<uint16_t> got(size_t(C) * kOutN);
   d.imm.copy(got.data(), dout.ptr(), got.size() * 2);
@@ -303,12 +303,12 @@ bool case_flash_vs_composed(l0::Context& ctx, l0::CmdList& imm, uint32_t pos, ui
   auto run = [&](bool flash, std::vector<float>& out) {
     const size_t before = cx.launches();
     if (flash)
-      model::q38::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), {dk.ptr(), dv.ptr()}, mqb::prefill::Pass::L0, nullptr);
+      model::q38::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), {dk.ptr(), dv.ptr()}, false, nullptr);
     else
       composed::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), dk.as<uint16_t>(), dv.as<uint16_t>());
     cx.wait();
     CHECK_EQ(cx.launches() - before,
-             flash ? model::q38::attn_chunk_launches(model::qwen38(), C, mqb::prefill::Pass::L0, pos, mqb::mnemosyne::KvCache::Bf16, false)
+             flash ? model::q38::attn_chunk_launches(model::qwen38(), C, false, pos, mqb::mnemosyne::KvCache::Bf16, false)
                    : composed::launches(model::qwen38(), C));
     imm.copy(out.data(), s.pf_o.ptr(), o_elems * 4);
   };
@@ -380,7 +380,7 @@ bool case_flash_pair_bitwise(l0::Context& ctx, l0::CmdList& imm, const model::Mo
             {PtrArg(s.pf_q.ptr()), PtrArg(dk.ptr()), PtrArg(dv.ptr()), PtrArg(dctl.ptr()), arg_val(pos), arg_val(C),
              arg_val(rows), arg_val(model::q38::PrefillScratchDims::kFoldSpan), PtrArg(dpages.ptr())});
   model::q38::attn_chunk(cx, kc, s, pos, C, s.pf_q.as<uint16_t>(), {dk.ptr(), dv.ptr()},
-                               mqb::prefill::Pass::L0, nullptr);
+                               false, nullptr);
   cx.wait();
   std::vector<float> ctl(o_elems), got(o_elems);
   imm.copy(ctl.data(), dctl.ptr(), o_elems * 4);

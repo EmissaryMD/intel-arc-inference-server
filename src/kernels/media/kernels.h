@@ -27,9 +27,9 @@ inline constexpr unsigned kMropeSection[3] = {11, 11, 10};
 inline constexpr unsigned kMropeHEnd = 3 * kMropeSection[1], kMropeWEnd = 3 * kMropeSection[2];
 
 // media_epilogue's epilogue after the GEMM's fp32 sums; ResidScaled (Inkling's layer scale) takes the scale vector as one more
-// argument; BiasSilu is the 1x1 convolutions of d1-Omni-2B's audio downsampler; GatedSilu (Mistral 5's feed-forward) reads
-// two products side by side, the gate's columns and then as many it multiplies, and no bias
-enum class Epi { Bias, Resid, GeluTanh, GeluErf, ResidScaled, BiasSilu, GatedSilu };
+// argument; ResidFp32 adds into fp32 rows; BiasSilu is the 1x1 convolutions of d1-Omni-2B's audio downsampler; GatedSilu
+// (Mistral 5's feed-forward) reads two products side by side, the gate's columns and then as many it multiplies, and no bias
+enum class Epi { Bias, Resid, GeluTanh, GeluErf, ResidScaled, BiasSilu, ResidFp32, GatedSilu };
 // The columns of sums behind `n` finished ones.
 constexpr unsigned epi_sums(Epi e, unsigned n) { return e == Epi::GatedSilu ? 2 * n : n; }
 inline std::string epi_variant(Epi e) {
@@ -40,6 +40,7 @@ inline std::string epi_variant(Epi e) {
     case Epi::GeluErf: return "media_epilogue_gelu_erf";
     case Epi::ResidScaled: return "media_epilogue_resid_scaled";
     case Epi::BiasSilu: return "media_epilogue_bias_silu";
+    case Epi::ResidFp32: return "media_epilogue_resid_fp32";
     case Epi::GatedSilu: return "media_epilogue_gated_silu";
   }
   return "";

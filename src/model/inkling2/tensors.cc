@@ -108,10 +108,10 @@ constexpr std::array kLayer = std::to_array<Line>({
     // gate and up in turns, a row each: a card takes its run of both
     {.to = &Arena::all, .behind = true, .from = "model.llm.layers.{l}.mlp.experts.w13_weight", .ways = kExperts,
      .split = Split::Outputs, .fuse = mqb::loader::Fuse::Pairs16,
-     .dims = [](const At&) { return Sizes{.K = D::hidden, .N = {2 * D::inter}, .items = D::experts}; }, .align = 64},
+     .dims = [](const At&) { return Sizes{.K = D::hidden, .N = {2 * D::inter}, .items = D::experts}; }, .experts = true, .align = 64},
     {.to = &Arena::all, .behind = true, .from = "model.llm.layers.{l}.mlp.experts.w2_weight", .ways = kExperts,
      .split = Split::Inputs, .dims = [](const At&) { return Sizes{.K = D::inter, .N = {D::hidden}, .items = D::experts}; },
-     .align = 64},
+     .experts = true, .align = 64},
 });
 
 constexpr std::array kDrafter = std::to_array<Line>({
@@ -181,7 +181,7 @@ constexpr std::array kDrafterHead = std::to_array<Line>({
 static_assert(kFoldScales % 64 == 0 && kFoldBias % 64 == 0);
 }  // namespace
 
-mqb::loader::Table table_of(Weights& w, const D& d, bool drafter, mqb::loader::Share at,
+mqb::loader::Table table_of(Weights& w, const D& d, bool drafter, const mqb::loader::Residence& experts, mqb::loader::Share at,
                             std::shared_ptr<const mqb::loader::Checkpoint> checkpoint) {
   if (drafter && checkpoint && !checkpoint->files().tensors().contains("mtp:fuse_weight"))
     throw std::runtime_error(checkpoint->dir() + " has no mtp.safetensors, the model's own drafter: use --spec off or restore it");
@@ -192,17 +192,19 @@ mqb::loader::Table table_of(Weights& w, const D& d, bool drafter, mqb::loader::S
   for (uint32_t l = 0; l < D::layers; ++l) {
     const At of{.local = d.local[l], .core = l >= D::core_start && l < D::core_end};
     if (l) t.add(w.layers[l], kAttentionQuery, of, l - 1);
-    t.add(w.layers[l], kLayer, of, l);
+    t.add(w.layers[l], kLayer, of, l, &experts);
   }
   if (drafter) {
     t.add(w.drafter, kDrafter, At{});
     for (uint32_t l = 0; l < D::draft_layers; ++l) t.add(w.drafter, kDrafterLayer, At{}, l);
     t.add(w.drafter, kDrafterHead, At{});
   }
-  uint32_t matrix = 0;   // two a layer; the lists pick a layer's kernels by the config's format of its experts
-  for (const mqb::loader::Fill& f : t.fills())
-    if (f.packer && f.way.in == Encoding::ExpertFp && f.way.fp != d.expert_format[matrix++ / 2] && t.has_files())
+  for (const mqb::loader::Fill& f : t.fills()) {   // the lists pick a layer's kernels by the config's format of its experts
+    if (!f.packer || f.way.in != Encoding::ExpertFp || !t.has_files()) continue;
+    const auto layer = std::ranges::find_if(w.layers, [&](const Arena& a) { return &a.all == f.slot; }) - w.layers.begin();
+    if (f.way.fp != d.expert_format[size_t(layer)])
       throw std::runtime_error(t.checkpoint().dir() + "hf_quant_config.json names another format of " + f.name + " than the file has");
+  }
   t.close();
   return t;
 }

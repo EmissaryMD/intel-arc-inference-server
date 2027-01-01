@@ -22,7 +22,6 @@
 #include "kernels/sparse_attention/kernels.h"
 #include "l0/launches.h"
 #include "model/qwen4/card.h"
-#include "model/qwen4/expert_forms.h"
 #include "model/qwen4/layout.h"
 #include "mqb/blocks/args.h"
 #include "mqb/blocks/attention.h"
@@ -31,9 +30,10 @@
 #include "mqb/blocks/embedding.h"
 #include "mqb/blocks/gated_delta.h"
 #include "mqb/blocks/launch_list.h"
-#include "mqb/blocks/linear.h"
+#include "mqb/blocks/step_product.h"
 #include "mqb/blocks/sparse_attention.h"
 #include "mqb/draft_tree/rows.h"
+#include "mqb/engine/step_walk.h"
 #include "mqb/experts/host.h"
 #include "mqb/fiber/tp_protocol.h"
 
@@ -46,7 +46,9 @@ using mqb::blocks::ArgList;
 using mqb::blocks::Binding;
 using mqb::blocks::Control;
 using mqb::blocks::Matrix;
-using mqb::blocks::StepLinear;
+using mqb::blocks::SparseRows;
+using mqb::blocks::StepFacts;
+using mqb::blocks::StepProduct;
 using Landing = CardSeat::Landing;
 
 static_assert(kRouteWords == kernels::experts::route::kWords, "the route row's width moved");
@@ -104,20 +106,22 @@ class Walk {
 
   // `head`: the drafting layer's keys and values of the rows behind the step.
   uint32_t step(bool head) {
-    mqb::blocks::Embedding::step(binary(), launch(), kernels::embedding::embed_variant(M_, sh_), words(all_), table(),
-        all_.b->x.ptr(), M_);
-    pending_ = HcSrc::Embed;
-    for (uint32_t l = part_.first; l < part_.end; ++l) {
+    const auto embed = [&] {
+      mqb::blocks::Embedding::step(binary(), launch(), kernels::embedding::embed_variant(M_, sh_), words(all_), table(),
+          all_.b->x.ptr(), M_);
+      pending_ = HcSrc::Embed;
+    };
+    const auto one = [&](uint32_t l) {
       layer_ = l;
-      list_.layer(l);
       layer(part_.layer(l));
       made_ = int(l);
-    }
-    list_.layer(l0::Launches::kNone);
-    residual(part_.final_mixer, false);
-    logits(all_.b->logits.ptr());
-    best(all_.b->logits.ptr());
-    if (head) head_keys();
+    };
+    const auto rows = [&] {
+      residual(part_.final_mixer, false);
+      logits(all_.b->logits.ptr());
+      best(all_.b->logits.ptr());
+    };
+    mqb::engine::walk_step(list_, part_.end, embed, one, rows, [&] { if (head) head_keys(); });
     return reach_ >= card_.model().max_len ? UINT32_MAX : reach_;
   }
 
@@ -173,37 +177,20 @@ class Walk {
     fuse(one ? before(all_) : b.H.ptr());
     residual(L.hc_attn, true);
     const uint32_t slices = attention_products(L, b.idx_f32.ptr());
-    const auto beside = [&](auto fn) { side_by_side([&] { each_request(fn); }); };
-    beside([&](const Rows& p) {
-      write_cache(L, p, slices, at(b.partials, p.r0 * qb));
-      index(L, p, at(b.idx_f32, p.r0 * ib));
-    });
-    if (i == 0) {
-      const auto to = [&](const Rows& p) { return room_of(p, p.q->head->list.ptr(), p.q->head->diag.ptr()); };
-      beside([&](const Rows& p) {
-        const mqb::blocks::SparseRoom r = to(p);
-        sparse(p, r.stride).score(binary(), launch(), words(p), {cache(p).keys}, r, behind_sparse(p));
+    std::vector<SparseRows> asks;
+    side_by_side([&] {
+      each_request([&](const Rows& p) {
+        write_cache(L, p, slices, at(b.partials, p.r0 * qb));
+        const Qwen4ExpMtpBuffers& own = *p.q->head;
+        asks.push_back(asked(L, p, at(b.idx_f32, p.r0 * ib), own.list.ptr(), own.diag.ptr(), at(b.attn_out, p.r0 * ob)));
+        asks.back().index(binary(), launch());
       });
-      beside([&](const Rows& p) {
-        const mqb::blocks::SparseRoom r = to(p);
-        sparse(p, r.stride).candidates(binary(), launch(), words(p), r, behind_sparse(p));
-      });
-      beside([&](const Rows& p) {
-        const mqb::blocks::SparseRoom r = to(p);
-        sparse(p, r.stride).chosen(binary(), launch(), words(p), r, behind_sparse(p));
-      });
-    }
-    beside([&](const Rows& p) {
-      sparse(p, 0).sums(binary(), launch(), words(p), p.b->attn_q.ptr(), cache(p).rows, p.q->head->list.ptr(),
-                        p.b->attn_part.ptr(), behind_sparse(p));
     });
-    beside([&](const Rows& p) {
-      sparse(p, 0).folded(binary(), launch(), words(p), p.b->attn_gate.ptr(), p.q->head->list.ptr(), p.b->attn_part.ptr(),
-                          at(b.attn_out, p.r0 * ob), behind_sparse(p));
-    });
+    if (i == 0) SparseRows::choose(binary(), launch(), beside(), asks);
+    SparseRows::attend(binary(), launch(), beside(), asks);
     side_by_side([&] {   // the output product is built for up to 4 rows
-      StepLinear{.w = weight(L.qsa_o, Q4LinearId::QsaO), .at_once = kVerifyRows}
-          .record(binary(), launch(), M_, b.attn_out.ptr(), b.partials.ptr());
+      StepProduct{.w = weight(L.qsa_o, Q4LinearId::QsaO), .facts = {.at_once = kVerifyRows}, .list = {.rows = M_}}
+          .record(binary(), launch(), b.attn_out.ptr(), b.partials.ptr());
     });
     pending_ = HcSrc::Slices;
     slices_ = 1;
@@ -239,6 +226,11 @@ class Walk {
     flush();
     list_.group(fn);
   }
+  struct Beside {
+    Walk& walk;
+    void operator()(auto&& fn) const { walk.side_by_side(fn); }
+  };
+  Beside beside() { return {*this}; }
   // `fn` for each request's rows, a request after the other or (`each_beside`) side by side.
   template <class F>
   void each_request(F fn) {
@@ -283,8 +275,8 @@ class Walk {
   // its rows). The builds are for 4, 8 and 16; the places past the last request repeat the first one's.
   uint32_t places() const { return kernels::runs_build(uint32_t(runs_.size())); }
   template <class F>
-  void further(ArgList& a, F of) const {
-    for (uint32_t z = 1; z < places(); ++z) of(a, runs_[z < runs_.size() ? z : 0]);
+  void further(F of) const {
+    for (uint32_t z = 1; z < places(); ++z) of(runs_[z < runs_.size() ? z : 0]);
   }
   void segments(ArgList& a) const {
     std::array<uint64_t, 2> first{}, rows{};
@@ -307,42 +299,38 @@ class Walk {
   bool half() const { return split_ && !head_; }
   const Qwen4ExpDesc& heads() const { return half() ? c_ : d_; }
   Matrix weight(const Slot& s, Q4LinearId id) const { return mqb::blocks::matrix(s, heads().linear(id).shape.S); }
-  // A draft's rows take the one-row kernel, which is built for up to 4, and so does the drafting layer among several cards,
-  // which is whole on its card.
-  StepLinear integer(const Matrix& w, bool half) const {
-    return {.w = w, .one_row = half ? draft_ && M_ == 1 : split_ || (draft_ && M_ <= kVerifyRows)};
+  // The one-row kernel is built for up to 4 rows of a whole matrix, for one of a card's half; the drafting layer, which is whole on
+  // its card among several, takes it in every list. A bf16 product's rows run in groups from 16 rows on.
+  StepProduct product_of(const Matrix& w, bool half) const {
+    return {.w = w,
+            .facts = {.one_row = {.always = split_ && !half ? StepFacts::kEveryList : 0, .alone = half ? 1 : kVerifyRows},
+                      .groups = {kWideRows, kernels::linear::bf16_rowg_rows(w.N), "_RGS"}},
+            .list = {.rows = M_, .alone = draft_}};
   }
-  // From 16 rows on, and where `grouped`, a bf16 product's rows run in groups on the grid's first dimension: every row's
-  // bits are the ungrouped build's.
-  static StepLinear bf16_rows(const Matrix& w, uint32_t rows, bool grouped = false) {
-    StepLinear l{.w = w};
-    if (grouped || rows == kWideRows || kernels::tp_deep_rows(rows)) l.groups = {kernels::linear::bf16_rowg_rows(w.N), "_RGS"};
-    return l;
-  }
-  void bf16(const void* w, uint32_t K, uint32_t N, const void* x, void* out, uint32_t rows) {
-    bf16_rows({.form = Matrix::Form::Bf16, .K = K, .N = N, .data = w}, rows).record(binary(), launch(), rows, x, out);
+  StepProduct product_of(const Matrix& w) const { return product_of(w, half()); }
+  void bf16(const void* w, uint32_t K, uint32_t N, const void* x, void* out) {
+    product_of({.form = Matrix::Form::Bf16, .K = K, .N = N, .data = w}).record(binary(), launch(), x, out);
   }
   // Into the partial sums; returns their slices.
   uint32_t product(const Matrix& w, const void* x, const l0::Mem& out) {
-    const StepLinear l = w.form == Matrix::Form::Bf16 ? bf16_rows(w, M_) : integer(w, half());
-    l.record(binary(), launch(), M_, x, out.ptr());
-    return l.slices(M_);
+    return product_of(w).record(binary(), launch(), x, out.ptr()).slices;
   }
   // A mixer's last product, or a dense model's: what the next combine folds. Among several cards the product sends its
   // partial sums into the other card's landing itself, and the sum of both, card 0's first, is one slice.
+  StepProduct mixing(const Matrix& w, const Landing* to) const {
+    StepProduct p = product_of(w);
+    if (to) p.crossing = {.out = to->out[0], .counter = to->send_ctr};
+    return p;
+  }
   void mixed(const Matrix& w, const void* x, const Landing* to) {
-    l0::Mem& sums = all_.b->partials;
+    folds(mixing(w, to).record(binary(), launch(), x, all_.b->partials.ptr()).slices, to);
+  }
+  // ... which lies in the partial sums in so many slices.
+  void folds(uint32_t slices, const Landing* to) {
     pending_ = HcSrc::Slices;
-    if (!to) {
-      slices_ = product(w, x, sums);
-      return;
-    }
-    slices_ = 1;
-    const StepLinear l = integer(w, true);
-    Binding b = l.bind(M_);
-    b.binary = kernels::linear::tp_wide_out_variant(w.K, M_, sh_, w.layout);
-    l.as(binary(), launch(), b, x, sums.ptr(), to->out[0], to->send_ctr);
-    hold([this, to, buf = sums.ptr()](const void* norm) {
+    slices_ = slices;
+    if (!to) return;
+    hold([this, to, buf = all_.b->partials.ptr()](const void* norm) {
       const uint32_t rank = card_.rank(), chunks = kernels::cards::tp_fold_g(sh_);
       ArgList a;
       a.ptr(buf).ptr(to->in[0]);
@@ -418,10 +406,13 @@ class Walk {
   void dense(const Q4Layer& L) {
     Qwen4ExpBuffers& b = *all_.b;
     const Matrix gu = weight(L.mlp_gate_up, Q4LinearId::MlpGateUp);
-    const uint32_t slices = product(gu, b.x.ptr(), b.partials);
-    mqb::blocks::StepSilu{kernels::residual::dense_silu_variant(M_, gu.N / 2, slices), gu.N / 2}.record(binary(), launch(), b.partials.ptr(),
-                                                                                       b.moe_h.ptr(), M_);
-    mixed(weight(L.mlp_down, Q4LinearId::MlpDown), b.moe_h.ptr(), half() ? experts_ : nullptr);
+    const StepProduct up = product_of(gu);
+    const Landing* const to = half() ? experts_ : nullptr;
+    const mqb::blocks::StepFeedForward feed{
+        .up = up, .down = mixing(weight(L.mlp_down, Q4LinearId::MlpDown), to),
+        .activation = mqb::blocks::StepSilu{kernels::residual::dense_silu_variant(M_, gu.N / 2, up.slices()), gu.N / 2},
+        .sums = b.partials.ptr(), .rows = b.moe_h.ptr()};
+    folds(feed.record(binary(), launch(), b.x.ptr(), b.partials.ptr()).slices, to);
   }
 
   // --- the n-gram layer --------------------------------------------------------------------------------------------
@@ -433,7 +424,7 @@ class Walk {
     const size_t er = size_t(d_.ple_e()) * 2, kr = size_t(d_.ple_kv_n()) * 4, hr = size_t(d_.hc_n()) * 2;
     combine(nullptr);
     each_beside([&](const Rows& p) { ngram_rows(p, at(b.ple_e, p.r0 * er)); });
-    bf16(at(L.ple, o.kv), d_.ple_e(), d_.ple_kv_n(), b.ple_e.ptr(), b.ple_kv.ptr(), M_);
+    bf16(at(L.ple, o.kv), d_.ple_e(), d_.ple_kv_n(), b.ple_e.ptr(), b.ple_kv.ptr());
     const void* const w = at(L.ple, o.norm_key);
     const uint32_t groups = d_.hc_n() / kernels::embedding::kPfPleWg;
     const auto v = [&](const Rows& p) { return p.wide ? kernels::embedding::wide_ple_variant(p.build,
@@ -484,43 +475,35 @@ class Walk {
       product(weight(L.gdn_qkvz, Q4LinearId::GdnQkvz), b.x.ptr(), b.partials);
       // a||b's rows are padded: the tiles of the model's own columns alone
       const Matrix ab = mqb::blocks::matrix(L.gdn_ab);
-      StepLinear l = bf16_rows(ab, M_, !split_ && ab.N == kernels::kAbN && kernels::linear::ab_rowg(M_));
-      l.columns = 2 * d_.gdn_v_heads;
-      l.record(binary(), launch(), M_, b.x.ptr(), b.ab.ptr());
+      StepProduct p = product_of(ab);
+      if (!split_ && ab.N == kernels::kAbN) p.facts.groups.from = kVerifyRows;
+      p.facts.columns = 2 * d_.gdn_v_heads;
+      p.record(binary(), launch(), b.x.ptr(), b.ab.ptr());
     });
     delta_step(L);
-    mqb::blocks::StepDeltaGate{split_ ? kernels::residual::tp_gated_head_shape_variant(M_, d_.gate_silu,
-        sh_) : kernels::residual::gated_head_shape_variant(M_, sh_),
-                               c_.gdn_v_heads}
-        .record(binary(), launch(), b.partials.ptr(), b.gdn_o.ptr(), at(L.gdn_small, q4_gdn_small(c_).norm),
-                b.attn_out.ptr(), M_);
+    delta_net(L).gate(binary(), launch(), M_, b.attn_out.ptr());
     mixed(weight(L.gdn_out, Q4LinearId::GdnOut), b.attn_out.ptr(), mixers_);
   }
-  // First the rows the request kept of its last step go into the state, then the list's rows run from it and leave their
-  // inputs as pending: the state holds no row that may be dropped. Every request's step is one launch, by a build of at
-  // least 4 rows, which steps a request's own rows only.
-  void delta_step(const Q4Layer& L) {
-    const Rows& p = runs_.empty() ? all_ : runs_[0];
-    const uint32_t l = layer_, n = std::max(1u, uint32_t(runs_.size()));
-    const uint32_t rows = runs_.empty() ? M_ : std::max(kVerifyRows, std::ranges::max(runs_, {}, &Rows::build).build);
-    ArgList a;
-    a.ptr(p.b->gdn_pend_layer(l));
-    if (!runs_.empty()) {
-      further(a, [&](ArgList& to, const Rows& r) {
-        to.ptr(words(r)).ptr(r.b->conv_ring_layer(l)).ptr(r.b->gdn_state_layer(l)).ptr(r.b->gdn_pend_layer(l));
-      });
-      segments(a);
-    }
-    if (tree_) a.ptr(card_.tree_states()->ptr()).ptr(tree_rows(all_));
-    const std::string build = runs_.empty() ? split_ ? kernels::delta::tp_gdn_defer_variant(rows, sh_) : kernels::delta::gdn_defer_variant(rows, sh_)
-                              : split_      ? kernels::delta::tp_gdn_defer_runs_variant(rows, n, sh_)
-                                            : kernels::delta::gdn_defer_runs_variant(rows, n, sh_);
+  mqb::blocks::StepDeltaLayer delta_net(const Q4Layer& L) const {
+    const Qwen4ExpBuffers& b = *all_.b;
     // each card's columns of a||b behind those of the cards before it
-    const float* const ab = all_.b->ab.as<float>() + (split_ ? tp_ab_col(c_, card_.rank()) : 0);
-    mqb::blocks::StepDelta{tree_form(build), c_.gdn_v_heads,
-                           runs_.empty() ? kernels::delta::kGdnDeferChunks : kernels::kGdnHd / kernels::delta::gdn_runs_cols(rows, n)}
-        .record_runs(binary(), launch(), words(p), all_.b->partials.ptr(), ab, L.gdn_small.ptr(), p.b->conv_ring_layer(l),
-                     p.b->gdn_state_layer(l), all_.b->gdn_o.ptr(), a.all(), n);
+    return {.heads = {c_.gdn_k_heads, c_.gdn_v_heads}, .silu = d_.gate_silu, .weights = L.gdn_small.ptr(),
+            .norm = at(L.gdn_small, q4_gdn_small(c_).norm), .sums = b.partials.as<float>(),
+            .gates = b.ab.as<float>() + (split_ ? tp_ab_col(c_, card_.rank()) : 0), .out = b.gdn_o.as<float>()};
+  }
+  // The list's rows through the layer's states; no row of its own (settle()) leaves the kept ones in them.
+  void delta_step(const Q4Layer& L) {
+    const auto of = [&](const Rows& r) -> mqb::blocks::StepDeltaLayer::Request {
+      return {words(r), r.b->conv_ring_layer(layer_), r.b->gdn_state_layer(layer_), r.b->gdn_pend_layer(layer_)};
+    };
+    const mqb::blocks::StepDeltaLayer::Tree tree = tree_ ? mqb::blocks::StepDeltaLayer::Tree{card_.tree_states()->ptr(), tree_rows(all_)}
+                                                         : mqb::blocks::StepDeltaLayer::Tree{};
+    if (runs_.empty()) return delta_net(L).step(binary(), launch(), M_, of(all_), tree);
+    std::vector<mqb::blocks::StepDeltaLayer::Request> requests{of(runs_[0])};
+    further([&](const Rows& r) { requests.push_back(of(r)); });
+    ArgList behind;
+    segments(behind);
+    delta_net(L).step(binary(), launch(), requests, uint32_t(runs_.size()), std::ranges::max(runs_, {}, &Rows::build).build, behind, tree);
   }
 
   // --- the sparse attention ----------------------------------------------------------------------------------------
@@ -531,14 +514,9 @@ class Walk {
     void *tail, *keys;
   };
   Cache cache(const Rows& p) const {
-    const bool int8 = d_.kv8;
-    if (head_) {
-      const Qwen4ExpMtpBuffers& h = *p.q->head;
-      return {{h.k(), h.v(), int8 ? h.k_scale() : nullptr, int8 ? h.v_scale() : nullptr}, h.idx_tail.ptr(), h.keys()};
-    }
-    const Qwen4ExpBuffers& b = p.q->buffers;
-    return {{b.k_layer(layer_), b.v_layer(layer_), int8 ? b.k_scale_layer(layer_) : nullptr,
-             int8 ? b.v_scale_layer(layer_) : nullptr}, b.tail_layer(layer_), b.idx_keys_layer(layer_)};
+    const mqb::mnemosyne::PoolRows::Layer l = head_ ? card_.pool().head_layer() : card_.pool().layer(layer_);
+    return {mqb::blocks::cache_rows(l), head_ ? p.q->head->idx_tail.ptr() : p.q->buffers.tail_layer(layer_),
+            l[mqb::mnemosyne::RowOf::Keys]};
   }
   const uint32_t* pages(const Rows& p) const { return p.q->buffers.pages; }
   // A binary that reads or writes through the table of pages.
@@ -549,9 +527,9 @@ class Walk {
   void behind(ArgList& a, const Rows& p, Reads what) const {
     if (what != Reads::Rows && pages(p)) a.ptr(pages(p));
     if (!p.runs) return;
-    further(a, [&](ArgList& to, const Rows& r) { to.ptr(words(r)); });
-    if (what == Reads::Tails) further(a, [&](ArgList& to, const Rows& r) { to.ptr(cache(r).tail); });
-    if (what != Reads::Rows) further(a, [&](ArgList& to, const Rows& r) { to.ptr(pages(r)); });
+    further([&](const Rows& r) { a.ptr(words(r)); });
+    if (what == Reads::Tails) further([&](const Rows& r) { a.ptr(cache(r).tail); });
+    if (what != Reads::Rows) further([&](const Rows& r) { a.ptr(pages(r)); });
     segments(a);
   }
 
@@ -564,9 +542,10 @@ class Walk {
     void *const list = at(b.list, b.list_off(i)), *const diag = at(b.diag, b.diag_off(i));
     const uint32_t slices = attention_products(L, idx);
     const Rows& p = runs_.empty() ? all_ : several_;
+    const SparseRows all = asked(L, p, idx, list, diag, p.b->attn_out.ptr());
     if (std::ranges::none_of(runs_, &Rows::wide)) {
       keys(L, p, slices, idx);
-      select(p, list, diag);
+      SparseRows::choose(binary(), launch(), beside(), {&all, 1});
     } else {
       write_cache(L, p, slices, b.partials.ptr());
       const size_t row = size_t(d_.idx_n()) * 4;
@@ -576,11 +555,12 @@ class Walk {
           void* const kept = r.b->wide_idx_layer(layer_);
           list_.copy(kept, std::exchange(own, kept), r.n * row);
         }
-        index(L, r, own);
-        select(r, static_cast<uint8_t*>(list) + size_t(r.r0) * kListRow * 4, static_cast<uint8_t*>(diag) + size_t(r.r0) * 8);
+        const SparseRows one = asked(L, r, own, static_cast<uint8_t*>(list) + size_t(r.r0) * kListRow * 4, static_cast<uint8_t*>(diag) + size_t(r.r0) * 8);
+        one.index(binary(), launch());
+        SparseRows::choose(binary(), launch(), beside(), {&one, 1});
       }
     }
-    attend(p, list);
+    SparseRows::attend(binary(), launch(), beside(), {&all, 1});
     mixed(weight(L.qsa_o, Q4LinearId::QsaO), b.attn_out.ptr(), mixers_);
   }
   // q||gate||k||v into the partial sums and the indexer's rows into `idx`; returns the sums' slices.
@@ -589,14 +569,14 @@ class Walk {
     uint32_t slices = 0;
     side_by_side([&] {
       slices = product(weight(L.qsa_qkvg, Q4LinearId::QsaQkvg), b.x.ptr(), b.partials);
-      bf16(L.qsa_idx.ptr(), L.qsa_idx.K, L.qsa_idx.N, b.x.ptr(), idx, M_);
+      bf16(L.qsa_idx.ptr(), L.qsa_idx.K, L.qsa_idx.N, b.x.ptr(), idx);
     });
     return slices;
   }
   void keys(const Q4Layer& L, const Rows& p, uint32_t slices, const void* idx) {
     side_by_side([&] {
       write_cache(L, p, slices, p.b->partials.ptr());
-      index(L, p, idx);
+      asked(L, p, idx).index(binary(), launch());
     });
   }
   const void* rope() const { return all_.b->rope(part_.rope); }
@@ -662,53 +642,34 @@ class Walk {
       a.ptr(tree_rows(p));
     };
   }
-  // The index's queries, the rows' raw keys into the tail and the key of each block they complete.
-  void index(const Q4Layer& L, const Rows& p, const void* idx) {
+  // The attention of `p`'s rows from the indexer's `idx` on: their lists in `list`, how close each last choice was in `diag`.
+  SparseRows asked(const Q4Layer& L, const Rows& p, const void* idx, void* list = nullptr, void* diag = nullptr, void* out = nullptr) const {
     const Cache c = cache(p);
-    const mqb::blocks::SparseRoom to = room_of(p);
-    sparse(p, to.stride).prep(binary(), launch(), words(p), idx, L.qsa_small.ptr(), rope(), {c.keys, c.tail}, to, behind_sparse(p));
-  }
-  void select(const Rows& p, void* list, void* diag) {
-    const mqb::blocks::SparseRoom r = room_of(p, list, diag);
-    const mqb::blocks::SparseAttention s = sparse(p, r.stride);
-    s.score(binary(), launch(), words(p), {cache(p).keys}, r, behind_sparse(p));
-    s.choose(binary(), launch(), words(p), r, behind_sparse(p));
-  }
-  // The attention over each row's list, in slices and their fold with the gate.
-  void attend(const Rows& p, const void* list) {
-    sparse(p, 0).attend(binary(), launch(), words(p), p.b->attn_q.ptr(), p.b->attn_gate.ptr(), cache(p).rows, list,
-                        p.b->attn_part.ptr(), p.b->attn_out.ptr(), behind_sparse(p));
+    const mqb::blocks::SparseRoom room = room_of(p, list, diag);
+    return {.launches = sparse(p, room.stride), .words = words(p), .rows = idx, .weights = L.qsa_small.ptr(), .rope = rope(),
+            .keys = {c.keys, c.tail}, .room = room, .cache = c.rows, .q = p.b->attn_q.ptr(), .gate = p.b->attn_gate.ptr(),
+            .parts = p.b->attn_part.ptr(), .out = out, .more = behind_sparse(p)};
   }
 
   // --- the experts -------------------------------------------------------------------------------------------------
   // A layer's experts over its rows, each row's routed ones and the shared one. The drafting layer's, whose shared expert
   // is bf16, are built for up to 4 rows: a draft over more requests takes them in parts, of its requests' rows alone.
   void experts(const Q4Layer& L, void* route) {
-    product(weight(L.router, Q4LinearId::Router), all_.b->x.ptr(), all_.b->logits_r);
+    if (head_ || part_.experts.here(layer_)) product(weight(L.router, Q4LinearId::Router), all_.b->x.ptr(), all_.b->logits_r);
     const uint32_t rows = draft_ && !runs_.empty() ? several_.n : M_, most = draft_ ? kVerifyRows : M_;
     for (uint32_t r = 0; r < rows; r += most) experts(L, route, r, std::min(most, rows - r));
   }
   // ... over the `M` rows from row `r0` on.
   void experts(const Q4Layer& L, void* routes, uint32_t r0, uint32_t M) {
-    using mqb::blocks::ExpertRows;
     Qwen4ExpBuffers& b = *all_.b;
     const size_t x_row = size_t(r0) * d_.hidden * 2;
     void* const route = static_cast<uint8_t*>(routes) + size_t(r0) * kRouteWords * 4;
-    mqb::blocks::ExpertStep s;
-    s.widths = expert_widths(heads(), half());
-    s.weights = {.up = L.gate_up.ptr(), .down = L.down.ptr(), .shared_up = L.shared.ptr(),
-                 .shared_down = at(L.shared, L.shared_down_offset), .table = L.expert_row,
-                 .format = &expert_format(d_, head_ ? kQ4MtpLayer : layer_), .shared_format = head_ ? &bf16_expert() : nullptr};
-    // Each distinct expert once for every row that chose it, from a plan at more rows or several requests'; one row too
-    // where the lists' product sums as the rows' does. Not the drafting layer's, whose shared expert is bf16.
-    const bool planned = !draft_ && (all_.wide || !runs_.empty());
-    const bool once = !head_ && (M > 1 || kernels::experts::moe_union_one_row(sh_));
-    s.rows = {.rows = M, .order = planned ? ExpertRows::Order::Planned : once ? ExpertRows::Order::Once : ExpertRows::Order::Each,
-              .several = !runs_.empty(), .table = L.expert_row != nullptr};
-    // the CPU computes experts of an int4 layer that lie in host memory, for the lists that are built for it
-    s.rows.cpu = host_ && !head_ && s.weights.format->on_cpu(s.widths) && s.rows.table && (M == 1 || once) &&
-                 host_->has(card_.rank(), M, layer_);
-    if (s.rows.cpu) s.cpu = host_->channel(card_.rank(), M, layer_);
+    const mqb::experts::Routed& experts = part_.experts;
+    mqb::blocks::ExpertStep s =
+        experts.step(head_ ? experts.drafting() : layer_, M, !runs_.empty(), host_, experts_,
+                     split_ && card_.crossings().rotation ? &card_.landing(card_.crossings().rotation_at()) : nullptr);
+    s.logits = at(b.logits_r, size_t(r0) * L.router.N * 4);
+    const bool planned = s.rows.order == mqb::blocks::ExpertRows::Order::Planned;
     // A plan goes into the best ids' scratch and the parts into the logits' room.
     s.room = {.route = route, .plan = b.argmax_part.ptr(), .inner = b.moe_h.ptr(),
               .parts = planned ? b.logits.ptr() : half() ? card_.landing(1).own : nullptr,
@@ -716,28 +677,13 @@ class Walk {
     s.in = at(b.x, x_row);
     s.out = at(b.y, x_row);
     s.cut = static_cast<uint8_t*>(words(all_)) + offsetof(Control, cut_rows);
-    mqb::blocks::ExpertMail sums, inner;
-    if (half()) {
-      sums = mail(*experts_, tp::Wait::Pair);
-      s.sums = &sums;
-      if (card_.crossings().rotation) {
-        inner = mail(card_.landing(card_.crossings().rotation_at()), tp::Wait::Rotation);
-        s.inner = &inner;
-      }
-    }
     mqb::blocks::ListRecorder into(list_, card_.kernels());
-    mqb::blocks::ExpertLayer::step(
-        s, {.bind = {kernels::experts::route_variant(M, sh_, s.rows.cpu), "experts_step_table_route", kernels::experts::route_lanes(sh_), 1, M},
-            .logits = at(b.logits_r, size_t(r0) * L.router.N * 4)},
-        into, [&](const Binding& last, const ArgList& first) {
-          if (planned) return hold([this, last, first, half = half()](const void* norm) { sum(last, first, half, norm); });
-          if (half()) return sum(last, first, true, nullptr);
-          go(last, first);
-        });
+    mqb::blocks::ExpertLayer::step(s, into, [&](const Binding& last, const ArgList& first) {
+      if (planned) return hold([this, last, first, half = half()](const void* norm) { sum(last, first, half, norm); });
+      if (half()) return sum(last, first, true, nullptr);
+      go(last, first);
+    });
     pending_ = HcSrc::Y;
-  }
-  mqb::blocks::ExpertMail mail(const Landing& box, tp::Wait wait) const {
-    return {box.out[0], box.in[0], experts_->state, tp::spin_rounds(wait, experts_->limit), card_.rank()};
   }
   // The parts' sums a row, on two cards both cards' parts, card 0's first, rounded once; with `norm` the next combine
   // folded in.
@@ -752,10 +698,10 @@ class Walk {
   }
   // --- the head ----------------------------------------------------------------------------------------------------
   void logits(void* to) {
-    integer(mqb::blocks::matrix(part_.lm_head), split_).record(binary(), launch(), M_, all_.b->x.ptr(), to);
+    product_of(mqb::blocks::matrix(part_.lm_head), split_).record(binary(), launch(), all_.b->x.ptr(), to);
   }
   mqb::blocks::BestId best_id(uint32_t rows, uint32_t last) const {
-    return mqb::blocks::BestId::of(rows, last, c_.vocab, c_.vocab_used, split_, card_.rank());
+    return mqb::blocks::BestId::of(rows, last, c_.vocab, c_.vocab_used, card_.cards(), card_.rank());
   }
   // The rows' best ids into each request's words. Those of several take the second stage of 8 rows, whose ids lie where a
   // request's own lists leave them.
@@ -807,14 +753,13 @@ class Walk {
     a.ptr(words(all_)).ptr(hidden).ptr(table()).ptr(at(fc, o.norm_embedding)).ptr(at(fc, o.norm_hidden)).ptr(xe).ptr(xh);
     if (deep) a.ptr(static_cast<uint8_t*>(words(all_)) + offsetof(Control, deep_cur));
     go({v, "drafter_mtp_fuse_norm", kernels::drafter::kMtpWg, 1 + d_.hc, M_}, a);
-    bf16(at(fc, o.fc_embedding), d_.hidden, d_.hidden, xe, fe, M_);
+    bf16(at(fc, o.fc_embedding), d_.hidden, d_.hidden, xe, fe);
     // the streams of one request's few rows a row a launch, more rows in one launch of row groups: the same bits
-    const Matrix streams{.form = Matrix::Form::Bf16, .K = d_.hidden, .N = d_.hidden, .data = at(fc, o.fc_hidden)};
-    const bool grouped = M_ >= kDfRows;
-    for (uint32_t r = 0; r < M_; r += grouped ? M_ : 1)
-      bf16_rows(streams, d_.hc, grouped)
-          .record(binary(), launch(), (grouped ? M_ : 1) * d_.hc, static_cast<uint8_t*>(xh) + size_t(r) * d_.hc_n() * 2,
-                  static_cast<uint8_t*>(fh) + size_t(r) * d_.hc_n() * 4);
+    StepProduct streams = product_of({.form = Matrix::Form::Bf16, .K = d_.hidden, .N = d_.hidden, .data = at(fc, o.fc_hidden)});
+    const uint32_t each = M_ >= kDfRows ? M_ : 1;
+    streams.list.rows = each * d_.hc;
+    for (uint32_t r = 0; r < M_; r += each)
+      streams.record(binary(), launch(), static_cast<uint8_t*>(xh) + size_t(r) * d_.hc_n() * 2, static_cast<uint8_t*>(fh) + size_t(r) * d_.hc_n() * 4);
     go({v, "drafter_mtp_fuse", kernels::drafter::kMtpWg, d_.hc_n() / kernels::drafter::kMtpWg, M_}, words(all_), fe, fh, b.H.ptr());
     pending_ = HcSrc::None;
   }
@@ -842,7 +787,7 @@ class Walk {
     } else {   // no build writes all requests' rows in one launch: each one's own beside the others'
       side_by_side([&] {
         each_request([&](const Rows& p) { write_cache(L, p, slices, at(b.partials, p.r0 * size_t(L.qsa_qkvg.N) * 4)); });
-        index(L, several_, b.idx_f32.ptr());
+        asked(L, several_, b.idx_f32.ptr()).index(binary(), launch());
       });
     }
     head_ = false;
@@ -916,12 +861,13 @@ uint32_t record_step(Card& card, const ListKey& key, uint32_t reach, l0::CmdList
 }
 
 void record_draft(Card& card, const mqb::speculation::StepList& list, DraftHalf half, l0::CmdList& into) {
-  if (list.rows == 1) return Walk(card, into, of_request(card.request(list.requests[0]), 1), kVerifyRows).draft(list.step, half);
   std::vector<Rows> runs;
   for (const mqb::speculation::Request r : list.requests) runs.push_back(of_request(card.request(r), 1, uint32_t(runs.size())));
-  Walk(card, into, {.b = &card.stage(kWideRows), .build = list.rows, .n = uint32_t(runs.size())}, kVerifyRows)
-      .requests(std::move(runs))
-      .draft(list.step, half);
+  const Rows all = runs.size() == 1 ? runs[0]
+                                    : Rows{.b = &card.buffers(list.requests[0], runs.size(), kWideRows), .build = list.rows, .n = uint32_t(runs.size())};
+  Walk w(card, into, all, kVerifyRows);
+  if (runs.size() > 1) w.requests(std::move(runs));   // through a table of them, in the binaries that read it
+  w.draft(list.step, half);
 }
 
 }  // namespace model::qwen4

@@ -7,8 +7,6 @@
 
 #include "model/mistral5/record.h"
 #include "model/mistral5/taps.h"
-#include "mqb/blocks/expert_layer.h"
-#include "mqb/experts/addresses.h"
 #include "mqb/speculation/chat_pieces.h"
 
 namespace model::mistral5 {
@@ -23,7 +21,7 @@ static std::string top_binary(uint32_t vocab) {
 
 Card::Card(l0::Context& ctx, std::shared_ptr<Common> common, const CardSeat& seat)
     : common_(std::move(common)), events_(seat.events.begin(), seat.events.end()),
-      table_(mqb::blocks::row_lists(common_->model.dims.requests, common_->model.dims.trees, common_->model.dims.step_rows)),
+      table_(common_->model.lists),
       c_(ctx, common_->model.of(seat.rank), model::most_rows(table_)),
       pages_host_(ctx, l0::MemKind::Host, size_t(c_.s.requests) * c_.s.table_pages() * kU32),
       words_(ctx, at(c_.step.words), sizeof(mqb::blocks::StepWords)), keep_(ctx, at(c_.step.keep), sizeof(KeepRows)),
@@ -39,7 +37,8 @@ Card::Card(l0::Context& ctx, std::shared_ptr<Common> common, const CardSeat& sea
   }
   if (c_.step.behind) behind_.emplace(ctx, at(c_.step.behind), sizeof(mqb::blocks::BehindWords));
 
-  to_load_.emplace(table_of(c_.w, s.d, s.draft, common_->settled.tier.at(s.at.rank), {s.at.rank, s.at.cards}, common_->model.checkpoint));
+  to_load_.emplace(table_of(c_.w, s.d, s.draft, mqb::experts::residence(s.routed, s.at.rank, s.at.cards, common_->settled.tier.at(s.at.rank).vram),
+                             {s.at.rank, s.at.cards}, common_->model.checkpoint));
   weight_bytes_ = to_load_->bytes(mqb::loader::Place::Card);
   make_pool();
   std::memset(pages_host_.ptr(), 0, pages_host_.size());
@@ -59,55 +58,26 @@ Card::~Card() = default;
 void Card::make_pool() {
   const Dims& s = c_.s;
   const Settled& to = common_->settled;
-  pool_.emplace(c_.ctx, common_->model.pool_pages, to.pool.segment, to.pool.borrow, s.tap_kept);
-  const auto tensors = [&](const TokenAttention& a, bool here) {
-    PoolRows& r = c_.pool.emplace_back();
-    const auto make = [&](std::unique_ptr<l0::Mem>& m, size_t row) {
-      if (here && row) m = pool_->tensor(row);
-    };
-    make(r.kv, a.kv_row());
-    make(r.kv_scales, a.scales_row());
-    make(r.keys, s.d.index.dim);
-    make(r.key_scales, 1);
-  };
-  for (const Block& b : s.d.blocks)
-    if (b.mixer == Mixer::Sparse) tensors(Dims::kLayer, s.sparse_here(b));
-  if (s.draft) tensors(Dims::kDraftLayer, s.draft_here());
-  pool_->start(c_.paged(), c_.now);
+  const std::vector<mqb::mnemosyne::PoolLayers> layers = s.pool_layers();
+  pool_.emplace(c_.ctx, common_->model.pool_pages, to.pool.segment, to.pool.borrow, layers, c_.now, s.tap_kept);
+  for (uint32_t g = 0; g < layers.size(); ++g) c_.pool.push_back(TokenAttention::cache(pool_->layer(g, 0)));
   c_.pages = std::make_unique<l0::Mem>(c_.ctx, l0::MemKind::Device, pages_host_.size());
   c_.now.fill(c_.pages->ptr(), 0u, c_.pages->size());
 }
 
 void Card::loaded(const void* embed) {
   const Dims& s = c_.s;
-  const uint32_t E = s.d.experts.count;
   to_load_.reset();
   c_.embed = embed;
-
-  // where every expert lies, for the lists: layer after layer, then the drafting layer's, which are all on the card
-  const mqb::experts::Tier& tier = common_->settled.tier[s.at.rank];
-  std::vector<uint64_t> rows;
-  const auto blocks = [&](const BlockWeights& w, const mqb::blocks::ExpertWidths& widths) {
-    const auto b = mqb::blocks::LatentExperts().bytes(widths);
-    return mqb::experts::Blocks{.gate_up = w.expert_up.ptr(), .down = w.expert_down.ptr(), .host = w.expert_host.ptr(),
-                                .gate_up_bytes = b.up, .down_bytes = b.down};
+  std::vector<mqb::experts::Routed::Slots> layers;
+  const auto add = [&](const BlockWeights& w) {
+    layers.push_back({.up = w.expert_up.ptr(), .down = w.expert_down.ptr(), .host = w.expert_host.ptr(), .bias = w.bias.ptr()});
   };
-  for (const Block& b : s.d.blocks)
-    if (b.feed == Feed::Experts)
-      mqb::experts::add_layer(part_, rows, tier, b.feed_at, blocks(c_.w.blocks[&b - s.d.blocks.data()], s.experts()));
-  mqb::experts::Part drafts;
-  if (c_.w.draft) mqb::experts::add_layer(drafts, rows, mqb::experts::whole(1, E), 0, blocks(c_.w.draft->block, s.draft_experts()));
-  expert_table_ = std::make_unique<l0::Mem>(c_.ctx, l0::MemKind::Device, rows.size() * 8);
-  c_.now.copy(expert_table_->ptr(), rows.data(), rows.size() * 8);
-  const auto row = [&](uint32_t layer) { return expert_table_->as<uint64_t>() + size_t(layer) * 2 * E; };
-  for (const Block& b : s.d.blocks)
-    if (b.feed == Feed::Experts) c_.w.blocks[&b - s.d.blocks.data()].expert_row = row(b.feed_at);
-  if (c_.w.draft) c_.w.draft->block.expert_row = row(s.d.expert_blocks());
-
-  part_.shape = {.experts = E, .per_row = s.d.experts.top, .hidden = s.d.experts.hidden, .inter = s.experts().inter,
-                 .route_words = mqb::blocks::ExpertStep::kRouteWords, .slots = s.d.experts.top};
-  part_.table = expert_table_->ptr();
-  experts_ = std::make_unique<mqb::experts::Experts>(c_.ctx, part_, *kMistral5.experts, [this](const std::vector<uint64_t>& now) {
+  for (uint32_t b = 0; b < s.d.blocks.size(); ++b)
+    if (s.d.blocks[b].feed == Feed::Experts) add(c_.w.blocks[b]);
+  if (c_.w.draft) add(c_.w.draft->block);
+  c_.experts.placed(c_.ctx, common_->settled.tier[s.at.rank], layers);
+  experts_ = c_.experts.loans(c_.ctx, [this](const std::vector<uint64_t>& now) {
     if (common_->host) common_->host->set_rows(c_.s.at.rank, now);
   });
 }
@@ -150,20 +120,14 @@ uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
   const ListRow& l = table_.at(key.list);
   const Dims& s = c_.s;
   const mqb::blocks::StepWords w = mqb::blocks::step_words(l, runs, s.table_pages(), s.requests, s.max_len);
-  for (const StepRun& r : runs) {
-    if (r.pos + r.ids.size() > uint64_t(r.pages.size()) * kKvPage)
-      throw std::out_of_range("mistral5: a step of request " + std::to_string(r.request) + " past its pages");
-    if (std::ranges::any_of(r.ids, [&](uint32_t id) { return id >= s.d.vocab; }))
-      throw std::invalid_argument("mistral5: a step reads an id outside the vocabulary");
-  }
   *words_.host.as<mqb::blocks::StepWords>() = w;
   if (behind_) *behind_->host.as<mqb::blocks::BehindWords>() = mqb::blocks::behind_words(w, l.rows, s.requests);
   ++steps_;
   for (uint32_t i = 0; i < runs.size(); ++i) stepped_[runs[i].request] = {.step = steps_, .list = key.list, .at = i};
-  if (l.variants < 2) return 0;
-  if (s.at.rank == 0) common_->host->before_step(l.rows);   // there is one for the copy: the first card's call
-  return common_->host->on(l.rows) ? 1 : 0;
+  return 0;
 }
+
+mqb::experts::Host* Card::host_side(const ListKey& key) { return table_.at(key.list).variants > 1 ? common_->host.get() : nullptr; }
 
 StepRows Card::step_rows(const ListKey& key, uint32_t) {
   const ListRow& l = table_.at(key.list);
@@ -175,12 +139,8 @@ StepRows Card::step_rows(const ListKey& key, uint32_t) {
   }
   if (l.role == ListRole::Keep) return {};
   auto* const ids = best_.host.as<uint32_t>();
-  return {.rows = l.rows, .ids = ids, .values = s.at.cards > 1 ? ids + l.rows : nullptr, .logits = at(c_.step.logits),
+  return {.rows = l.rows, .ids = ids, .values = ids + l.rows, .logits = at(c_.step.logits),
           .logits_row = size_t(s.vocab()) * kF32, .logits_first = first};
-}
-
-void Card::stepped(const ListKey&, bool ended) {
-  if (!ended && c_.s.at.rank == 0 && common_->host) common_->host->reset();
 }
 
 // --- keeping rows ----------------------------------------------------------------------------------------------------
@@ -257,13 +217,13 @@ mqb::speculation::Taps& Card::taps() {
 
 FamilyCard::Memory Card::memory() const {
   Memory m;
-  m.weights = weight_bytes_ + (expert_table_ ? expert_table_->size() : 0) + (experts_ ? experts_->bytes() : 0);
+  m.weights = weight_bytes_ + c_.experts.bytes() + (experts_ ? experts_->bytes() : 0);
   m.kv = pool_->bytes() + c_.pages->size();
   m.state = gs::bytes(state_sizes(c_.s, c_.rows)) + gs::bytes(StepSizes::of(c_.s, c_.rows));
   if (c_.s.draft) m.state += DraftHead::bytes(c_.s);
   m.scratch = Prompt::bytes(c_.s) + c_.taps.bytes();
-  m.host = common_->settled.tier[c_.s.at.rank].host_bytes([&](uint32_t) { return mqb::blocks::LatentExperts().bytes(c_.s.experts()).both(); });
-  if (c_.s.at.rank == 0) m.later = state_images(state_bytes()).most();   // one memory for the cards
+  m.host = mqb::experts::host_bytes(c_.s.routed, c_.s.at.rank, c_.s.at.cards, common_->settled.tier[c_.s.at.rank]);
+  if (c_.s.at.rank == 0) m.later = state_images(state_bytes(), Prompt::room_of(c_.s).images).most();   // one memory for the cards
   return m;
 }
 

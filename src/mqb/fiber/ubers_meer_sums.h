@@ -98,6 +98,14 @@ class UbersMeerSums {
     launch(k, r.count * s_.width / s_.bf16.lanes, 1u);
   }
 
+  // The rows `r` of a part that no card sends or makes, as zeros in the form it would have. `fill(at, word, bytes)`.
+  template <class Fill>
+  void none(Fill&& fill, void* part, Rows r) const {
+    if (r.count == 0) return;
+    fill(values(part, r.first), 0u, size_t(r.count) * s_.width * (int8() ? 1 : 2));
+    if (int8()) fill(scales(part, r.first), 0u, size_t(r.count) * (s_.width / UbersMeerFiber::kI8Group) * 4);
+  }
+
   // The rows `r` of every card's part added into `sum`. `parts`: each card's in rank order, this card's own and its
   // landings of the others'.
   template <class Kernel, class Launch>

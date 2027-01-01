@@ -4,7 +4,7 @@
 the card's vision tower (src/model/mistral5/tower.cc, tests/model/mistral5/mistral5_vision_test.cc) are held to.
 
     nemochonk_vision_ref.py --weights <snapshot dir> [--out DIR] [--cases rgb_77x45,small,wide,tall,screen,largest]
-                            [--image FILE ...]
+                            [--image FILE ...] [--digits CODE,...] [--sum32]
 
 Needs torch, numpy, safetensors, pillow, opencv-python-headless and mistral-common at the commit
 nemochonk_image_fixtures.py names; no card. `--weights` is a folder with the release's params.json and the
@@ -19,11 +19,13 @@ and two linears. Between those stands the tanh GELU params.json asks for (projec
 exact one, which differs by less than a bf16 step of the largest value.
 
 Two runs: fp32 (the bf16 weights widened), the reference; and bf16 as the served model runs it (every linear an fp32 sum rounded
-once), whose distance to fp32 is what a correct bf16 tower may differ by.
+once), whose distance to fp32 is what a correct bf16 tower may differ by. --sum32 adds a third to the printed distances, bf16
+with the running sum of the layers alone in fp32 (media.image.stream in a model's config.jsonc), and its image tokens in
+bf16 as out.sum32.
 
 The cases are a file of the tree (rgb_77x45, 6 image tokens: rounding stays small to the last stage) and synthetic
 pages, up to the most image tokens a picture has (largest, 3,025: the card's projector takes 2,048 at a time). --image
-adds files.
+adds files, --digits the codes tools/bench/vision_check.py draws (a code with a `p` behind it on a page of 1,920 x 1,080).
 
 Per case, under <OUT>/<case>/ ($B70_DATA/oracle-out/mistral5-vision by default), raw little-endian, bf16 as uint16:
 
@@ -41,6 +43,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != _HERE]   # tools/oracle/tokenize.py
 
 import argparse  # noqa: E402
+import importlib.util  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -78,15 +82,16 @@ class Weights:
 
 
 @torch.inference_mode()
-def tower(patches, h, w, weights, config, dtype, keep):
+def tower(patches, h, w, weights, config, dtype, keep, stream=None):
     """`patches`: [h * w][588] in raster order. The image tokens; keep(name, rows) for the stages. A step is computed in
-    fp32 (in fp64 for a `dtype` of fp64) and its result kept in `dtype`."""
+    fp32 (in fp64 for a `dtype` of fp64) and its result kept in `dtype`, the running sum of the layers in `stream`."""
+    stream = stream or dtype
     width, heads = config["hidden_size"], config["num_attention_heads"]
     head = width // heads
     full = torch.promote_types(dtype, torch.float32)
 
-    def linear(x, *names):
-        return (x.to(full) @ torch.cat([weights(n).flatten(1) for n in names]).T.to(full)).to(dtype)
+    def linear(x, *names, to=dtype):
+        return (x.to(full) @ torch.cat([weights(n).flatten(1) for n in names]).T.to(full)).to(to)
 
     def norm(x, name):
         x = x.to(full)
@@ -94,6 +99,7 @@ def tower(patches, h, w, weights, config, dtype, keep):
 
     x = norm(linear(patches.to(dtype), "vision_encoder.patch_conv"), "vision_encoder.ln_pre")
     keep("embed", x)
+    x = x.to(stream)
     inverse = 1.0 / config["rope_theta"] ** (torch.arange(0, head, 2).to(full) / head)
     rows, cols = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
     angle = torch.cat((torch.outer(rows.flatten(), inverse[::2]), torch.outer(cols.flatten(), inverse[1::2])), -1)
@@ -107,9 +113,10 @@ def tower(patches, h, w, weights, config, dtype, keep):
         y = norm(x, at + "attention_norm")
         q, k, v = (linear(y, at + f"attention.w{n}").view(-1, heads, head).transpose(0, 1) for n in "qkv")
         y = F.scaled_dot_product_attention(rotated(q)[None], rotated(k)[None], v[None])[0]
-        x = x + linear(y.transpose(0, 1).flatten(1), at + "attention.wo")
+        x = x + linear(y.transpose(0, 1).flatten(1), at + "attention.wo", to=stream)
         y = norm(x, at + "ffn_norm")
-        x = x + linear(F.silu(linear(y, at + "feed_forward.w1")) * linear(y, at + "feed_forward.w3"), at + "feed_forward.w2")
+        x = x + linear(F.silu(linear(y, at + "feed_forward.w1")) * linear(y, at + "feed_forward.w3"), at + "feed_forward.w2",
+                       to=stream)
         if layer == 0:
             keep("block0", x)
     keep("last", x)
@@ -131,6 +138,15 @@ def synthetic(width, height):
     for i in range(0, width, 160):
         draw.rectangle((i + 20, height // 3, i + 70, height // 3 + 30), outline=(200, 30, 30), fill=(i % 255, 120, 60))
     return im
+
+
+def digits(code):
+    """A code as vision_check.py draws it, on a page where a `p` stands behind it."""
+    spec = importlib.util.spec_from_file_location("vision_check", os.path.join(_HERE, "../bench/vision_check.py"))
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    draw = {"scale": 20, "size": (1920, 1080)} if code.endswith("p") else {}
+    return load(io.BytesIO(check.digits_image(code.rstrip("p"), **draw)[0]))
 
 
 def load(path):
@@ -162,6 +178,8 @@ def main():
     parser.add_argument("--out", default=os.path.join(os.environ.get("B70_DATA", "."), "oracle-out/mistral5-vision"))
     parser.add_argument("--cases", default=",".join(CASES))
     parser.add_argument("--image", action="append", default=[])
+    parser.add_argument("--digits", default="")
+    parser.add_argument("--sum32", action="store_true")
     args = parser.parse_args()
     config = json.loads((Path(args.weights) / "params.json").read_text())["vision_encoder"]
     weights = Weights(args.weights)
@@ -169,6 +187,7 @@ def main():
     pictures = {name: load(CASES[name]) if isinstance(CASES[name], str) else synthetic(*CASES[name])
                 for name in args.cases.split(",") if name}
     pictures.update({Path(path).stem: load(path) for path in args.image})
+    pictures.update({"digits_" + code: digits(code) for code in args.digits.split(",") if code})
     for name, picture in pictures.items():
         ids, _, patches, h, w = prepare(picture, config)
         # the engine's patches among the raster's
@@ -198,6 +217,13 @@ def main():
         print(f"{name}: {picture.width} x {picture.height}, {h} x {w} patches; bf16 to fp32, 1 - cosine of a row, "
               "mean / median / worst: " +
               ", ".join(f"{s} {distance(runs[1][s], runs[0][s])}" for s in runs[0]), flush=True)
+        if args.sum32:
+            stages = {}
+            stages["out"] = tower(patches, h, w, weights, config, torch.bfloat16, lambda n, x: stages.__setitem__(n, x[order]),
+                                  stream=torch.float32)
+            stages["out"].contiguous().view(torch.int16).numpy().tofile(out / "out.sum32")
+            print(f"{name}: the same with the running sum in fp32: " +
+                  ", ".join(f"{s} {distance(stages[s], runs[0][s])}" for s in runs[0]), flush=True)
 
 
 if __name__ == "__main__":

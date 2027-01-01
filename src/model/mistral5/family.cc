@@ -8,12 +8,11 @@
 
 #include "model/ask_check.h"
 #include "model/mistral5/card.h"
-#include "model/mistral5/cpu_expert.h"
 #include "model/mistral5/limits.h"
 #include "model/mistral5/media.h"
 #include "model/mistral5/taps.h"
 #include "mqb/experts/host_room.h"
-#include "mqb/loader/load.h"
+#include "mqb/loader/cards.h"
 #include "mqb/speculation/planned_taps.h"
 
 namespace model::mistral5 {
@@ -25,13 +24,6 @@ constexpr std::array kOptions{"host-experts"sv};
 
 constexpr Check kFits = fits(kMistral5, "src/model/mistral5/config.jsonc", kLimits);
 static_assert(kFits.ok, kFits.error);
-
-// The bytes a card's share may take: the least of the plan and what the start leaves it.
-std::vector<size_t> room_of(const Model& m, std::span<const size_t> spare) {
-  std::vector<size_t> bytes;
-  for (uint32_t r = 0; r < spare.size(); ++r) bytes.push_back(least(m, r).on_card() + spare[r]);
-  return bytes;
-}
 
 // A model of the architecture: its settings and its description.
 class Family final : public ModelFamily {
@@ -55,9 +47,9 @@ class Family final : public ModelFamily {
     for (const Block& b : d_.blocks) sublayers += b.feed == Feed::None ? 1 : 2;
     return c.model_type == "params" && c.hidden == d_.hidden && c.vocab == d_.vocab && c.layers == sublayers;
   }
-  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override {
-    return Crossings::ask(d_, model::most_rows(mqb::blocks::row_lists(ask.requests, ask.draft_trees, ask.step_rows)), ask.requests,
-                          mqb::speculation::wants_head(ask.drafter), cards);
+  CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const override {
+    return Crossings::ask(d_, model::most_rows(mqb::blocks::row_lists(mqb::andermatt::lists_ask(ask, kMistral5, cards))), ask.requests,
+                          mqb::speculation::wants_head(ask.drafter));
   }
   FamilyCard::Memory plan(const CheckpointFacts& c, const CopyAsk& ask, uint32_t rank, uint32_t cards) const override {
     check_ask(*this, ask, rank, cards);
@@ -76,7 +68,7 @@ class Family final : public ModelFamily {
   }
   AtWidth at_width(const CheckpointFacts& c, const CopyAsk& ask, std::span<const size_t> spare) const override {
     const Model m = model(c, ask, uint32_t(spare.size()));
-    return mistral5::at_width(m, room_of(m, spare), mqb::experts::host_available());
+    return mistral5::at_width(m, spare, mqb::experts::host_free(ask.host_free));
   }
   // The pool grows into the expert cache by whole segments, which begin behind a whole number of them.
   PoolGrowth pool_growth(const CopyAsk& ask, uint32_t cards) const override {
@@ -93,8 +85,7 @@ class Family final : public ModelFamily {
   std::vector<std::unique_ptr<FamilyCard>> cards(std::span<l0::Context* const> ctx, const CheckpointFacts& c, const CopyAsk& ask,
                                                  std::span<const CardSeat> seats) const override {
     check_ask(*this, ask, 0, uint32_t(ctx.size()));
-    std::vector<std::unique_ptr<Card>> made = shares(ctx, model(c, ask, uint32_t(ctx.size())), seats);
-    return {std::make_move_iterator(made.begin()), std::make_move_iterator(made.end())};
+    return mqb::loader::as_cards<FamilyCard>(shares(ctx, model(c, ask, uint32_t(ctx.size())), seats));
   }
 
  private:
@@ -115,30 +106,21 @@ std::vector<std::unique_ptr<Card>> shares(std::span<l0::Context* const> ctx, Mod
   std::vector<size_t> spare;
   for (const CardSeat& s : seats) spare.push_back(s.spare_bytes);
   auto common = std::make_shared<Common>();
-  common->settled = settle(m, room_of(m, spare), mqb::experts::host_available());
+  common->settled = settle(m, spare, mqb::experts::host_free(m.host_free));
   common->model = std::move(m);
   const Model& of = common->model;
 
-  std::vector<std::unique_ptr<Card>> made;
-  std::vector<mqb::loader::Table*> tables;
-  for (uint32_t r = 0; r < ctx.size(); ++r) {
-    made.push_back(std::make_unique<Card>(*ctx[r], common, seats[r]));
-    tables.push_back(&made.back()->to_load());
-  }
-  if (load) mqb::loader::load(tables, ctx, {.name = std::string(kMistral5.name), .cache = of.weights_cache});
-  else for (uint32_t r = 0; r < ctx.size(); ++r) mqb::loader::allocate(*tables[r], *ctx[r]);
+  auto made = mqb::loader::load_cards(ctx, {.name = std::string(kMistral5.name), .cache = of.weights_cache},
+                                      [&](uint32_t r) { return std::make_unique<Card>(*ctx[r], common, seats[r]); }, load);
   const void* const embed = made[0]->share().w.embed.ptr();
-  std::vector<const mqb::experts::Part*> parts;
+  std::vector<const mqb::experts::Routed*> experts;
   for (const auto& c : made) {
     c->loaded(embed);
-    parts.push_back(&c->experts());
+    experts.push_back(&c->share().experts);
   }
-
-  using mqb::experts::HostMode;
-  const mqb::blocks::ExpertWidths w = of.dims.experts();
-  if (load && of.host_experts != HostMode::Gpu && w.hidden == kLatent && w.inter == kExpertInner &&
-      std::ranges::any_of(parts, &mqb::experts::Part::in_host)) {
-    common->host = std::make_unique<mqb::experts::Host>(std::vector<l0::Context*>(ctx.begin(), ctx.end()), parts, cpu_expert(), of.host_experts);
+  // one for the copy, whose lists take the rows of any requests; without weights the CPU has nothing to compute
+  if (auto host = mqb::experts::hosts(ctx, experts, load ? of.host_experts : mqb::experts::HostMode::Gpu, 1); !host.empty()) {
+    common->host = std::move(host[0]);
     for (const auto& c : made) c->with_host();
   }
   return made;

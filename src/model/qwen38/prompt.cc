@@ -14,6 +14,7 @@
 #include "model/settings.h"
 #include "mqb/prefill/gdn.h"
 #include "mqb/prefill/prefill_chunks.h"
+#include "mqb/serve/second_forms.h"
 
 namespace model::q38 {
 
@@ -38,7 +39,7 @@ Prompt::Prompt(Share& share)
       kc_(share.ctx),
       s_(share.ctx, share.kept.max_len, *d_.card, d_.chunk_rows, d_.max_len),
       sums_int8_(d_.cards > 1 &&
-                 Fiber::sums_int8(kQwen38.prompt.exchange, d_.cards, d_.pass == mqb::prefill::Pass::L0Int8)),
+                 Fiber::sums_int8(kQwen38.prompt.exchange, d_.cards, d_.forms().int8_pass())),
       sums_({.cards = d_.cards, .width = d_.whole->hidden, .rows = d_.chunk_rows,
              .form = sums_int8_ ? Fiber::Form::Int8 : Fiber::Form::Bf16, .to = mqb::fiber::UbersMeerSums::Type::F32}),
       named_{d_.whole->hidden, d_.chunk_rows, 2 * d_.whole->layers, sums_int8_},
@@ -82,7 +83,6 @@ Prompt::Prompt(Share& share)
   for (const RequestAt& r : share.requests)
     slots_.push_back({.gdn_state = r.gdn, .conv_ring = r.ring, .pages = d_.pages == Pages::InOrder ? nullptr : r.pages,
                       .positions = d_.table_pages() * mqb::mnemosyne::kKvPage});
-  s_.int8_every_chunk = d_.prompt_alike;
   if (d_.kv == mqb::mnemosyne::KvCache::Int8) s_.kv8_raw_buffer();
   s_.pf_split_buffer();
   s_.slab_buffer();
@@ -98,7 +98,7 @@ void Prompt::bind(l0::CmdList& list) {
 void Prompt::rewrite_weights() {
   mqb::prefill::Context now(share_.ctx);
   const Weights& m = share_.weights;
-  const bool i8 = d_.pass == mqb::prefill::Pass::L0Int8;
+  const mqb::blocks::PromptForms forms = d_.forms();
   std::vector<std::pair<mqb::blocks::LinearId, mqb::blocks::Matrix>> int4;   // the layers' in turn
   for (const mqb::blocks::LayerDesc& l : d_.card->layer_descs())
     for (const mqb::blocks::LinearId id : l.kind == mqb::blocks::LayerKind::GDN
@@ -107,21 +107,21 @@ void Prompt::rewrite_weights() {
       int4.emplace_back(id, m.linear(l.index, id));
   make_route_slabs(now, kc_, s_, m, 0, d_.whole->layers);
   kc_.silu_table(now);
-  if (i8) {
-    int8_ = std::make_unique<mqb::prefill::Int8State>(share_.ctx, model::q38::prefill_int8_max_k(*d_.card), d_.chunk_rows, true);
-    for (const auto& [id, w] : int4) int8_->scales(now, kc_, w);
-  }
-  size_t left = share_.spare;
+  std::vector<mqb::blocks::Matrix> weights;
+  for (const auto& [id, w] : int4) weights.push_back(w);
+  int8_ = mqb::prefill::int8_state(share_.ctx, now, kc_, forms, ProductKind::Linears, weights, d_.chunk_rows, true);
+  products_.emplace(mqb::prefill::Int4Products::Card{
+      .forms = forms, .int8 = int8_.get(), .rows = s_.chunk_cap(), .slab = [this](size_t) { return s_.slab_buffer().ptr(); }});
+  std::vector<const mqb::blocks::Matrix*> of;
+  mqb::serve::SecondForms copies{.in_turn = true};
   for (const auto& [id, w] : int4) {
-    if (!i8 && (id == mqb::blocks::LinearId::GateUp || id == mqb::blocks::LinearId::Down)) continue;
-    const size_t bytes = i8 ? mqb::prefill::Int8State::resident_bytes(w.K, w.N) : size_t(w.K) * w.N * 2;
-    if (bytes > left) break;
-    left -= bytes;
-    if (i8)
-      int8_->make_resident(now, kc_, w);
-    else
-      make_resident_l0(now, kc_, s_, w);
+    if (!forms.int8(ProductKind::Linears) && (id == mqb::blocks::LinearId::GateUp || id == mqb::blocks::LinearId::Down)) continue;
+    of.push_back(&w);
+    copies.bytes.push_back(products_->slabs_bytes(ProductKind::Linears, w));
   }
+  const std::vector<mqb::serve::Place> held = mqb::serve::places(copies, share_.spare);
+  for (size_t i = 0; i < of.size(); ++i)
+    if (held[i].in == mqb::serve::Place::In::Own) products_->keep(share_.ctx, now, kc_, ProductKind::Linears, *of[i]);
   now.wait();
 }
 
@@ -133,7 +133,7 @@ size_t Prompt::bytes_of(const Shape& d) {
   const model::q38::PrefillScratchSizes one = model::q38::PrefillScratchDims::sizes(d.max_len, c, d.chunk_rows);
   size_t n = s.eager() + s.slab + one.pf_split + (d.kv == mqb::mnemosyne::KvCache::Int8 ? one.kv8_raw : 0) +
              model::q38::route_slab_bytes(c, 0, c.layers) + (size_t(d.requests) + 1) * d.hidden_row();
-  if (d.pass == mqb::prefill::Pass::L0Int8) {
+  if (d.forms().int8(ProductKind::Linears)) {
     const uint32_t k = model::q38::prefill_int8_max_k(c);
     n += mqb::prefill::int8_scratch_sizes(k, d.chunk_rows).total() + model::q38::int8_scale_bytes(c) +
          mqb::prefill::int8_f32_rows_bytes(k, d.chunk_rows);
@@ -146,8 +146,9 @@ size_t Prompt::bytes_of(const Shape& d) {
 }
 
 size_t Prompt::bytes() const {
-  size_t n = s_.bytes() + s_.lazy_bytes() + s_.resident_bytes() + last_rows_.size();
-  if (int8_) n += int8_->bytes() + int8_->resident_bytes();
+  size_t n = s_.bytes() + s_.lazy_bytes() + last_rows_.size();
+  if (products_) n += products_->kept_bytes();
+  if (int8_) n += int8_->bytes();
   const auto add = [&](const std::unique_ptr<l0::Mem>& m) { n += m ? m->size() : 0; };
   for (const Lane& l : lanes_)
     for (const auto* m : {&l.resid, &l.own, &l.own_b, &l.land}) add(*m);
@@ -156,11 +157,8 @@ size_t Prompt::bytes() const {
 }
 
 mqb::prefill::Room Prompt::room_of(const Shape& d) {
-  // an image for the point before each prompt's end, and two for those further back: the end of a system prompt and a
-  // block's end. No more points than a chunk has parts beside the most runs.
-  constexpr uint32_t kMost = kMaxPassParts - mqb::mnemosyne::kMaxPassRuns;
-  const uint32_t requests = std::min(d.requests, mqb::mnemosyne::kMaxPassRuns);
-  return {.rows = d.chunk_rows, .requests = requests, .image = true, .images = std::min(requests + 2, kMost)};
+  return mqb::prefill::room_for(mqb::prefill::cut_of(kQwen38, d.cards, d.pass, d.prompt_alike), d.chunk_rows,
+                                std::min(d.requests, mqb::mnemosyne::kMaxPassRuns));
 }
 
 mqb::speculation::TappedPrompts::Facts Prompt::taps_of(const Shape& d) {
@@ -169,7 +167,6 @@ mqb::speculation::TappedPrompts::Facts Prompt::taps_of(const Shape& d) {
 }
 
 Prompt::Crossings Prompt::crossings() const {
-  if (d_.cards == 1) return {};
   return {named_.units, q38::tp_cross::kGroups};
 }
 
@@ -268,7 +265,7 @@ Prompt::Staged Prompt::staged(const mqb::prefill::Chunk& chunk, const mqb::prefi
 // ---- the card's part -------------------------------------------------------------------------------------------------
 
 std::vector<mqb::prefill::Unit> Prompt::units(const mqb::prefill::Chunk& chunk) const {
-  if (d_.cards == 1) return {mqb::prefill::Unit{}};
+  if (d_.cards == 1) return {mqb::prefill::Unit{}};   // whole_chunk's launches take the next norm in
   using mqb::blocks::LinearId;
   std::vector<HalfSize> sizes;
   for (const mqb::blocks::LayerDesc& l : d_.card->layer_descs()) {
@@ -302,13 +299,13 @@ bool Prompt::unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) {
 void Prompt::whole_chunk(const mqb::prefill::Chunk& chunk) {
   model::q38::PersistentBuffers& kept = share_.kept;
   step_pass(*cx_, kc_, s_, share_.weights, kept.max_len, chunk, pass_of(chunk).runs, kept.gdn_state, kept.conv_ring,
-                kept.kv_k, kept.kv_v, kept.kv_lay, d_.pass, int8_.get());
+                kept.kv_k, kept.kv_v, kept.kv_lay, *products_);
   norm_parts(chunk);
   if (d_.step_head) head_kv(chunk);
 }
 
 TpHalves Prompt::halves(const Lane& l, uint32_t unit) const {
-  uint8_t* const landed = l.land->as<uint8_t>() + (unit & 1u) * size_t(d_.chunk_rows) * d_.hidden_row();
+  uint8_t* const landed = l.land->as<uint8_t>() + Fiber::landing_of(unit) * size_t(d_.chunk_rows) * d_.hidden_row();
   TpHalves h;
   for (uint32_t r = 0; r < d_.cards; ++r) {
     void* const part = r != d_.rank ? landed : sums_int8_ ? l.own->ptr() : l.own_b->ptr();
@@ -365,13 +362,13 @@ void Prompt::shared_step(const mqb::prefill::Chunk& chunk, const ChunkUnit& step
         if (t.tap0 < t.rows) read.append_range(rows.rows_to_all({t.row0 + t.tap0, t.rows - t.tap0}));
     if (last && p.last == Pass::Last::Every) read = rows.plan(Fiber::Kind::Finished);
     if (last && p.last == Pass::Last::HeadRow) read = rows.rows_to_all({C - 1, 1});
-    const TpNormed n = tp_normed(*d_.card, u, C, d_.pass, s_.int8_every_chunk);
+    const TpNormed n = tp_normed(*d_.card, u, C, products_->forms());
     const Fiber::Crossing normed = named_.normed(u, rows, n.bf16, n.int8), residual = named_.residual(u, std::move(read));
     if (folds) {
       at.arrive(halves_cross(chunk, u - 1));
       io.halves = halves(l, u - 1);
       const Fiber::Rows own = rows.own(d_.rank);
-      step_tp_glue(*cx_, kc_, s_, share_.weights, C, u, own.first, own.count, io, d_.pass, int8_.get());
+      step_tp_glue(*cx_, kc_, s_, share_.weights, C, u, own.first, own.count, io, *products_);
       at.send(normed);
       at.send(residual);
       return;
@@ -385,7 +382,7 @@ void Prompt::shared_step(const mqb::prefill::Chunk& chunk, const ChunkUnit& step
 
   model::q38::PersistentBuffers& kept = share_.kept;
   step_tp_unit(*cx_, kc_, s_, share_.weights, kept.max_len, p.runs, u, kept.gdn_state, kept.conv_ring, kept.kv_k,
-                   kept.kv_v, kept.kv_lay, io, d_.pass, int8_.get(), part);
+                   kept.kv_v, kept.kv_lay, io, *products_, part);
   if (tapped && part != TpPart::Rest) copy_taps(chunk, u / 2);
   if (part == TpPart::First || (last && p.last == Pass::Last::None)) return;
   const bool head_row = last && p.last == Pass::Last::HeadRow;
@@ -394,15 +391,10 @@ void Prompt::shared_step(const mqb::prefill::Chunk& chunk, const ChunkUnit& step
 }
 
 void Prompt::copy_taps(const mqb::prefill::Chunk& chunk, uint32_t layer) {
-  const Pass& p = pass_of(chunk);
   const size_t row = d_.hidden_row();
-  for (size_t j = 0; j < chunk.parts.size(); ++j) {
-    const mqb::prefill::Part& t = chunk.parts[j];
-    if (!p.taps[j].dst) continue;
+  for (const mqb::speculation::TappedPrompts::Tap& t : taps_.of(chunk))
     for (uint32_t tap : sites_[layer])
-      cx_->copy_2d(static_cast<uint8_t*>(p.taps[j].dst) + tap * row, d_.tap_rows().row_bytes(), resid(lane_of(chunk)) + size_t(t.row0 + t.tap0) * row, row,
-                   row, t.rows - t.tap0);
-  }
+      cx_->copy_2d(t.to + tap * row, d_.tap_rows().row_bytes(), resid(lane_of(chunk)) + size_t(t.rows.first) * row, row, row, t.rows.count);
 }
 
 void Prompt::tail(const mqb::prefill::Chunk& chunk, At& at) {
@@ -451,7 +443,7 @@ void Prompt::head_kv(const mqb::prefill::Chunk& chunk) {
   const Lane& l = lane_of(chunk);
   const Weights& m = share_.weights;
   model::q38::MtpBuffers& head = *share_.head;
-  const model::q38::KvLayer kv = head.kv_lay.layer(head.kv_k.ptr(), head.kv_v.ptr(), 0);
+  const mqb::blocks::CacheRows kv = mqb::blocks::cache_rows(head.kv_lay.layer(head.kv_at(), 0, 0));
   for (size_t j = 0; j < chunk.parts.size(); ++j) {
     const mqb::prefill::Part& t = chunk.parts[j];
     const uint32_t rows = mtp_kv_rows(t.pos, t.rows), from = t.pos == 0 ? 0 : t.pos - 1;

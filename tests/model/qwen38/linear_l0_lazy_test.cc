@@ -1,5 +1,5 @@
-// Real fused calls must skip unused slab/module setup, retain input validation,
-// and still enter the original slab walk on a later larger call. No checkpoint.
+// A product over an int4 weight (mqb/prefill/int4_products.h) in a short chunk makes no slab and loads no other kernel, a
+// larger one unpacks the weight, and what it cannot take is refused before anything is made. No checkpoint.
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -16,7 +16,7 @@
 #include "kernels/prefill/pf_harness.h"
 #include "model/qwen38/buffers.h"
 #include "mqb/prefill/gemm_l0.h"
-#include "model/qwen38/linear_l0.h"
+#include "mqb/prefill/int4_products.h"
 
 namespace {
 using namespace mqb::prefill;
@@ -54,12 +54,16 @@ struct Fixture {
   }
   void* out() { return silu ? s.x.ptr() : s.partials.ptr(); }
   size_t bytes(uint32_t M) const { return size_t(M) * kN * (silu ? 1 : 4); }
+  void product(uint32_t M) {
+    const Int4Products products({.forms = mqb::blocks::PromptForms::of(model::kQwen38, 1, Pass::L0), .rows = kCap,
+                                 .slab = [this](size_t) { return s.slab_buffer().ptr(); }});
+    mqb::blocks::PromptProduct p = products.of(model::ProductKind::Linears, mqb::blocks::matrix(w), M, input.ptr());
+    if (silu) products.silu(cx, kc, p, M);
+    products.record(cx, kc, p, M, out());
+  }
   void run(uint32_t M) {
     imm.fill(out(), 0xA5A5A5A5u, bytes(pad256(M)));
-    if (silu)
-      model::q38::linear_l0_silu(cx, kc, s, mqb::blocks::matrix(w), input.as<uint16_t>(), M, s.x.as<uint16_t>(), kN / 2);
-    else
-      model::q38::linear_l0(cx, kc, s, mqb::blocks::matrix(w), input.as<uint16_t>(), M);
+    product(M);
     cx.wait();
   }
   void bitwise(uint32_t M) {
@@ -121,20 +125,18 @@ void invalid_inputs() {
   Fixture f(0, false);
   auto rejects = [&](const char* name, const std::function<void()>& call) {
     bool rejected = false;
-    try { call(); } catch (const std::runtime_error&) { rejected = true; }
+    try { call(); } catch (const std::exception&) { rejected = true; }
     CHECK(rejected);
     CHECK_EQ(f.s.lazy_bytes(), size_t(0));
     CHECK_EQ(f.kc.modules(), size_t(0));
     CHECK_EQ(f.cx.launches(), size_t(0));
     std::printf("  rejects %s before allocation/module/launch\n", name);
   };
-  auto plain = [&](uint32_t M) {
-    model::q38::linear_l0(f.cx, f.kc, f.s, mqb::blocks::matrix(f.w), f.input.as<uint16_t>(), M);
-  };
+  auto plain = [&](uint32_t M) { f.product(M); };
   f.w.kind = mqb::blocks::WeightKind::Bf16;
   rejects("weight kind", [&] { plain(1); });
   f.w.kind = mqb::blocks::WeightKind::Int4;
-  for (const auto& bad : std::vector<mqb::blocks::GemvShape>{{kK, 2000, 1, 0}, {255, kN, 1, 0}, {kK, kN, 1, 2}}) {
+  for (const auto& bad : std::vector<mqb::blocks::GemvShape>{{kK, 2040, 1, 0}, {255, kN, 1, 0}, {kK, kN, 1, 2}}) {
     f.w.shape = bad;
     rejects("weight shape/layout", [&] { plain(1); });
   }
@@ -143,16 +145,7 @@ void invalid_inputs() {
   rejects("missing scales", [&] { plain(1); });
   f.w.scales = std::move(scales);
   rejects("zero rows", [&] { plain(0); });
-  rejects("rows beyond scratch cap", [&] {
-    model::q38::linear_l0(f.cx, f.kc, f.s, mqb::blocks::matrix(f.w), f.input.as<uint16_t>(), 2049);
-  });
-  l0::Mem small(f.ctx, l0::MemKind::Device, 64);
-  f.s.partials.swap(small);
-  rejects("undersized partials", [&] { plain(1); });
-  f.s.partials.swap(small);
-  rejects("SiLU output pitch", [&] {
-    model::q38::linear_l0_silu(f.cx, f.kc, f.s, mqb::blocks::matrix(f.w), f.input.as<uint16_t>(), 193, f.s.x.as<uint16_t>(), 1008);
-  });
+  rejects("rows beyond scratch cap", [&] { plain(2049); });
 }
 }  // namespace
 

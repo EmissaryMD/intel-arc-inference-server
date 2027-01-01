@@ -174,21 +174,23 @@ runs on the first pair. `--parallel tp` over four cards is refused.
   is only said of a request that reached its own limit.
 - **Prompts beside decoding.** A long prompt is read in short calls between the decode steps of the running requests, so
   it slows them and does not stop them. A call is planned to take 200 ms beyond the decode step it shares, and longer
-  where a call that short would read the prompt at less than six tenths of the model's best rate. Beside a prompt of
-  28,000 ids two running answers waited this long between two arrivals of their text, usually and at most:
+  where a call that short would read the prompt at less than a share of the model's best rate that its
+  settings name (0.8 for Qwen4-35B-A3B, Muse Glimmer 1.5 and Mistral 5 Nano, 0.6 for the others), up to 400 ms. Beside a prompt of
+  28,000 to 36,000 ids two running answers waited this long between two arrivals of their text, usually and at most:
 
   | | One card | Two cards |
   |---|---|---|
-  | Qwen4-35B-A3B | 204 ms, 293 ms | 200 ms, 400 ms |
-  | Qwen3.8-Flash-Next | - | 377 ms, 485 ms |
-  | Muse Glimmer 1.5 | 237 ms, 401 ms | 250 ms, 518 ms |
-  | Qwen3.8-27B | 279 ms, 571 ms | 205 ms, 600 ms |
-  | Qwen3.8-27B, `--prefill-backend l0-int8` | 578 ms, 827 ms | 600 ms, 801 ms |
-  | Inkling 2 Mini | 263 ms, 391 ms | 278 ms, 401 ms |
+  | Qwen4-35B-A3B | 257 ms, 265 ms | 318 ms, 410 ms |
+  | Qwen3.8-Flash-Next | - | 375 ms, 439 ms |
+  | Mistral 5 Nano | - | 414 ms, 445 ms |
+  | Muse Glimmer 1.5 | 407 ms, 519 ms | 362 ms, 503 ms |
+  | Qwen3.8-27B | 288 ms, 561 ms | 252 ms, 881 ms |
+  | Qwen3.8-27B, `--prefill-backend l0-int8` | 535 ms, 644 ms | 554 ms, 724 ms |
+  | Inkling 2 Mini | 294 ms, 499 ms | 386 ms, 419 ms |
 
-  Prompts that arrive together while nothing is being written share one prompt pass and end together. Beside a running answer, prompts that do not fit one call
-  together are read in turn: the shortest first, those of about one length in the order they came, and the oldest
-  always gets half of each call.
+  Prompts that do not fit one call together are read in turn. The oldest has at least every second call, and the call
+  between goes to a prompt with clearly less left to read, the shortest first, so a short question does not wait for long
+  prompts that came before it. Prompts of about one length are read one after the other, in the order they came.
 - **Output.** A request's ids are the ids it gets alone ([Reproducible output](#reproducible-output)).
 - An explicit `--max-len` that does not fit is refused at startup, with the numbers. A pool that grows starts with the
   longest request it can come to instead, and its line at startup says so.
@@ -351,8 +353,11 @@ documents them. `tool_choice` is honoured, and so is the OpenAI `tool_choice` on
 named function are `any` and `tool`). With `any` or `tool` the server writes the model's tool-call opener itself where
 the answer starts, after the reasoning when there is one, followed by the tool's name for `tool`, and the model goes on
 with the arguments. With `none` the tools stay in the prompt, so the prefix cache still hits, and the opener's token
-is masked, so the model cannot open a call. The arguments follow `input_schema` only for a tool declared `strict`
-(below, Structured output). Fields the server has no use for, such as `cache_control`, `metadata` and beta headers, are
+is masked, so the model cannot open a call. A chat request that offers no tools cannot open one either, also where its
+history holds calls; a greedy answer of Qwen3.8 on one card or of Inkling is not held to that. A client that describes its
+tools in the prompt itself and reads the calls out of the text keeps working: where a system, user or tool message holds the
+model's call marker, such as `<tool_call>`, the model may write it, unless `tool_choice` is `none`. The arguments follow
+`input_schema` only for a tool declared `strict` (below, Structured output). Fields the server has no use for, such as `cache_control`, `metadata` and beta headers, are
 ignored rather than refused. The prefix cache needs no hints: in the reply's `usage`, `cache_read_input_tokens` is
 the part of the prompt it restored and `input_tokens` the rest.
 
@@ -592,6 +597,10 @@ card until they are back. The server keeps clear of that:
 - **On two cards**, a card that is stopped for up to about a second is waited for. After that the step fails, and the
   server computes the requests in it again, once: it keeps the ids already sent and the answers go on where they stood.
   The log says `is computed again`. A request this happens to twice ends with an error that names what to change.
+  A step that took 1.5 s or longer while the machine swapped is computed again too, where the cards exchange single
+  words: one of them may have come too late. The start's first row is held to the same before the server says `ready`, and behind such a row the lists of steps are held against each other, on one card too: where
+  two compute one row differently, the start ends with an error that says to start again with more memory free. Here a request is computed again up to twice in a row before it ends with
+  that error.
 
 If the log shows these lines often, give the server a smaller `--prefix-cache-gb` or run fewer programs beside it. A
 machine that only serves models can also run without swap: the driver moves buffers only while there is swap to move them
@@ -1172,7 +1181,7 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
   contains `<|`, `<image>` or `<video>` (the template writes `< |`, `< image>`, `< video>`). The system turn holds the
   current date, so every prefix parts at local midnight: on `/v1/chat/completions` `chat_template_kwargs.current_date`
   (`YYYY-MM-DD`) pins it; `/v1/messages` takes no `chat_template_kwargs`
-- **Vision:** `--vision on` loads the 50-layer quantized vision tower (2.08 GB on its card) and accepts image parts on
+- **Vision:** `--vision on` loads the 50-layer quantized vision tower (2.13 GB on its card) and accepts image parts on
   the `/v1/chat/completions` and `/v1/messages` routes, as [Images](#images) describes: 28 x 28 pixels a token, at
   most 4,096 tokens an image, 2,691 for a 1,920 x 1,080 page. Without `--vision on`, image parts are refused with a
   clear message; video parts are always refused.

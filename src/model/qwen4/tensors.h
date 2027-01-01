@@ -18,10 +18,11 @@ struct TableAsk {
   uint32_t max_len = 0;    // the rotary table's positions
   bool head = false;       // the drafting head, where the copy has it: on the last card
 };
-// Card `at`'s lines over `part`, which stays where it is until they are loaded. `tier`: which experts lie on the card.
+// Card `at`'s lines over `part`, which stays where it is until they are loaded. `experts`: which cards have a layer's, and which
+// of them lie on the card (mqb/experts/facts.h, residence()); not read of a dense model.
 // Reads the names and shapes of `checkpoint`, whose descriptor is `d` with its forms (checkpoint.h).
 mqb::loader::Table table_of(Q4DevicePart& part, const Qwen4ExpDesc& d, const TableAsk& ask,
-                            const mqb::experts::Tier& tier, mqb::loader::Share at,
+                            const mqb::loader::Residence& experts, mqb::loader::Share at,
                             std::shared_ptr<const mqb::loader::Checkpoint> checkpoint);
 
 // The rotary table of positions first .. first + rows - 1, fp32 [rows][2][rope_dims / 2]: the reference's fp32 steps, each

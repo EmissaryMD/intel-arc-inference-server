@@ -9,9 +9,10 @@
 #include "kernels/linear/kernels.h"
 #include "kernels/residual/kernels.h"
 #include "l0/launches.h"
-#include "model/inkling2/expert_forms.h"
 #include "mqb/blocks/args.h"
 #include "mqb/blocks/attention.h"
+#include "mqb/blocks/attention_reads.h"
+#include "mqb/engine/step_walk.h"
 #include "mqb/fiber/tp_protocol.h"
 
 namespace model::inkling2 {
@@ -164,8 +165,8 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
   }
   const void* own_sinks = static_cast<std::byte*>(sinks) + p.first_q() * kF32;
 
-  const Share::Cache c = s_.cache(v, t.view);
-  const bool kv8 = c.ks != nullptr;
+  const mqb::blocks::CacheRows c = s_.cache(v, t.view);
+  const bool kv8 = c.scaled();
   const uint32_t ring = v.window ? kRing : 0;
   const size_t kh = t.view.conv_kv + size_t(index) * kHistory * p.kv_n() * kF32;
   const void *hk = at(s_.state.conv_k, kh), *hv = at(s_.state.conv_v, kh);
@@ -192,7 +193,7 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
                 v_taps, kt, vt, c.k, c.v, keys..., t.view.ctl, ring, d.eps, d.qk_clip, d.relative_clip, d.log_floor,
                 d.log_alpha, tail...);
     };
-    if (kv8) clips(c.ks, c.vs);
+    if (kv8) clips(c.k_scales, c.v_scales);
     else clips();
   };
   if (t.tree) prepare(t.table, hist, ring_rows, v.window ? nullptr : all_pages, t.tree);
@@ -208,7 +209,7 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
     mqb::blocks::ArgList tail;
     tail.ptr(relative).ptr(rel).more(more.all());
     mqb::blocks::StepWalk{{form, "attention_step_window", 128, p.kv_heads(), kPartitions, z}, /*scales_behind=*/true}.record(
-        s_.kernels, t.into, ctl, q, {c.k, c.v, c.ks, c.vs}, parts, tail.all());
+        s_.kernels, t.into, ctl, q, c, parts, tail.all());
   };
   const auto fold = [&](const std::string& attn, const mqb::blocks::BatchRow* table) {
     mqb::blocks::ArgList rest;
@@ -238,7 +239,7 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
                      t.rows() ? std::min(m, t.form.runs) : 1, p.kv_heads(), kPartitions, t.view.ctl, q, c.k, c.v, tail...);
       };
       const auto cache = [&](const auto&... tail) {
-        if (kv8) walk(c.ks, c.vs, part, relative, rel, table, all_pages, tail...);
+        if (kv8) walk(c.k_scales, c.v_scales, part, relative, rel, table, all_pages, tail...);
         else walk(part, relative, rel, table, all_pages, tail...);
       };
       if (t.tree) cache(t.tree);
@@ -247,8 +248,7 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
     return fold(attn, table);
   }
   // the rows over the grid's z, where that keeps the card's work-groups busy
-  const uint32_t row_split = m > 1 && (p.split() || m >= kernels::attention::kOneCardAttnRowSplitFrom) ?
-      kernels::attention::kTpAttnRowSplit : 1;
+  const uint32_t row_split = mqb::blocks::read_groups(kInkling2, p.cards, m);
   const std::string attn =
       (p.split() ? kernels::attention::tp_step_window(m, v.window != 0) : kernels::attention::step_window(m,
           v.window != 0)) + (kv8 ? "_KV8" : "");
@@ -263,10 +263,11 @@ void Decode::attention(const Step& t, const Inkling2Visit& v, uint32_t index, co
 void Decode::experts(const Step& t, const Inkling2Visit& v, uint32_t index, const std::string& layer, void* next) {
   const uint32_t m = t.m;
   const Part& p = s_.part;
+  const bool here = s_.experts.here(v.layer);
   void* route = at(s_.scratch.routes, size_t(index) * m * 32 * kWord);
   // The router's logits a work-group a tile, then the selection; the logits pass through the head's buffer, which the
   // head writes only behind the last visit.
-  s_.launch(t.into, kernels::experts::fp4_route() + "_M1_FUSED", "experts_step_fp4_route_logits",
+  if (here) s_.launch(t.into, kernels::experts::fp4_route() + "_M1_FUSED", "experts_step_fp4_route_logits",
       16 * kernels::experts::kFp4RouteSplit, 8, m,
             s_.weight(layer + "mlp.gate.weight"), t.activ(0), at(s_.scratch.logits));
   const void* taps = s_.weight(layer + "mlp_sconv.weight");
@@ -277,23 +278,16 @@ void Decode::experts(const Step& t, const Inkling2Visit& v, uint32_t index, cons
     if (index + 1 == kTapVisits[i]) tap = s_.step_taps.at(0, i);
   // on a card among several: the card's part of every routed expert's width, summed with the others' behind it
   void* share = p.split() ? landing(m)->own : nullptr;
-  using mqb::blocks::ExpertRows;
-  mqb::blocks::ExpertStep e;
-  // more than one row: each expert of the rows' union read once for every row that chose it, a row's sums the one-row
-  // kernels'
-  e.rows = {.rows = m, .order = m == 1 ? ExpertRows::Order::Each : ExpertRows::Order::Planned, .several = t.rows()};
-  e.widths = expert_widths(p);
-  e.weights = s_.experts(v.layer);
+  mqb::blocks::ExpertStep e = s_.experts.step(v.layer, m, t.rows(), nullptr);
+  e.logits = at(s_.scratch.logits);
   e.room = {.route = route, .plan = at(s_.scratch.expert_union), .inner = at(s_.scratch.expert_hidden),
             .parts = at(s_.scratch.expert_output)};
   e.in = t.activ(0);
   e.out = share ? share : raw;
   mqb::blocks::ListRecorder to(t.into.list, s_.kernels);
+  if (!here) t.into.list.fill(share, 0, m * D::hidden * kF32);   // the others' parts are the sum
   mqb::blocks::ExpertLayer::step(
-      e,
-      {.bind = {kernels::experts::fp4_route_select(), "experts_step_fp4_route", 128, 1, m}, .logits = at(s_.scratch.logits),
-       .bias = s_.weight(layer + "mlp.gate.bias")},
-      to, [&](mqb::blocks::Binding last, mqb::blocks::ArgList a) {   // the experts' output convolution folded in
+      e, to, [&](mqb::blocks::Binding last, mqb::blocks::ArgList a) {   // the experts' output convolution folded in
         if (m == 1) {
           if (!share) last.binary += "_POST", a.ptr(history).ptr(taps).ptr(next).ptr(tap);
         } else {
@@ -388,30 +382,34 @@ void Decode::step(const Into& into, const StepForm& form, const View& view) {
                m * s_.part.rel_n() * kF32, form.runs ? s_.card_words().rows : nullptr,
                form.tree ? s_.card_words().tree : nullptr};
   void *current = t.residual(0), *next = t.residual(1);
-  // more than kRows rows: the ids lie in Control::wide_cur
-  s_.launch(into, m > kRows ? std::string(kernels::residual::kConvMixWide) : kGlue, "residual_conv_mix_embed_norm",
-      128, m, 1, view.ctl,
-            s_.weight(kRoot + "embed.weight"), s_.weight(kRoot + "embed_norm.weight"), current, s_.desc.eps);
-  uint32_t finished = 0, index = 0;
-  for (const Inkling2Visit& v : s_.desc.visits) {
-    into.list.layer(v.layer);
-    visit(t, v, index++, current, next, finished);
+  const auto embed = [&] {
+    // more than kRows rows: the ids lie in Control::wide_cur
+    s_.launch(into, m > kRows ? std::string(kernels::residual::kConvMixWide) : kGlue, "residual_conv_mix_embed_norm",
+        128, m, 1, view.ctl,
+              s_.weight(kRoot + "embed.weight"), s_.weight(kRoot + "embed_norm.weight"), current, s_.desc.eps);
+  };
+  uint32_t finished = 0;
+  const auto one = [&](uint32_t i) {
+    visit(t, s_.desc.visits[i], i, current, next, finished);
     std::swap(current, next);
-  }
-  into.list.layer(l0::Launches::kNone);
-  mix_norm(t, current, s_.weight(kRoot + "attn_res.output_query"), 1, finished, s_.weight(kRoot + "norm.weight"),
-           nullptr, nullptr);
-  if (s_.step_taps)
-    s_.launch(into, kGlue, "residual_conv_mix_tap", 128, D::hidden / 128, m, nullptr, t.activ(0), s_.step_taps.at(),
-              uint32_t(kTapVisits.size() - 1));
-  const mqb::blocks::BestId best = Share::best_id(m);
-  void *logits = at(s_.scratch.logits), *parts = at(s_.scratch.argmax_parts);
-  if (form.candidates) {
-    s_.candidate_head().record(s_.kernels, into, t.activ(0), logits, at(s_.scratch.head_scratch), parts, m);
-  }
-  if (form.logits) s_.linear(into, kRoot + "unembed.weight", m, t.activ(0), logits);
-  if (!form.candidates) best.parts(s_.kernels, into, logits, parts, m);
-  best.pick(s_.kernels, into, view.ctl, parts);
+  };
+  const auto head = [&] {
+    mix_norm(t, current, s_.weight(kRoot + "attn_res.output_query"), 1, finished, s_.weight(kRoot + "norm.weight"),
+             nullptr, nullptr);
+    if (s_.step_taps)
+      s_.launch(into, kGlue, "residual_conv_mix_tap", 128, D::hidden / 128, m, nullptr, t.activ(0), s_.step_taps.at(),
+                uint32_t(kTapVisits.size() - 1));
+    const mqb::blocks::BestId best = Share::best_id(m);
+    void *logits = at(s_.scratch.logits), *parts = at(s_.scratch.argmax_parts);
+    if (form.candidates) {
+      s_.candidate_head().record(s_.kernels, into, t.activ(0), logits, at(s_.scratch.head_scratch), parts, m);
+    }
+    if (form.logits) s_.linear(into, kRoot + "unembed.weight", m, t.activ(0), logits);
+    if (!form.candidates) best.parts(s_.kernels, into, logits, parts, m);
+    best.pick(s_.kernels, into, view.ctl, parts);
+  };
+  mqb::engine::walk_step(into.list, uint32_t(s_.desc.visits.size()), embed, one, head, mqb::engine::NoDrafting{},
+                         [&](uint32_t i) { return s_.desc.visits[i].layer; });
 }
 
 void Decode::keep(const Into& into, const View& view, uint32_t had, uint32_t kept) {

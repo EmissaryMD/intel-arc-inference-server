@@ -112,7 +112,7 @@ struct Options {
   // prompt-pass snapshot before it and the prompt pass computes the answer again (PrefixSlots' recompute_answers)
   bool recompute_answers = false;
   // The drafting as the ready line says it ("off", "dflash, up to 7 drafts ..."), and whether a request's own earlier
-  // text is a source of drafts - what the copies of the model were given (mqb::berghain::Round); the server says it only.
+  // text is a source of drafts - what the copies of the model were given (mqb::andermatt::Round); the server says it only.
   std::string spec = "off";
   bool copies = false;
   // How b70-serve runs the model on the cards, for the startup line ("1 card", "pp - ...", "replica - ..."); empty
@@ -378,9 +378,10 @@ class Server {
   // The most ids of reasoning the request gets (< 0: no cap): its reasoning_budget, else the server's; 0 where the
   // format closes a reasoning at once (Format::closes_reasoning).
   int64_t reasoning_budget(const Request& r) const;
-  // tool_choice (Request::ToolChoice) on one chat request's text rules and sampling: none's call markers banned from
-  // the first id and its calls in open thinking left as reasoning, required's or a named tool's ToolOpener set; the
-  // header rules of a format whose calls are messages (HeaderRules, read against `seen`), also under auto.
+  // tool_choice (Request::ToolChoice) on one chat request's text rules and sampling: none's call markers, and those of a
+  // request that offers no tools and does not show them in its own text, banned from the first id and its calls in open
+  // thinking left as reasoning, required's or a named tool's ToolOpener set; the header rules of a format whose calls are
+  // messages (HeaderRules, read against `seen`), also under auto.
   void tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s,
                          const SeenIds& seen);
   // Structured output (mqb/chat/structured_output.h): the request's grammar over its output (null: it asks for none),

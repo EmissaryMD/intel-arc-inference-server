@@ -19,8 +19,8 @@ Levels::Levels(const float (&mean)[3], const float (&std)[3], double rescale) {
 
 uint16_t Levels::of(int channel, float v) const { return common::f32_to_bf16((v - mean_[channel]) / std_[channel]); }
 
-Patches cut_patches(const std::vector<uint8_t>& rgb, const PatchGrid& grid, const PatchOrder& order,
-                    const Levels& levels) {
+template <class T, class Level>
+static Patches cut(const std::vector<T>& rgb, const PatchGrid& grid, const PatchOrder& order, const Level& level) {
   const uint32_t p = order.patch, m = order.merge, t = order.frames;
   const size_t plane = size_t(p) * p, dim = 3 * t * plane, rw = size_t(grid.w) * p;
   const size_t channel = order.frames_outside ? plane : t * plane, frame = order.frames_outside ? 3 * plane : plane;
@@ -36,18 +36,27 @@ Patches cut_patches(const std::vector<uint8_t>& rgb, const PatchGrid& grid, cons
     for (uint32_t mh = 0; mh < m; ++mh)
       for (uint32_t mw = 0; mw < m; ++mw, ++patch) {
         uint16_t* dst = &out.bf16[patch * dim];
-        const uint8_t* src = &rgb[3 * (size_t(bh * m + mh) * p * rw + size_t(bw * m + mw) * p)];
+        const T* src = &rgb[3 * (size_t(bh * m + mh) * p * rw + size_t(bw * m + mw) * p)];
         for (int c = 0; c < 3; ++c)
           for (uint32_t row = 0; row < p; ++row) {
             uint16_t* first = dst + c * channel + size_t(row) * p;
-            const uint8_t* from = src + 3 * size_t(row) * rw + c;
-            for (uint32_t col = 0; col < p; ++col) first[col] = levels(c, from[3 * col]);
+            const T* from = src + 3 * size_t(row) * rw + c;
+            for (uint32_t col = 0; col < p; ++col) first[col] = level(c, from[3 * col]);
             for (uint32_t tt = 1; tt < t; ++tt) std::memcpy(first + tt * frame, first, p * sizeof(uint16_t));
           }
       }
   }, &image_threads());
   out.digest = patches_digest(out.grid_t, out.grid_h, out.grid_w, out.bf16);
   return out;
+}
+
+Patches cut_patches(const std::vector<uint8_t>& rgb, const PatchGrid& grid, const PatchOrder& order,
+                    const Levels& levels) {
+  return cut(rgb, grid, order, levels);
+}
+Patches cut_patches(const std::vector<float>& rgb, const PatchGrid& grid, const PatchOrder& order,
+                    std::function_ref<uint16_t(int, float)> level) {
+  return cut(rgb, grid, order, level);
 }
 
 uint64_t resize_and_cut_bytes(uint32_t height, uint32_t width, const PatchGrid& grid, const PatchOrder& order) {

@@ -4,6 +4,7 @@
 // state in blocks (kernels/delta/product_blocks.cl). The products around it are the linear layer's.
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -83,6 +84,36 @@ struct DeltaProduct {
   template <class Kernel, class Launch>
   void gate(Kernel&& kernel, Launch&& launch, uint32_t n, const void* walked, const void* y, const void* weights, void* to) const {
     run(kernel, launch, at("delta_product_out", values, heads, n), walked, y, weights, to);
+  }
+
+  // Runs of rows whose requests' states no other run of the turn touches: `runs` as walk() takes them, `tails` as keep() does, `spans`
+  // where the rows go through in blocks.
+  struct Turn {
+    uint32_t n = 0;
+    const void *runs = nullptr, *tails = nullptr, *spans = nullptr;
+  };
+  // The rows of a step or of a prompt chunk: the products' `y` and `gates` into rows, turn by turn through the states, and their gate
+  // into `to`. `blocks.n` 0: one row after the other. `behind(turn)`: what a caller records once a turn's states are written.
+  template <class Kernel, class Launch, class Behind>
+  void pass(Kernel&& kernel, Launch&& launch, uint32_t n, const void* words, const void* y, const void* gates, const void* weights,
+            const Memory& m, const Rows& r, std::span<const Turn> turns, const Blocks& blocks, void* walked, void* to, Behind&& behind) const {
+    rows(kernel, launch, n, words, y, gates, weights, m, r);
+    if (blocks.n != 0) prepare(kernel, launch, blocks, r);
+    for (uint32_t i = 0; i < turns.size(); ++i) {
+      const Turn& t = turns[i];
+      if (blocks.n != 0) walk_blocks(kernel, launch, t.n, t.runs, t.spans, blocks, m, r, walked);
+      else walk(kernel, launch, t.n, words, t.runs, nullptr, m, r, walked);
+      keep(kernel, launch, t.n, words, t.tails, nullptr, m, r);
+      behind(i);
+    }
+    gate(kernel, launch, n, walked, y, weights, to);
+  }
+  // The rows that are taken of a step whose states were left as they were.
+  template <class Kernel, class Launch>
+  void take(Kernel&& kernel, Launch&& launch, uint32_t n, const void* words, const void* runs, const void* path, const Memory& m,
+            const Rows& r) const {
+    walk(kernel, launch, n, words, runs, path, m, r, nullptr);
+    keep(kernel, launch, n, words, runs, path, m, r);
   }
 
  private:

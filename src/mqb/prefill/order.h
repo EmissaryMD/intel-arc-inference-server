@@ -39,6 +39,9 @@ struct Unit {
   uint32_t alone = kEvery;
   // It reads rows that crossed at the end of the unit before it. False: the unit behind it waits for them.
   bool waits = true;
+  // One call of its launches may take the rows of this unit of several chunks side by side, and gives each row the same
+  // bits: the call's number, from 1, the same in every chunk; 0: a call takes one chunk's.
+  uint32_t together = 0;
   auto operator<=>(const Unit&) const = default;
 };
 
@@ -57,6 +60,9 @@ inline constexpr uint32_t kCuts = 3;
 struct Order {
   Cuts cuts = Cuts::None;
   std::vector<uint32_t> steps{};
+  // By step, how many chunks' rows its launches take: 1 its own, every chunk's, or 0: a step before took its rows, and it does
+  // what stands behind them. Empty: every step its own.
+  std::vector<uint32_t> takes{};
   double us = 0, idle_us = 0;   // the estimate it was chosen by: the walk's time, and the most a card waits for rows in it
 };
 
@@ -80,6 +86,9 @@ struct Order {
 // allow the kKept in which the cards have waited least so far, kAlike of them at most with the same units recorded. The chunks at
 // each fixed distance are estimated beside it, and the fastest is taken where the estimate has it kSure faster too. Units alike
 // on every card have the first two orders alone.
+// Where calls take the rows of all chunks of a walk of no more chunks than lanes (Unit::together, `together`), the chunks wait for
+// each other in front of such a unit, and the first one's launches take the rows of all. The caller says where they do, from times
+// measured: what such a call saves is less than the estimate is good for.
 // Shapes alone decide, no clock: the same walk has the same order in every process. kMostTurns bounds the search alone: each
 // further turn is one more estimate of the walk a chunk, on the host.
 inline constexpr uint32_t kMostTurns = 12;
@@ -87,11 +96,13 @@ inline constexpr double kSure = 0.02;
 inline constexpr uint32_t kKept = 64, kAlike = 2;
 inline constexpr uint32_t kMostCards = 8;
 // `cards`: that share the walk. It counts only where a unit is one card's (Unit::alone). `places`: of the read ahead on the
-// card that has the fewest (PromptUnits::copies_ahead); 0: no card copies experts ahead of the walk.
-Order order(std::span<const std::vector<std::vector<Unit>>, kCuts> forms, uint32_t lanes, uint32_t cards, uint32_t places);
+// card that has the fewest (PromptUnits::copies_ahead); 0: no card copies experts ahead of the walk. `together`: the chunks
+// share the calls that may take the rows of several.
+Order order(std::span<const std::vector<std::vector<Unit>>, kCuts> forms, uint32_t lanes, uint32_t cards, uint32_t places,
+            bool together = false);
 // The order of a walk whose chunks have the units of another walk's, with other numbers: that one's, `like`, where every unit
-// may be recorded so and this walk's own estimate has it kSure faster than its first two orders; else the better of these. No
-// search for units that cards compute alone.
+// may be recorded so and this walk's own estimate has it kSure faster than its first two orders; else the better of these. No search
+// for units that cards compute alone.
 Order order_like(std::span<const std::vector<std::vector<Unit>>, kCuts> forms, uint32_t lanes, uint32_t cards, uint32_t places,
                  const Order& like);
 

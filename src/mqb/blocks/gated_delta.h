@@ -3,6 +3,7 @@
 // one 128 x 128 matrix a value head that every position reads and rewrites, and the output's gate. The products around
 // it (q || k || v || z in front, a || b beside it, the output's behind) are the linear layer's (mqb/blocks/linear.h). A
 // block holds launches: a model gives its shape, its weights and buffers, and the two calls of mqb/blocks/launch.h.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +13,7 @@
 
 #include "kernels/delta/kernels.h"
 #include "kernels/kernels.h"
+#include "kernels/residual/kernels.h"
 #include "mqb/blocks/args.h"
 #include "mqb/blocks/launch.h"
 
@@ -61,6 +63,122 @@ struct StepDeltaGate {
   void record(Kernel&& kernel, Launch&& launch, const void* qkvz, const void* state_out, const void* norm, void* to,
               uint32_t rows) const {
     run(kernel, launch, Binding{binary, "residual_step_gated_head", lanes, v_heads, rows}, qkvz, state_out, norm, to);
+  }
+};
+
+// A layer's rows in a decode list, for every model with the net. Where something drafts, the rows a request kept of its last step
+// wait beside its state: they go into it first, then the list's rows run from it and wait in turn, so that the state holds no row
+// that may be dropped. Where nothing drafts the rows go into the state at once.
+struct StepDeltaLayer {
+  static constexpr uint32_t kMost = 16;       // the rows of one request that a launch steps; more go in a chain of launches
+  static constexpr uint32_t kTogether = 8;    // the rows of a table's list that a launch steps by itself; past them one prepares every row's words
+  static constexpr uint32_t kTableRows = 32;  // ... for a table of so many rows
+  static constexpr uint32_t kLeast = 4;       // the rows the builds over requests side by side begin at
+
+  DeltaHeads heads{};
+  uint32_t layers = 1;               // of the net whose waiting rows a request keeps in a row: the next step's lie so many behind
+  bool silu = true;                  // the gate's function; else a sigmoid
+  const void* weights = nullptr;     // the layer's small block
+  const void* norm = nullptr;        // the output's, in it
+  // The list's rows: the products' (q || k || v || z, a || b), fp32 at so many columns a row, and the state's output.
+  const float *sums = nullptr, *gates = nullptr;
+  uint32_t sum_columns = 0, gate_columns = 0;
+  float* out = nullptr;
+
+  // A request's words and its memory of this layer. `waiting` null: nothing drafts.
+  struct Request {
+    const void* words = nullptr;
+    const void *ring = nullptr, *state = nullptr, *waiting = nullptr;
+  };
+  // Draft trees: memory for the states a branch goes back to, and the rows' places in their trees (null: in the words).
+  struct Tree {
+    const void *states = nullptr, *rows = nullptr;
+    void behind(ArgList& a) const {
+      if (states) a.ptr(states);
+      if (rows) a.ptr(rows);
+    }
+  };
+  // Between the launches of a chain: the state and the convolution's rows.
+  struct Chain {
+    const void *state = nullptr, *rows = nullptr;
+  };
+
+  // `rows` rows of one request.
+  template <class Kernel, class Launch>
+  void step(Kernel&& kernel, Launch&& launch, uint32_t rows, const Request& q, const Tree& tree = {}, const Chain& chain = {}) const {
+    ArgList more;
+    if (!q.waiting) return go(kernel, launch, kernels::delta::gdn_step_variant(rows, heads.k, heads.v), kPieces, q, more);
+    more.ptr(q.waiting);
+    if (rows > kMost) {
+      more.ptr(chain.state).ptr(chain.rows);
+      for (uint32_t r = 0; r < rows; r += kMost)
+        go(kernel, launch, kernels::delta::gdn_step_chain_variant(r, layers, heads.k, heads.v), kPieces, q, more, r);
+      return;
+    }
+    tree.behind(more);
+    go(kernel, launch, form(kernels::delta::gdn_step_defer_variant(rows, layers, heads.k, heads.v), tree), waiting_pieces(), q, more);
+  }
+
+  // Several requests' rows, each of which a table names the request of. Every request's memory of the layer lies at one stride
+  // behind `states`, `rings` and `waiting`; `first` is the first one's. `words`: room for the rows' prepared words.
+  struct Table {
+    const void *rows = nullptr, *states = nullptr, *rings = nullptr, *waiting = nullptr, *words = nullptr;
+    Tree tree{};
+  };
+  template <class Kernel, class Launch>
+  void step(Kernel&& kernel, Launch&& launch, uint32_t rows, uint32_t requests, const Request& first, const Table& t) const {
+    const bool prepared = rows > kTogether;
+    if (prepared) {
+      ArgList a;
+      a.ptr(first.words).ptr(sums).ptr(gates).ptr(weights).ptr(first.ring).ptr(t.rings).ptr(t.rows).ptr(t.words);
+      if (t.tree.rows) a.ptr(t.tree.rows);
+      run_list(kernel, launch, {form(kernels::delta::gdn_rows_prep_variant(layers, heads.k, heads.v), t.tree), "delta_rows_prep",
+                                StepDelta::kLanes, heads.k, kTableRows}, a.all());
+    }
+    ArgList more;
+    more.ptr(t.states).ptr(t.rings).ptr(t.rows);
+    if (t.waiting) more.ptr(t.waiting);
+    if (prepared) more.ptr(t.words);
+    t.tree.behind(more);
+    go(kernel, launch,
+       form(prepared    ? kernels::delta::gdn_step_rows_wide_variant(layers, heads.k, heads.v)
+            : t.waiting ? kernels::delta::gdn_step_rows_defer_variant(rows, layers, heads.k, heads.v)
+                        : kernels::delta::gdn_step_rows_variant(rows, layers, heads.k, heads.v), t.tree),
+       t.waiting ? waiting_pieces() : kPieces, first, more, 0, prepared ? requests : 1);
+  }
+
+  // Several requests' rows side by side in one launch, each request's memory an argument of its own: `requests`, the first
+  // `n` of which hold rows, filled up to the places a build has. `each`: the most rows of one. `behind`: where each one's rows lie.
+  template <class Kernel, class Launch>
+  void step(Kernel&& kernel, Launch&& launch, std::span<const Request> requests, uint32_t n, uint32_t each, const ArgList& behind,
+            const Tree& tree) const {
+    const uint32_t rows = std::max(kLeast, each);
+    ArgList more;
+    more.ptr(requests[0].waiting);
+    for (const Request& q : requests.subspan(1)) more.ptr(q.words).ptr(q.ring).ptr(q.state).ptr(q.waiting);
+    more.more(behind.all());
+    tree.behind(more);
+    go(kernel, launch, form(kernels::delta::gdn_step_defer_runs_variant(rows, n, layers, heads.k, heads.v), tree),
+       DeltaHeads::kWidth / kernels::delta::gdn_runs_cols(rows, n), requests[0], more, 0, n);
+  }
+
+  // The state's output normed, times the gate of z: bf16 [rows][v heads x 128].
+  template <class Kernel, class Launch>
+  void gate(Kernel&& kernel, Launch&& launch, uint32_t rows, void* to) const {
+    StepDeltaGate{kernels::residual::prep_gated_head_variant(rows, heads.k, heads.v) + (silu ? "" : "_SIG"), heads.v}
+        .record(kernel, launch, sums, out, norm, to, rows);
+  }
+
+ private:
+  static constexpr uint32_t kPieces = DeltaHeads::kWidth / 32;   // a head's state where no row waits, 32 columns a work-group
+  uint32_t waiting_pieces() const { return DeltaHeads::kWidth / kernels::delta::gdn_defer_cols(heads.v, layers); }
+  static std::string form(std::string build, const Tree& tree) { return tree.states ? build + "_TREE" : build; }
+  // One launch over the rows from `r` on, of `q`'s state or over `runs` requests'.
+  template <class Kernel, class Launch>
+  void go(Kernel&& kernel, Launch&& launch, const std::string& build, uint32_t pieces, const Request& q, const ArgList& more,
+          uint32_t r = 0, uint32_t runs = 1) const {
+    StepDelta{build, heads.v, pieces}.record_runs(kernel, launch, q.words, sums + size_t(r) * sum_columns, gates + size_t(r) * gate_columns,
+                                                  weights, q.ring, q.state, out + size_t(r) * heads.v * DeltaHeads::kWidth, more.all(), runs);
   }
 };
 

@@ -27,7 +27,7 @@ bool refused(const ListRow& list, std::vector<StepRun> runs) {
 int main() {
   for (const uint32_t requests : {1u, 2u, 4u, 8u, 16u})
     for (const bool trees : {false, true}) {
-      const std::vector<ListRow> t = row_lists(requests, trees);
+      const std::vector<ListRow> t = row_lists({.requests = requests, .trees = trees});
       const uint32_t most = requests == 1 ? 16 : requests == 2 ? 32 : 64;
       CHECK_EQ(most_rows(t), most);
       CHECK(t[0].role == ListRole::Step && t[0].rows == 1 && t[0].at_start);

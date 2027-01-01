@@ -32,19 +32,33 @@ Settings settings(bool pool) {
 }
 const Settings kLends = settings(true), kKeeps = settings(false);
 
+// An expert of so many bytes on every card; `computed`: by the CPU too.
+struct Form final : mqb::blocks::ExpertFormat {
+  explicit Form(size_t n, bool cpu = false) : each(n), computed(cpu) {}
+  size_t each;
+  bool computed;
+  Bytes bytes(const mqb::blocks::ExpertWidths&) const override { return {each - each / 4, each / 4}; }
+  const cpu::Expert* on_cpu(const mqb::blocks::ExpertWidths&) const override {
+    static const cpu::Expert some{};
+    return computed ? &some : nullptr;
+  }
+};
+const Form kCard(kEach), kCpu(kEach, true);
+
+Facts routed(const Settings& s = kLends, const Form& form = kCard) {
+  return {.experts = kExperts, .chosen = 4, .hidden = 64, .inter = 64,
+          .layers = std::vector<const mqb::blocks::ExpertFormat*>(kLayers, &form), .settings = &s};
+}
 StartFacts facts(uint32_t requests, const Settings& s = kLends) {
   const uint32_t pages = kSegment;
-  return {.settings = &s, .experts = kExperts, .each = std::vector<size_t>(kLayers, kEach), .beside = {{"a table", 1000}},
+  return {.of = routed(s), .beside = {{"a table", 1000}},
           .host_free = kHost, .requests = requests, .max_len = kMaxLen, .pages = pages,
           .pages_most = requests * mqb::mnemosyne::kv_pages(kMaxLen)};
 }
-Budget budget(uint32_t cards, size_t room) {
-  Budget b;
-  b.experts = kExperts;
-  b.first.assign(kLayers, 0);
-  b.read_routed = kLayers * 4 * kEach, b.read_other = size_t(1) << 30;
-  for (uint32_t r = 0; r < cards; ++r) b.add(kOther + room + kSpare, kOther, kLayers * kEach, 0, kEach);
-  return b;
+// Cards with `room` for experts beside the rest of a plan, a gigabyte of which is weights that every token reads.
+Budget budget(uint32_t cards, size_t room, const Facts& of = routed()) {
+  return mqb::experts::budget(of, cards, std::vector<size_t>(cards, kOther + room + kSpare), std::vector<size_t>(cards, kOther + kAll),
+                              size_t(1) << 30);
 }
 bool refuses(const std::function<void()>& f, const char* what) {
   try {
@@ -98,7 +112,7 @@ void places() {
 
 void stays() {
   StartFacts f = facts(2);
-  f.stay = true;
+  f.of.stay = true;
   const Start start(f);
   Budget all = budget(2, 2 * kAll);
   start.grow(all, {.pages = kSegment, .bytes = {kSegment * kPage, kSegment * kPage}});
@@ -128,15 +142,32 @@ void widths() {
 // A model without routed experts asks the same questions and has nothing to place.
 void without() {
   StartFacts f = facts(4);
-  f.experts = 0, f.each.assign(kLayers, 0);
+  f.of = {};
   const Start start(f);
-  Budget b;
-  b.first.assign(kLayers, 0);
-  b.read_other = size_t(1) << 30;
-  b.add(kOther + kEach, kOther, 0, 0, 0);
+  const Budget all = mqb::experts::budget(f.of, 1, std::vector{kOther + kEach}, std::vector{kOther}, size_t(1) << 30);
+  CHECK(all_held(all) && all.cards[0].read_routed == 0 && all.cards[0].read_other == size_t(1) << 30);
+  Budget b = all;
   CHECK_EQ(start.grow(b, {.pages = kSegment, .bytes = {kSegment * kPage}}).borrow, 0u);
   CHECK(start.tiers(b).empty() && start.in_host(b) == 0 && start.holds(b));
   start.check_host(b);
+}
+
+// Layers that only the card computes are held first beside layers the CPU computes; alone they are like any others.
+void first() {
+  Facts mixed = routed();
+  mixed.layers = {&kCpu, &kCard, &kCpu, &kCard};
+  const Budget b = budget(2, 5 * kAll / 8, mixed);
+  CHECK((b.first == std::vector<uint8_t>{0, 1, 0, 1}));
+  CHECK(b.cards[0].room.whole == 2 * kEach && b.cards[0].room.each == kLayers * kEach && b.cards[0].room.largest == kEach);
+  for (const Form* form : {&kCard, &kCpu}) {
+    const Budget same = budget(2, 5 * kAll / 8, routed(kLends, *form));
+    CHECK((same.first == std::vector<uint8_t>(kLayers, 0)) && same.cards[0].room.whole == 0);
+  }
+  CHECK(b.cards[0].read_routed == kLayers * 4 * kEach && b.cards[0].read_other == size_t(1) << 30);
+  // units that one card computes alone stand apart among several cards only
+  Facts alone = routed();
+  alone.alone = true;
+  CHECK(!budget(1, kAll, alone).apart && budget(2, kAll, alone).apart && !budget(2, kAll).apart);
 }
 
 // The model's setting unless a start names another, and no name but the three; the least plan of a share gives up every
@@ -156,11 +187,16 @@ void options() {
   }
   CHECK(refused);
   const model::FamilyCard::Memory all{.weights = kAll + kOther, .kv = 3, .state = 5, .scratch = 7};
-  const model::FamilyCard::Memory a = least(all, kAll, kExperts, kEach);
+  const model::FamilyCard::Memory a = least(all, routed(), 0, 1);
   CHECK(a.host > 0 && a.host < kAll);
   CHECK_EQ(a.weights + a.host, all.weights);
   CHECK_EQ(a.on_card() + a.host, all.on_card());
-  CHECK_EQ(least(all, kEach, kExperts, kEach).host, size_t(0));
+  Facts one = routed();
+  one.layers.resize(1);   // the read ahead's places hold two layers
+  CHECK_EQ(least(all, one, 0, 1).host, size_t(0));
+  Facts stay = routed();
+  stay.stay = true;
+  CHECK(least(all, stay, 0, 1).weights == all.weights && least(all, {}, 0, 1).weights == all.weights);
 }
 }  // namespace
 
@@ -171,6 +207,7 @@ int main() {
   stays();
   widths();
   without();
+  first();
   options();
   std::printf("experts start_test: ok\n");
 }

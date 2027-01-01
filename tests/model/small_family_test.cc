@@ -7,7 +7,7 @@
 //   - drafts of which some are right: the ids behind the kept rows are the same, for every number of kept rows, also
 //     where a keep is made shorter before its list has ridden
 //   - a draft tree of which a path is kept, and steps behind it
-//   - all of it again with the experts that lie in host memory computed by the CPU
+//   - all of it again with the experts that lie in host memory computed by the CPU, and with some layers of them whole on a card
 //   - several requests in one list through its table, in another order each step; two in a list bound to their states,
 //     one of them without rows for a step; one request's rows kept while others step
 //   - a chat saved after a step and loaded into another request on other pages goes on with the same ids, and so does
@@ -257,6 +257,8 @@ int main() {
       for (bool defers : {false, true}) test(std::span<l0::Context* const>(all.data(), n), kv, defers);
     const small::SmallFamily on_cpu({.host_experts = true});
     test(std::span<l0::Context* const>(all.data(), n), model::KvForm::Bf16, false, &on_cpu);
+    const small::SmallFamily whole({.whole_experts = true, .host_experts = true});
+    test(std::span<l0::Context* const>(all.data(), n), model::KvForm::Bf16, false, &whole);
     std::printf("small_family_test: %u card%s OK\n", n, n == 1 ? "" : "s");
   }
   return 0;

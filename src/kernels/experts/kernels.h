@@ -307,7 +307,7 @@ inline constexpr ExpertDims kExperts4{256, 2048, 512}, kExperts4Half{256, 2048, 
 inline bool pf_moe_i8_built(const ExpertDims& e) {
   return e == kExperts4 || e == kExperts4Half || e == kExpertsFlash || e == kExpertsFlashHalf;
 }
-inline bool pf_moe_i8(const model::Qwen4ExpDesc& card) { return card.pf_int8 && pf_moe_i8_built(expert_dims(card)); }
+inline bool pf_moe_i8(const model::Qwen4ExpDesc& card) { return card.int8(model::ProductKind::Experts) && pf_moe_i8_built(expert_dims(card)); }
 
 // One card's int8 experts keep the shared expert's h bf16 (experts_prompt_int8_gate_up's bf16_rows 1) and run its down on the bf16
 // GEMM (experts_prompt_int4, W null: the shared items only), one launch more a MoE layer: its int8 h in the first layers

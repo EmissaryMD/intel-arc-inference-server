@@ -28,7 +28,7 @@ class SmallReader final : public model::ModelFamily {
   SmallReader();   // also gives the stand-in driver its kernels
   const model::FamilyInfo& info() const override { return info_; }
   bool takes(const model::CheckpointFacts& checkpoint) const override { return checkpoint.model_type == info_.name; }
-  model::CrossingAsk crossings(const model::CopyAsk&, uint32_t) const override { return {}; }
+  model::CrossingAsk crosses(const model::CopyAsk&, uint32_t) const override { return {}; }
   model::FamilyCard::Memory plan(const model::CheckpointFacts& checkpoint, const model::CopyAsk& ask, uint32_t rank,
                                  uint32_t cards) const override;
   std::vector<std::unique_ptr<model::FamilyCard>> cards(std::span<l0::Context* const> ctx,

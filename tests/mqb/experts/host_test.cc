@@ -1,13 +1,15 @@
 // The hand-off between the cards and the CPU (mqb/experts/host.h), on the small test family's experts and the stand-in
 // driver, for one, two and four cards. The stand-in writes every event at once: what a card or the host sees late is not shown.
 //   - steps of 1 to 16 rows, the row count changing between them, give every row's sum, and the CPU computes each hand-off
-//     once, also when the host thread has time to look again behind the step
+//     once, also when the host thread has time to look again behind the step; where some layers of experts lie whole on a
+//     card too, which hands them off alone
 //   - where a list begins no event of any row count is set: behind the measurement at the start, behind each step, behind one
 //     that was set and not submitted, behind one that was given up, and where a `done` was set again behind its step
 //   - a hand-off of the measurement that does not arrive: the card is let go on and the measurement is made again
 //   - none that arrives: an error in words, with nothing left waiting on the card
 #include <level_zero/ze_api.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -40,18 +42,20 @@ using mqb::experts::Host;
 constexpr uint32_t kRows = Host::kRows;
 constexpr uint64_t kMs = 1'000'000, kLong = 10'000 * kMs;
 
-// The family's expert on the CPU, its jobs counted.
-void (*own_run)(const mqb::experts::cpu::Job*, uint32_t, mqb::experts::cpu::Pool*, mqb::experts::cpu::Isa) = nullptr;
+// The family's experts on the CPU, whole ones and a card's parts, their jobs counted.
+using Run = decltype(mqb::experts::cpu::Expert::run);
+std::array<Run, 2> own_run{};
 std::atomic<uint32_t> jobs_run{0};
+template <uint32_t part>
 void counted(const mqb::experts::cpu::Job* jobs, uint32_t count, mqb::experts::cpu::Pool* pool, mqb::experts::cpu::Isa isa) {
   jobs_run += count;
-  own_run(jobs, count, pool, isa);
+  own_run[part](jobs, count, pool, isa);
 }
-// A card's jobs in a step of these rows: the experts in host memory are the odd ones.
-uint32_t jobs_of(const std::vector<uint32_t>& x) {
+// A card's jobs for layer `layer` in a step of these rows: the experts in host memory are the odd ones.
+uint32_t jobs_of(const std::vector<uint32_t>& x, uint32_t layer) {
   std::map<uint32_t, uint32_t> rows;
   for (const uint32_t v : x)
-    for (const uint32_t e : small::chosen_by(v))
+    for (const uint32_t e : small::chosen_by(v, small::word_of(layer)))
       if (e % 2 == 1) ++rows[e];
   uint32_t n = 0;
   for (const auto& [e, of] : rows) n += (of + mqb::experts::cpu::kMaxRows - 1) / mqb::experts::cpu::kMaxRows;
@@ -60,16 +64,18 @@ uint32_t jobs_of(const std::vector<uint32_t>& x) {
 
 void unset(const Host& host, uint32_t cards) {
   for (uint32_t r = 0; r < cards; ++r)
-    for (uint32_t M = 1; M <= kRows; ++M) {
-      const Host::Channel c = host.channel(r, M, 0);
-      CHECK_EQ(zeEventQueryStatus(c.ready), ZE_RESULT_NOT_READY);
-      CHECK_EQ(zeEventQueryStatus(c.done), ZE_RESULT_NOT_READY);
-    }
+    for (uint32_t M = 1; M <= kRows; ++M)
+      for (uint32_t l = 0; l < small::kExpertLayers; ++l) {
+        if (!host.has(r, M, l)) continue;
+        const Host::Channel c = host.channel(r, M, l);
+        CHECK_EQ(zeEventQueryStatus(c.ready), ZE_RESULT_NOT_READY);
+        CHECK_EQ(zeEventQueryStatus(c.done), ZE_RESULT_NOT_READY);
+      }
 }
 
 struct Seat {
-  Seat(l0::Context& ctx, uint32_t cards, uint32_t rank)
-      : module(ctx.module(small::module_file())), experts(ctx, *module, cards, rank, kRows, 32, false),
+  Seat(l0::Context& ctx, uint32_t cards, uint32_t rank, bool whole)
+      : module(ctx.module(small::module_file())), experts(ctx, *module, cards, rank, kRows, 32, false, whole),
         sums(ctx, l0::MemKind::Device, kRows * 4), queue(ctx), fence(queue) {}
   std::shared_ptr<l0::Module> module;
   small::SmallExperts experts;
@@ -80,14 +86,20 @@ struct Seat {
 
 class Copy {
  public:
-  explicit Copy(std::span<l0::Context* const> ctx) : ctx_(ctx.begin(), ctx.end()) {
-    for (uint32_t r = 0; r < ctx.size(); ++r) seats_.push_back(std::make_unique<Seat>(*ctx[r], uint32_t(ctx.size()), r));
+  explicit Copy(std::span<l0::Context* const> ctx, bool whole = false) : ctx_(ctx.begin(), ctx.end()) {
+    for (uint32_t r = 0; r < ctx.size(); ++r) seats_.push_back(std::make_unique<Seat>(*ctx[r], uint32_t(ctx.size()), r, whole));
     for (const auto& s : seats_) parts_.push_back(&s->experts.part());
   }
   std::unique_ptr<Host> host() const {
-    mqb::experts::cpu::Expert expert = seats_[0]->experts.on_cpu();
-    own_run = std::exchange(expert.run, counted);
-    return std::make_unique<Host>(ctx_, parts_, expert, mqb::experts::HostMode::Cpu);
+    std::array<mqb::experts::cpu::Expert, small::kExpertLayers> experts;
+    std::vector<const mqb::experts::cpu::Expert*> of;
+    for (uint32_t l = 0; l < experts.size(); ++l) {
+      experts[l] = seats_[0]->experts.on_cpu(l);
+      const bool whole = experts[l].inter == small::kInner;
+      own_run[whole] = std::exchange(experts[l].run, whole ? counted<1> : counted<0>);
+      of.push_back(&experts[l]);
+    }
+    return std::make_unique<Host>(ctx_, parts_, of, mqb::experts::HostMode::Cpu);
   }
   // The cards' lists of a step of `rows` rows, submitted; end() waits for them and checks the sums.
   void begin(Host& host, uint32_t rows) {
@@ -118,7 +130,10 @@ class Copy {
     }
     for (size_t i = 0; i < all.size(); ++i) CHECK_EQ(all[i], small::experts_of(x_[i]));
     std::this_thread::sleep_for(std::chrono::milliseconds(3));   // the host thread looks for hand-offs meanwhile
-    CHECK_EQ(jobs_run.load(), cards() * jobs_of(x_));
+    uint32_t jobs = 0;
+    for (uint32_t l = 0; l < small::kExpertLayers; ++l)
+      for (const auto& s : seats_) jobs += s->experts.routed().here(l) ? jobs_of(x_, l) : 0;
+    CHECK_EQ(jobs_run.load(), jobs);
   }
   Seat& seat(uint32_t r) { return *seats_[r]; }
   uint32_t cards() const { return uint32_t(seats_.size()); }
@@ -132,8 +147,8 @@ class Copy {
   uint32_t id_ = 0;
 };
 
-void test(std::span<l0::Context* const> ctx) {
-  Copy copy(ctx);
+void test(std::span<l0::Context* const> ctx, bool whole) {
+  Copy copy(ctx, whole);
   const std::unique_ptr<Host> host = copy.host();
   unset(*host, copy.cards());
   const auto steps = [&] {
@@ -154,7 +169,8 @@ void test(std::span<l0::Context* const> ctx) {
   copy.begin(*host, 4);
   for (uint32_t r = 1; r < copy.cards(); ++r) CHECK(copy.seat(r).fence.wait_for(kLong));
   CHECK(!copy.seat(0).fence.wait_for(50 * kMs));
-  CHECK_EQ(zeEventHostSignal(host->channel(0, 4, 0).done), ZE_RESULT_SUCCESS);
+  for (uint32_t l = 0; l < small::kExpertLayers; ++l)
+    if (host->has(0, 4, l)) CHECK_EQ(zeEventHostSignal(host->channel(0, 4, l).done), ZE_RESULT_SUCCESS);
   CHECK(copy.seat(0).fence.wait_for(kLong));
   host->reset();
   unset(*host, copy.cards());
@@ -198,7 +214,7 @@ int main() {
   std::vector<l0::Context*> all{&first};
   for (uint32_t r = 1; r < 4; ++r) all.push_back(views.emplace_back(std::make_unique<l0::Context>(first, r)).get());
   for (const uint32_t n : {1u, 2u, 4u}) {
-    test(std::span<l0::Context* const>(all.data(), n));
+    for (const bool whole : {false, true}) test(std::span<l0::Context* const>(all.data(), n), whole);
     std::printf("experts_host_test: %u card%s OK\n", n, n == 1 ? "" : "s");
   }
   measured_again(std::span<l0::Context* const>(all.data(), 1));

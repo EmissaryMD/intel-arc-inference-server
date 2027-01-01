@@ -41,9 +41,9 @@ void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout
 // 16-byte pitches, leading dimensions that cover the matrix. An untransposed L = 1 problem whose
 // M has a pf_small_tile runs linear_prompt_bf16_short instead, over pad(M, 8 NA) rows only.
 // `raster` (untransposed only): linear_prompt_bf16_T0_R, the work-groups numbered N-fastest -
-// the same tiles, bit-identical; linear_l0's walk takes it for chunks wider than 2048 rows.
+// the same tiles, bit-identical; a product over an int4 weight (int4_products.h) takes it for chunks wider than 2048 rows.
 // `bf16_c`: C holds bf16 (rne of each fp32 sum; `ldc` in bf16 elements) - linear_prompt_bf16_T0_B16, an untransposed
-// L = 1 problem of more than kPfSmallMaxRows rows only (the dense hybrid's qkv||z, linear_l0's `bf16_out`).
+// L = 1 problem of more than kPfSmallMaxRows rows only (the dense hybrid's qkv||z).
 // `small_max`: pf_small_tile's `max_rows`.
 void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
              const uint16_t* B, float* C, bool transB, bool raster = false, bool bf16_c = false,
@@ -61,7 +61,7 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
 // block becomes 16 x columns -- and `ldx` is the whole x row pitch (17408), NOT
 // the slab's. `b.ldc` is ignored: no fp32 C exists. The slab's GLOBAL column
 // base must be a multiple of 32 or the gate/up parity the kernel assumes flips;
-// `linear_l0_silu` walks 1024-column slabs; the one-pass model passes gate||up's whole N in one. `raster` and `small_max` as
+// a product over an int4 weight walks 1024-column slabs; the one-pass model passes gate||up's whole N in one. `raster` and `small_max` as
 // gemm_l0's.
 void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
                   const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster = false,

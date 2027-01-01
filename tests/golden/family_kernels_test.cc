@@ -5,9 +5,10 @@
 // position; a chat saved and loaded; rounds of a drafter; files through the model's towers. A name that no file answers
 // fails the test (the exceptions: at the end of main). It needs every binary built: a kernel directory without its list
 // (kernels.list) skips it, as a checkpoint that is not there does.
-//   family_kernels_test <snapshot> [--once] [--counts] [--picture F] [--sound F] and family_run.h's options
+//   family_kernels_test <snapshot> [--once] [--counts] [--picture F] [--sound F] [--asked F] and family_run.h's options
 // --once: the first walk alone, of every request at a common length. --counts: the lists of 5 to 7 and 9 to 15 requests
-// too, for a model that names binaries by the number of requests in a list.
+// too, for a model that names binaries by the number of requests in a list. --asked: the names asked for are added to the file F,
+// one a line: what no model asks for stands in kernels.list and in none of these.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -185,10 +186,10 @@ void rounds(Run& t) {
           nodes.emplace_back(offered.size(), uint8_t(0));
           for (uint32_t i = 0; i < offered.size(); ++i) nodes.back()[i] = uint8_t(i);
         }
-        std::vector<mqb::berghain::Run> runs;
+        std::vector<mqb::andermatt::Run> runs;
         for (uint32_t i = 0; i < m; ++i) runs.push_back({who[i], blocks[i], {}});
         const Ids next = t.step(runs);
-        std::vector<mqb::berghain::Keep> keeps;
+        std::vector<mqb::andermatt::Keep> keeps;
         for (uint32_t i = 0, row = 0; i < m; row += uint32_t(blocks[i].size()), ++i) {
           if (drafted) d.checked(t.source(), who[i], nodes[i], {});
           keeps.push_back({who[i], 0, next[row], {}});
@@ -269,7 +270,7 @@ bool probe(const std::string& name) {
                                      "short_",     // a prompt's few rows on several cards
                                      "rows256_",   // muse's prompt calls of 256 rows
                                      "wave_",      // Qwen3.8's flash attention far into a prompt
-                                     // not the same bytes, a product that ends in what stands behind it (mqb/blocks/ended_product.h):
+                                     // not the same bytes, a product that ends in what stands behind it (mqb/blocks/prompt_product.h):
                                      "silu_tab_", "relu2_", "sum_"})
     if (name.starts_with(use)) return built(name.substr(use.size()));
   // ... and one shape of the rows of int8 codes times a packed 4-bit weight (kernels::linear::packed4_codes_variant)
@@ -312,17 +313,18 @@ bool probe(const std::string& name) {
 
 int main(int argc, char** argv) {
   Files files;
+  std::string names;
   bool once = false, counts = false;
   const Args args(argc, argv, [&](int& i) {
     const std::string_view a = argv[i];
     if (a == "--once") return once = true;
     if (a == "--counts") return counts = true;
-    if ((a != "--picture" && a != "--sound") || i + 1 >= argc) return false;
-    (a == "--picture" ? files.picture : files.sound) = argv[++i];
+    if ((a != "--picture" && a != "--sound" && a != "--asked") || i + 1 >= argc) return false;
+    (a == "--picture" ? files.picture : a == "--sound" ? files.sound : names) = argv[++i];
     return true;
   });
   if (args.files.empty()) {
-    std::fprintf(stderr, "usage: family_kernels_test <snapshot> [--once] [--counts] [--picture F] [--sound F] and family_run.h's options\n");
+    std::fprintf(stderr, "usage: family_kernels_test <snapshot> [--once] [--counts] [--picture F] [--sound F] [--asked F] and family_run.h's options\n");
     return 2;
   }
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens
@@ -375,6 +377,10 @@ int main(int argc, char** argv) {
     failed = e.what();
   }
   kernels::record_asked(nullptr);
+  if (std::ofstream out; !names.empty()) {
+    out.open(names, std::ios::app);
+    for (const std::string& name : asked) out << name << "\n";
+  }
   // the int8 weights a pass reads from a repository of their own, not downloaded: a checkpoint that is not there
   if (failed.contains("not in local HF cache")) {
     std::printf("SKIP: %s\n", failed.c_str());

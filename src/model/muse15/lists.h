@@ -8,9 +8,12 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "model/model_family.h"
+#include "model/muse15/share.h"
+#include "mqb/andermatt/lists.h"
 #include "mqb/blocks/control.h"
 #include "mqb/draft_tree/rows.h"
 
@@ -20,15 +23,17 @@ namespace model::muse {
 inline constexpr uint32_t kHalf = 16;
 inline constexpr uint32_t kMostRows = 2 * kHalf;
 
-// What of the build decides the table: the same files for every card of a copy.
-struct Built {
-  bool rows32 = false;        // the linears take 32 rows at once; every other launch of a step is of 16 rows at most
-  bool tree8 = false, tree16 = false;   // the kernels that read a row's keys by its path, and the mover of a kept path
-  uint32_t most = UINT32_MAX;   // the most rows of a step that what stands beside the model takes (CopyAsk::step_rows)
+// The binaries of the launches that find a row's place and read its keys, by the rows of a list at a share's widths.
+struct Names {
+  std::string prep_ring, prep_pages, attn_ring, attn_pages;
 };
+Names names(const Dims& share, uint32_t rows);
+// What a tree list's kernels add to the name of the chain list's.
+inline constexpr const char* kTreeForm = "_TREE";
 
-// The copy's lists. The first is the plain step (a prompt's head leaves its answers where that step's row lies).
-std::vector<ListRow> lists(uint32_t requests, const Built& built);
+// The copy's lists, the same on every card. The first is the plain step (a prompt's head leaves its answers where that step's
+// row lies).
+std::vector<ListRow> lists(const Dims& share, const mqb::andermatt::ListsAsk& ask);
 // Whether a list takes draft trees.
 bool has_trees(std::span<const ListRow> table);
 
@@ -44,8 +49,7 @@ struct Fill {
   // all of them (attention_step_fp32_shared), the same bits as the plain form.
   uint32_t variant = 0;
 };
-// `stride`: the positions a request's part of the page table covers; `requests` and `max_len`: the copy's. Throws, with
-// nothing written, where a run does not fit the list or the copy.
-Fill fill(const ListRow& list, std::span<const StepRun> runs, uint32_t stride, uint32_t requests, uint32_t max_len);
+// `stride`: the positions a request's part of the page table covers. The card engine has held the runs to the list and the copy.
+Fill fill(const ListRow& list, std::span<const StepRun> runs, uint32_t stride);
 
 }  // namespace model::muse

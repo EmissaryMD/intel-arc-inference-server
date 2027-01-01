@@ -26,6 +26,11 @@ inline std::string argmax_stage2_variant(unsigned M = 1) {
 }
 
 // experts_step_table K splits, Flash-Next's; the CPU expert route (src/mqb/experts/cpu/expert_q4_run.h) sums in this order, bitwise.
+// Over a vocabulary of `columns` that are all real ids: stage 1 takes any number of rows, stage 2 up to 8, or 16 (`wide`).
+inline std::string argmax_every_id_stage1(unsigned columns) { return "head_argmax_stage1_V" + std::to_string(columns) + "_M1"; }
+inline std::string argmax_every_id_stage2(unsigned columns, bool wide) {
+  return "head_argmax_stage2_V" + std::to_string(columns) + (wide ? "_W16" : "");
+}
 inline constexpr unsigned kArgmaxChunk = 1024, kArgmaxWg = 256;
 inline constexpr unsigned argmax_groups() { return (kFlashNext.vocab + kArgmaxChunk - 1) / kArgmaxChunk; }   // 243
 inline std::string argmax1_variant(unsigned M) { return argmax_stage1_variant(M, kVocabUsed); }   // head_argmax_stage1_M1

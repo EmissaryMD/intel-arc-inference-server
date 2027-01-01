@@ -19,6 +19,8 @@ using model::ListKey;
 using model::ListRole;
 using model::ListRow;
 using namespace model::qwen4;
+using mqb::andermatt::Drafter;
+using mqb::andermatt::ListsAsk;
 
 namespace {
 int failures = 0;
@@ -35,8 +37,8 @@ std::string at;
 // a run (from slot row0 / 3 on, a third of its rows), its keys' slots, the rows a half of the pending ones and a ring hold.
 void reach(const Lists& t, const ListKey& k) {
   static std::mt19937 random(7);
-  const uint32_t rows = t.form(k).rows, states = t.tree_rows() / 3;
-  CHECK(rows <= kTreeKeys && rows <= t.tree_rows());
+  const uint32_t rows = t.form(k).rows, states = t.most(ListRole::Tree) / 3;
+  CHECK(rows <= kTreeKeys && rows <= t.most(ListRole::Tree));
   std::vector<int> owner(states, -1);
   for (uint32_t p = 0; p < t.places(k); ++p) {
     const uint32_t r0 = t.first(k, p), width = t.width(k, p);
@@ -79,7 +81,11 @@ ListKey key(uint32_t list, uint32_t n) {
   return k;
 }
 
-void hold(const Lists& t, const ListsAsk& ask) {
+void hold(const Lists& t, const ListsAsk& ask, bool ids) {
+  const bool head = ask.drafter == Drafter::Head;
+  uint32_t deepest = 1;   // the most rows of one request's list of chains
+  for (const ListRow& r : t.rows)
+    if (r.role == ListRole::Step && r.most == 0) deepest = std::max(deepest, r.rows);
   CHECK(t.rows.size() == t.forms.size());
   bool wide = false, first = false;
   std::set<uint32_t> own, steps;
@@ -90,7 +96,7 @@ void hold(const Lists& t, const ListsAsk& ask) {
     const ListKey k = key(i, r.most ? uint32_t(r.deal.size()) : 1);
     CHECK(f.tree == (r.role == ListRole::Tree));
     if (r.role == ListRole::Tree) {
-      CHECK(ask.trees && !ask.head && !ask.deterministic && !r.exact);
+      CHECK(ask.trees && !head && !ask.deterministic && !r.exact);
       CHECK(f.rows == r.rows && std::accumulate(r.deal.begin(), r.deal.end(), 0u) <= r.rows);
       steps.insert(r.rows);
       // the list of chains beside it takes the same requests
@@ -110,11 +116,11 @@ void hold(const Lists& t, const ListsAsk& ask) {
       CHECK(r.paged == (r.most == 0 && ask.requests > 1));   // one pool: a request's pages lie in any order
       if (r.most == 0) {
         CHECK(r.deal.size() == 1 && r.deal[0] == r.rows);
-        CHECK(r.rows <= t.deepest);
+        CHECK(r.rows <= deepest);
         CHECK(f.form == (r.upto ? Form::First : r.rows <= kVerifyRows ? Form::Rows : Form::Wide));
         first = first || r.upto == 1;
         // one list at every position: with the head, position 0 has its own
-        if (!r.upto) CHECK(own.insert(r.rows).second && r.from == (ask.head ? 1u : 0u));
+        if (!r.upto) CHECK(own.insert(r.rows).second && r.from == (head ? 1u : 0u));
       } else {
         CHECK(f.form == Form::Shared && r.bound && r.kept_sets == kKeptSets);
         CHECK(r.most == r.deal.size() && r.most <= ask.requests && r.least >= 2 && r.least <= r.most);
@@ -129,7 +135,7 @@ void hold(const Lists& t, const ListsAsk& ask) {
           next += t.width(k, p);
           CHECK(t.rings(k, p) == (t.width(k, p) > kVerifyRows));
           // a run shorter than its place leaves the rest of it idle: a place is a verify's rows, or the run's
-          CHECK(t.width(k, p) <= std::max(t.deepest, kVerifyRows));
+          CHECK(t.width(k, p) <= std::max(deepest, kVerifyRows));
         }
       }
       for (uint32_t p = 0; p < t.places(k); ++p) wide = wide || t.rings(k, p);
@@ -137,20 +143,20 @@ void hold(const Lists& t, const ListsAsk& ask) {
       CHECK(f.form == Form::Best && ++best[r.rows] == 1);
     }
   }
-  CHECK(first == ask.head);
+  CHECK(first == head);
   // every count of rows up to the deepest the drafts ask for within the four of a plain verify
   for (uint32_t M = 1; M <= std::min(ask.draft_most, kMaxDraft) + 1; ++M) CHECK(own.contains(M));
   // the candidates of every step's rows, or of none
-  for (const uint32_t M : steps) CHECK(best.contains(M) == bool(ask.best));
+  for (const uint32_t M : steps) CHECK(best.contains(M) == ids);
   CHECK(std::ranges::is_sorted(t.stages));
 
-  CHECK(t.rows.at(t.settle_list).role == ListRole::Settle);
-  CHECK((t.rings_list != UINT32_MAX) == wide);
-  CHECK((t.path_list != UINT32_MAX) == (t.tree_rows() != 0));
-  if (t.tree_rows() != 0) CHECK(t.rows[t.path_list].role == ListRole::Keep && t.forms[t.path_list].form == Form::Path);
-  if (wide) CHECK(t.rows[t.rings_list].role == ListRole::Keep && t.rows[t.rings_list].kept == ListRow::kAny);
-  CHECK((t.head_row_list != UINT32_MAX) == ask.head);
-  for (uint32_t kept = 1; ask.head && kept <= t.deepest; ++kept) {
+  CHECK(t.rows.at(t.find(Form::Settle)).role == ListRole::Settle);
+  CHECK(t.has(Form::Rings) == wide);
+  CHECK(t.has(Form::Path) == (t.most(ListRole::Tree) != 0));
+  if (t.most(ListRole::Tree) != 0) CHECK(t.rows[t.find(Form::Path)].role == ListRole::Keep && t.forms[t.find(Form::Path)].form == Form::Path);
+  if (wide) CHECK(t.rows[t.find(Form::Rings)].role == ListRole::Keep && t.rows[t.find(Form::Rings)].kept == ListRow::kAny);
+  CHECK(t.has(Form::HeadRow) == head);
+  for (uint32_t kept = 1; head && kept <= deepest; ++kept) {
     const ListRow& r = t.rows.at(t.head_row(kept));
     CHECK(r.role == ListRole::Keep && r.kept == kept && t.forms[t.head_row(kept)].form == Form::HeadRow);
   }
@@ -173,16 +179,17 @@ int main() {
                        std::to_string(drafts) + " drafts" + (head ? ", head" : "") + (host ? ", host experts" : "") +
                        (deterministic ? ", deterministic" : "") + (built ? "" : ", nothing optional built") +
                        (trees ? ", trees" : "");
-                  ListsAsk ask{.cards = cards, .requests = n, .head = head, .draft_most = drafts, .trees = trees,
-                               .host_experts = host,
-                               .deterministic = deterministic, .built = [built](const std::string&) { return built; }};
-                  hold(lists_of(*d, ask), ask);
-                  ask.best = [](uint32_t) { return true; };
-                  const Lists t = lists_of(*d, ask);
-                  hold(t, ask);
+                  const auto drafter = head ? Drafter::Head : drafts != 0 ? Drafter::Block : Drafter::None;
+                  const ListsAsk ask{.cards = cards, .requests = n, .drafter = drafter, .draft_most = drafts, .trees = trees,
+                                     .host_experts = host, .deterministic = deterministic,
+                                     .built = [built](const std::string&) { return built; }};
+                  const auto best = [](uint32_t) { return true; };
+                  hold(lists_of(*d, ask), ask, false);
+                  const Lists t = lists_of(*d, ask, best);
+                  hold(t, ask, true);
                   ++tables;
                   // one request alone, and the most at once, branch where the kernels are there
-                  if (trees && built && !head && !deterministic) {
+                  if (trees && built && drafter == Drafter::Block && !deterministic) {
                     ++branched;
                     CHECK(std::ranges::any_of(t.rows, [](const ListRow& r) { return r.role == ListRole::Tree && !r.most; }));
                     if (n > 1 && !host)
@@ -200,8 +207,8 @@ int main() {
                     }
                   if (head) {   // in the lists of the same drafts without the head, none of its own
                     ListsAsk plain = ask;
-                    plain.head = false;
-                    CHECK(several(t) == several(lists_of(*d, plain)));
+                    plain.drafter = Drafter::Block;
+                    CHECK(several(t) == several(lists_of(*d, plain, best)));
                   }
                 }
   std::printf("qwen4_lists_test: %zu tables, %zu shared steps, %zu with trees, %d failures\n", tables, shared, branched,

@@ -13,8 +13,8 @@
 
 #include "l0/cmdlist.h"
 #include "model/qwen4/checkpoint.h"
+#include "model/qwen4/expert_forms.h"
 #include "model/qwen4/tensors.h"
-#include "mqb/experts/addresses.h"
 #include "mqb/loader/load.h"
 #include "mqb/loader/snapshot.h"
 
@@ -36,7 +36,7 @@ void check_served(const Qwen4ExpDesc& d, const LoadAsk& ask, const mqb::loader::
   if (d.forms.int8() && !ask.placement.tp)
     throw std::runtime_error(std::format("{}: the int8 (W8A16) export's weights are {:.1f} GB, more than one 32 GB card holds - run "
                                          "it on two cards (--parallel tp) or four (--parallel replica-tp)", name,
-                                         q4_device_weight_bytes(d, Q4Placement::one(d), 0, true, false) / 1e9));
+                                         (q4_device_weight_bytes(d, Q4Placement::one(d), 0, true, false) + q4_expert_weights(d, 0, 1)) / 1e9));
   if (d.forms.any_int3() && !ask.placement.tp)
     throw std::runtime_error(name + ": int3 routed experts run under --parallel tp only (the int3 export does not fit one 32 GB card "
                              "with every expert resident, and the CPU route computes int4 experts only)");
@@ -107,22 +107,19 @@ std::vector<uint32_t> words_of(size_t block) {
   return at;
 }
 
-// A card's table of the blocks' addresses, and each layer's mirror. `c`: the card's part of the model.
-void address(l0::Context& ctx, Q4DevicePart& p, const Qwen4ExpDesc& c, const mqb::experts::Tier& tier) {
-  const uint32_t E = c.experts;
-  std::vector<uint64_t> rows;
-  for (uint32_t l = 0; l < c.layers; ++l) {
-    Q4Layer& L = p.layers[l];
-    const size_t up = q4_gate_up_block_bytes(c, l), down = q4_down_block_bytes(c, l), host = E - tier.n_vram(l);
-    mqb::experts::add_layer(p.experts, rows, tier, l,
-                            {.gate_up = L.gate_up.ptr(), .down = L.down.ptr(), .host = host ? L.mirror.ptr() : nullptr,
-                             .gate_up_bytes = up, .down_bytes = down});
-  }
-  p.expert_table = on_card(ctx, rows);
-  p.experts.shape = {.experts = E, .per_row = c.top_k, .hidden = c.hidden, .inter = c.moe_inter,
-                     .route_words = kRouteWords, .slots = c.top_k + 1};   // the shared expert's sums behind the routed ones'
-  p.experts.table = p.expert_table->ptr();
-  for (uint32_t l = 0; l < c.layers; ++l) p.layers[l].expert_row = p.expert_table->as<uint8_t>() + size_t(l) * 2 * E * 8;
+// Where the blocks of a card's experts lie. `one`: the model on `cards` cards.
+void place_experts(l0::Context& ctx, Q4DevicePart& p, const Qwen4ExpDesc& one, uint32_t cards, const mqb::experts::Tier& tier) {
+  std::vector<mqb::experts::Routed::Slots> layers;
+  p.experts = {routed_of(one, cards), {p.device, cards}};
+  const auto add = [&](const Q4Layer& L, const Qwen4ExpDesc& of) {
+    if (!p.experts.here(uint32_t(layers.size()))) return layers.push_back({});
+    layers.push_back({.up = L.gate_up.ptr(), .down = L.down.ptr(), .host = L.mirror.ptr(), .shared_up = L.shared.ptr(),
+                      .shared_down = static_cast<const uint8_t*>(L.shared.ptr()) + q4_shared_gate_up_bytes(of)});
+  };
+  const Qwen4ExpDesc card = q4_card(one, p.device, cards);
+  for (uint32_t l = 0; l < p.layers.size(); ++l) add(p.layers[l], p.experts.widths(l).split ? card : one);
+  if (p.mtp) add(*p.mtp, q4_mtp_desc(one));
+  p.experts.placed(ctx, tier, layers);
 }
 }  // namespace
 
@@ -174,33 +171,19 @@ Q4LoadedModel load(std::span<l0::Context* const> cards, const std::string& dir, 
     p.device = r;
     p.end = d.layers;
     const mqb::experts::Tier &tier = r ? m.tier1 : m.tier;
-    tables.push_back(table_of(p, d, {.max_len = ask.max_len, .head = ask.head}, tier, {r, n}, checkpoint));
+    const mqb::experts::Facts facts = routed_of(d, n);
+    tables.push_back(table_of(p, d, {.max_len = ask.max_len, .head = ask.head}, mqb::experts::residence(facts, r, n, tier.vram), {r, n}, checkpoint));
     of.push_back(&tables.back());
-    if (share) {
-      const Q4DevicePart& theirs = share->parts[r];
-      const mqb::experts::Tier& t = r ? share->tier1 : share->tier;
-      const auto take = [](Slot& to, const Slot& from) {
-        if (to.bytes() == 0) return;
-        if (from.bytes() != to.bytes()) throw std::logic_error("another copy's host memory holds other weights than this one's");
-        to.plane = from.plane;
-        to.filled = true;
-      };
-      take(p.embed, theirs.embed);
-      for (uint32_t l = 0; l < d.layers && !d.dense(); ++l)
-        if (std::ranges::equal(std::span(tier.vram).subspan(size_t(l) * E, E), std::span(t.vram).subspan(size_t(l) * E, E)))
-          take(p.layers[l].mirror, theirs.layers[l].mirror);
-    }
     if (d.dense()) continue;
-    const Qwen4ExpDesc c = n > 1 ? q4_tp_card(d, r) : d;
     for (uint32_t l = 0; l < d.layers; ++l) {
-      words.push_back({words_of(q4_gate_up_block_bytes(c, l)), words_of(q4_down_block_bytes(c, l))});
+      const mqb::blocks::ExpertFormat::Bytes one = mqb::experts::expert_bytes(facts, l, n);
+      words.push_back({words_of(one.up), words_of(one.down)});
       first.push_back(uint32_t(p.check_idx.size()));
+      if (!mqb::experts::lies(facts, l, n).on(r)) continue;
       for (uint32_t i = 0; i < 2 * E; ++i)
         for (const uint32_t at : words.back()[i / E]) p.check_idx.push_back(l * 2 * E + i), p.check_off.push_back(at);
     }
     p.check_words.resize(p.check_idx.size());
-    // experts another copy has in host memory are not packed again: their words are that copy's
-    if (share && share->parts[r].check_idx == p.check_idx) p.check_words = share->parts[r].check_words;
   }
   // an expert's words, as its block passes on the way to the card
   const auto item = [&](uint32_t r, const mqb::loader::Fill& f, uint32_t e, std::span<const uint8_t> block) {
@@ -226,17 +209,16 @@ Q4LoadedModel load(std::span<l0::Context* const> cards, const std::string& dir, 
     const mqb::experts::Tier& tier = r ? m.tier1 : m.tier;
     p.rope_bytes = p.rope.bytes();
     p.bytes = tables[r].bytes(mqb::loader::Place::Card) - p.rope_bytes - p.hc_sig.bytes();
-    for (Q4Layer& L : p.layers) L.shared_down_offset = d.dense() ? 0 : q4_shared_gate_up_bytes(c);
-    if (p.mtp && !d.dense()) p.mtp->shared_down_offset = q4_shared_gate_up_bytes(q4_mtp_desc(d));
     size_t in_host = 0;
     if (!d.dense()) {
       for (const Q4Layer& L : p.layers)
         if (!L.mirror.filled) m.mirror_bytes += L.mirror.bytes();
-      in_host = host_bytes(tier, c);
-      address(*cards[r], p, c, tier);
+      place_experts(*cards[r], p, d, n, tier);
+      in_host = mqb::experts::host_bytes(p.experts.facts(), r, n, tier);
     }
     // the plan's count of the same buffers
-    const size_t want = q4_device_weight_bytes(c, Q4Placement::one(c), 0, true, false) + (p.mtp ? q4_mtp_bytes(d) : 0) - in_host;
+    const size_t want = q4_device_weight_bytes(c, Q4Placement::one(c), 0, true, false) + q4_expert_weights(d, r, n) +
+                        (p.mtp ? q4_mtp_bytes(d) : 0) - in_host;
     if (p.bytes != want)
       throw std::logic_error(std::format("card {} holds {} B of weights, and the plan counted {}", r, p.bytes, want));
   }

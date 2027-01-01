@@ -12,6 +12,7 @@ struct Recorder {
   virtual ~Recorder() = default;
   virtual void run(const Binding& b, const ArgList& a) = 0;
   virtual void copy(void* dst, const void* src, size_t bytes) = 0;
+  virtual void fill(void* dst, uint32_t word, size_t bytes) = 0;
   // Events: signalled behind what is recorded, waited for in front of what follows.
   virtual void signal(ze_event_handle_t) = 0;
   virtual void wait(ze_event_handle_t) = 0;

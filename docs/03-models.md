@@ -364,7 +364,7 @@ From `config.json` and `src/model/muse15/sizes.h`; the loader checks them agains
 | Sliding-window KV rings (fixed per request) | `39 layers * 8,192 slots * 2 KV heads * 128 * 2 (K,V) * 2 B` | **327.16 MB** (prefix snapshot keeps 2,047 rows = 81.75 MB) |
 | Global KV cache per position (4-bit packed) | `13 layers * 2 KV heads * (128/2 * 2 + 8 * 4) B` = `13 * 320 B` | **4,160 B / pos** (4.36 GB at 1,048,576 positions) |
 | RoPE table (fp32 cos/sin) | `max_len * 128 * 4 B` | 512 B / pos (536.9 MB at 1,048,576 positions) |
-| Vision tower (when `--vision on`) | 50-layer quantized ViT + adapter + projection + scratch | 2.08 GB (depends on `--vision-max-pixels`) |
+| Vision tower (when `--vision on`) | 50-layer quantized ViT + adapter + projection + scratch | 2.13 GB (depends on `--vision-max-pixels`) |
 
 ### Comparison with Qwen3.8-27B
 

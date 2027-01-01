@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "kernels/media/kernels.h"
+#include "mqb/media_tower/settings.h"
 #include "mqb/media_tower/units.h"
 #include "mqb/media_tower/weights.h"
 #include "mqb/prefill/context.h"
@@ -28,6 +29,7 @@ struct Scratch {
   static constexpr uint32_t kChunk = 2048;
   uint32_t rows = 0, chunk = 0;   // the rows the buffers hold, a multiple of 256; the rows of a chunk
   size_t x = 0, xn = 0, qkv = 0, slab = 0, sums = 0, act = 0, out = 0, in = 0;
+  Stream stream = Stream::Bf16;   // the residual's values
   size_t bytes = 0;               // of the allocation, with what a tower puts behind these
 };
 struct ScratchAsk {
@@ -35,6 +37,7 @@ struct ScratchAsk {
   uint32_t hidden = 0, heads = 0, head_dim = 0;
   size_t x_least = 0, xn_least = 0;               // values the projector reads of them, past the rows
   size_t slab = 0;                                // values of a weight unpacked before its product; 0: none
+  Stream stream = Stream::Bf16;
   uint32_t sums = 0, act = 0, out = 0, in = 0;    // the widest product, activation, a row, a patch
 };
 Scratch scratch(Cut& cut, const ScratchAsk& ask);
@@ -43,7 +46,8 @@ Scratch scratch(Cut& cut, const ScratchAsk& ask);
 struct Body {
   uint32_t hidden = 0, heads = 0, head_dim = 0;
   uint32_t mlp = 0;                 // as the second product reads it (pad_k)
-  const char* norm = nullptr;       // the builds: the layer norm (media_layer_norm), the attention (media_flash_attn) ...
+  const char* norm = nullptr;       // the builds: the layer norm (media_layer_norm; the one over fp32 rows is named
+                                    // `_fp32` behind it), the attention (media_flash_attn) ...
   const char* attention = nullptr;
   uint32_t queries = 0;             // ... and the rows a work-group of it takes
   Epi act = Epi::GeluTanh, add = Epi::Resid;
@@ -67,6 +71,8 @@ class Walk {
 
   uint16_t* at(size_t off) const { return reinterpret_cast<uint16_t*>(memory_ + off); }
   uint16_t* x() const { return at(at_.x); }
+  bool fp32() const { return at_.stream == Stream::Fp32; }   // x() holds fp32 rows while the layers run
+  uint16_t* x_row(uint32_t row, uint32_t hidden) const { return at(at_.x + size_t(row) * hidden * (fp32() ? 4 : 2)); }
   uint16_t* xn() const { return at(at_.xn); }
   uint16_t* qkv() const { return at(at_.qkv); }
   uint16_t* slab() const { return at(at_.slab); }
@@ -93,8 +99,12 @@ class Walk {
     product(in, rows, K, weight, kernels::media::epi_sums(e, N));
     finish(e, rows, N, bias, to, scale);
   }
-  void norm(const char* build, const uint16_t* from, uint16_t* to, const uint16_t* weight, const uint16_t* bias,
+  void norm(const std::string& build, const uint16_t* from, uint16_t* to, const uint16_t* weight, const uint16_t* bias,
             uint32_t rows);
+  // The norm of x()'s rows, as the layers keep them.
+  void norm_x(const char* build, uint16_t* to, const uint16_t* weight, const uint16_t* bias, uint32_t rows) {
+    norm(fp32() ? std::string(build) + "_fp32" : std::string(build), x(), to, weight, bias, rows);
+  }
 
   // The patches [n][dim] from host memory through their embedding `weight` (N = hidden) a chunk at a time, padded with
   // zeros to pad_k(dim); f(first, count) records what makes rows of the sums.
@@ -124,9 +134,10 @@ class Walk {
   void layers(const Body& b, std::span<const Layer> all, uint32_t rows, Weight&& weight, Split&& split,
               Segments&& segments, Behind&& behind) {
     const uint32_t H = b.hidden;
+    const Epi add = fp32() ? Epi::ResidFp32 : b.add;
     for (uint32_t l = 0; l < all.size(); ++l) {
       const Layer& a = all[l];
-      norm(b.norm, x(), xn(), a.norm1, a.norm1_bias, rows);
+      norm_x(b.norm, xn(), a.norm1, a.norm1_bias, rows);
       const uint16_t* w = weight(l, Product::Qkv);
       chunks(rows, [&](uint32_t r0, uint32_t r) {
         product(xn() + size_t(r0) * H, r, H, w, 3 * H);
@@ -136,14 +147,14 @@ class Walk {
       for (const Segment& s : segments(l)) attend(b, s);
       w = weight(l, Product::Attention);
       chunks(rows, [&](uint32_t r0, uint32_t r) {
-        linear(xn() + size_t(r0) * H, r, H, w, H, a.out_bias, b.add, x() + size_t(r0) * H, a.scale1);
+        linear(xn() + size_t(r0) * H, r, H, w, H, a.out_bias, add, x_row(r0, H), a.scale1);
       });
-      norm(b.norm, x(), xn(), a.norm2, a.norm2_bias, rows);
+      norm_x(b.norm, xn(), a.norm2, a.norm2_bias, rows);
       chunks(rows, [&](uint32_t r0, uint32_t r) {
         const uint16_t* up = weight(l, Product::Up);
         linear(xn() + size_t(r0) * H, r, H, up, b.mlp, a.up_bias, b.act, act());
         const uint16_t* down = weight(l, Product::Down);
-        linear(act(), r, b.mlp, down, H, a.down_bias, b.add, x() + size_t(r0) * H, a.scale2);
+        linear(act(), r, b.mlp, down, H, a.down_bias, add, x_row(r0, H), a.scale2);
       });
       behind(l);
     }
@@ -157,6 +168,8 @@ class Walk {
   // `runs`: the rows lie in another order on the card, {the row they go to, how many} one run behind the other.
   void keep(std::vector<media_tower::Tower::Stage>* stages, std::string name, const uint16_t* from, uint32_t rows,
             uint32_t width, std::span<const Segment> runs = {});
+  void keep_x(std::vector<media_tower::Tower::Stage>* stages, std::string name, uint32_t rows, uint32_t width,
+              std::span<const Segment> runs = {});
 
   mqb::prefill::Context cx;
 

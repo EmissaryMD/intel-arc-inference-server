@@ -46,7 +46,6 @@ constexpr uint32_t kRequests = 16, kWidth = 4;
 
 struct TestTaps final : Taps {
   uint32_t layers_[2] = {1, 3};
-  std::vector<std::pair<Request, std::vector<uint32_t>>> heard;
   TapRows rows() const override { return {layers_, 2, 8, 0}; }
   bool here() const override { return true; }
   const void* step_taps(const model::ListKey&) const override { return this; }
@@ -56,9 +55,6 @@ struct TestTaps final : Taps {
   const model::CardSeat::Landing* landing(uint32_t) const override { return nullptr; }
   uint32_t max_len() const override { return 4096; }
   uint32_t requests() const override { return kRequests; }
-  void drafted(Request r, uint32_t, std::span<const uint32_t> ids) override {
-    heard.push_back({r, {ids.begin(), ids.end()}});
-  }
 };
 
 // A list a test part hands out: a real recorded list, known by its name.
@@ -407,6 +403,8 @@ struct TestCards final : Cards {
   std::vector<std::pair<uint32_t, const void*>> waited;   // the saves waited for: card, bytes
   void saved(uint32_t card, const void* base, size_t) override { waited.push_back({card, base}); }
   void retap() override { ++retaps; }
+  std::vector<std::pair<Request, std::vector<uint32_t>>> heard;   // the drafts that were final
+  void drafted(Request r, uint32_t, std::span<const uint32_t> ids) override { heard.push_back({r, {ids.begin(), ids.end()}}); }
   std::vector<model::CardSeat> crossings(const model::CrossingAsk&) override {
     ++crossed;
     std::vector<model::CardSeat> v(count());
@@ -585,10 +583,8 @@ void test_block(std::span<l0::Context* const> ctx) {
     CHECK(few.size() < t.size() && std::equal(first.begin(), first.end(), few.ids.begin()));
     CHECK(std::ranges::equal(c.spec.offer(b, k.request).ids, ids));   // and without branches again
   }
-  for (auto& t : c.taps_own) {
-    CHECK_EQ(t->heard.size(), size_t(9));
-    CHECK_EQ(t->heard[0].second.size(), size_t(3));
-  }
+  CHECK_EQ(c.cards.heard.size(), size_t(9));
+  CHECK_EQ(c.cards.heard[0].second.size(), size_t(3));
   // what the model kept: a request's expected odds follow it
   const double before = c.spec.expect(b, 0)[2];
   CHECK_NEAR(c.spec.expect(b, 0)[0], Rate::kStart, 1e-12);

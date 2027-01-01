@@ -93,6 +93,13 @@ uint8_t* TappedPrompts::at(const prefill::Chunk& chunk, const prefill::Part& par
   return r == kNone ? nullptr : static_cast<uint8_t*>(memory(chunk.index)) + facts_.rows.at(r);
 }
 
+std::vector<TappedPrompts::Tap> TappedPrompts::of(const prefill::Chunk& chunk) const {
+  std::vector<Tap> out;
+  for (const prefill::Part& p : chunk.parts)
+    if (uint8_t* const to = at(chunk, p)) out.push_back({{p.row0 + p.tap0, p.rows - p.tap0}, row(p), to});
+  return out;
+}
+
 prefill::PromptUnits::Staged TappedPrompts::staged(const prefill::Chunk& chunk, const prefill::Part& part, void* scratch,
                                                   size_t scratch_bytes) const {
   uint8_t* const rows = at(chunk, part);

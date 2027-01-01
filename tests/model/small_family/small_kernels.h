@@ -3,6 +3,7 @@
 // model's arithmetic, one value at a time, the rows that cross between the cards, and the module that
 // names the kernels.
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -39,27 +40,33 @@ constexpr float logit(uint32_t x, uint32_t s, uint32_t id) {
   return float((v ^ v >> 13) >> 8);
 }
 constexpr uint32_t width_of(model::KvForm kv) { return kv == model::KvForm::Int8 ? 1 : 4; }
-// The routed experts over a row's embedding x: two of sixteen by x and one more for every row, each a sum over an inner
-// width that the cards cut between them (small_experts.h).
-constexpr uint32_t kExperts = 16, kChosen = 2, kSlots = kChosen + 1, kInner = 4;
-constexpr uint32_t up_of(uint32_t e, uint32_t i) { return (e * 0x9E3779B1u + i * 0x85EBCA6Bu) | 1u; }
-constexpr uint32_t down_of(uint32_t e, uint32_t i) { return e * 0xC2B2AE35u ^ i * 0x27D4EB2Fu; }
-constexpr std::array<uint32_t, kChosen> chosen_by(uint32_t x) {
-  const uint32_t a = x >> 7 & 15;
-  return {a, (a + 1 + (x >> 13) % 15) & 15};
+// The routed experts over a row's embedding x, layers of them beside each other: two of a layer's sixteen by x and the layer's
+// word, and one more for every row, each a sum over an inner width that lies on the cards as small_experts.h says.
+constexpr uint32_t kExpertLayers = 5, kExperts = 16, kChosen = 2, kSlots = kChosen + 1, kInner = 4;
+constexpr uint32_t word_of(uint32_t layer) { return layer * 0x51ED270Bu; }
+constexpr uint32_t up_of(uint32_t layer, uint32_t e, uint32_t i) { return ((layer * kSlots * kExperts + e) * 0x9E3779B1u + i * 0x85EBCA6Bu) | 1u; }
+constexpr uint32_t down_of(uint32_t layer, uint32_t e, uint32_t i) { return (layer * kSlots * kExperts + e) * 0xC2B2AE35u ^ i * 0x27D4EB2Fu; }
+constexpr std::array<uint32_t, kChosen> chosen_by(uint32_t x, uint32_t word) {
+  const uint32_t a = (x + word) >> 7 & 15;
+  return {a, (a + 1 + ((x + word) >> 13) % 15) & 15};
 }
 constexpr uint32_t experts_of(uint32_t x) {
   uint32_t sum = 0;
-  for (const uint32_t e : {chosen_by(x)[0], chosen_by(x)[1], kExperts})
-    for (uint32_t i = 0; i < kInner; ++i) sum += (x * up_of(e, i)) ^ down_of(e, i);
+  for (uint32_t l = 0; l < kExpertLayers; ++l)
+    for (const uint32_t e : {chosen_by(x, word_of(l))[0], chosen_by(x, word_of(l))[1], kExperts})
+      for (uint32_t i = 0; i < kInner; ++i) sum += (x * up_of(l, e, i)) ^ down_of(l, e, i);
   return sum;
+}
+// What a row is off by where a prompt's int8 pass multiplies `kinds` in int8.
+constexpr uint32_t int8_part(uint32_t x, model::Forms<model::ProductKind> kinds) {
+  return (kinds.has(model::ProductKind::MixerIn) ? (x >> 9 & 3) + 1 : 0) + (kinds.has(model::ProductKind::Experts) ? (x >> 11 & 3) + 5 : 0);
 }
 struct Hidden {   // behind the last id of a history: what the head reads, and what the first layer read
   uint32_t x = 0, s = 0, in = 0;
 };
 class Walk {   // the model over a history, a row at a time
  public:
-  explicit Walk(uint32_t width) : width_(width) {}
+  explicit Walk(uint32_t width, uint32_t read = 0, model::Forms<model::ProductKind> kinds = {}) : width_(width), read_(read), kinds_(kinds) {}
   const Hidden& next(uint32_t id) {
     out_.in = embed(id);
     out_.x = out_.in + experts_of(out_.in);
@@ -68,6 +75,7 @@ class Walk {   // the model over a history, a row at a time
       g_[h] = head_state(g_[h], out_.in, h);
       out_.x += sum_[h] + g_[h];
     }
+    if (at_ < read_) out_.x += int8_part(out_.in, kinds_);
     out_.s = recur(out_.s, out_.x);
     ++at_;
     return out_;
@@ -75,12 +83,13 @@ class Walk {   // the model over a history, a row at a time
   const Hidden& now() const { return out_; }
 
  private:
-  uint32_t width_, at_ = 0;
+  uint32_t width_, read_, at_ = 0;
+  model::Forms<model::ProductKind> kinds_;
   Hidden out_{};
   std::array<uint32_t, kHeads> g_{}, sum_{};
 };
-inline Hidden hidden_of(std::span<const uint32_t> history, uint32_t width) {
-  Walk w(width);
+inline Hidden hidden_of(std::span<const uint32_t> history, uint32_t width, uint32_t read = 0, model::Forms<model::ProductKind> kinds = {}) {
+  Walk w(width, read, kinds);
   for (uint32_t id : history) w.next(id);
   return w.now();
 }
@@ -105,7 +114,18 @@ void put(uint8_t* p, const T& v) {
 // card each way. A card that sends to nobody (one card) records nothing.
 void send(l0::Module& m, l0::CmdList& into, void* partial, const model::CardSeat::Landing& l);
 void take(l0::Module& m, l0::CmdList& into, void* partial, const model::CardSeat::Landing& l);
-void crossing_kernels();   // gives the stand-in driver the two
+void crossing_kernels(bool words);   // gives the stand-in driver the two; `words`: Options::word_boxes
+// Old words in both turns of a landing of Options::word_boxes, while nothing runs. From then on a card sends into a box once
+// it is empty: a reader is there before the sender, which is the order an old word harms.
+void leave_words(void* landing);
+// Whether `ms` milliseconds have passed since a launch first asked, for a kernel that lets its list stand so long.
+class Pause {
+ public:
+  bool over(const ze_null::Launch& l, uint32_t ms);
+
+ private:
+  std::atomic<uint32_t> at_{0};   // 0: nobody asked; 1: it runs; 2: it is over
+};
 
 std::string module_file();   // the file of the kernels' module: the stand-in compiles nothing, any bytes are a binary
 

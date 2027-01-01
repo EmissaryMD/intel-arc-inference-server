@@ -52,7 +52,7 @@ struct Card {
 Card card(const Files& files, uint32_t rank, bool draft) {
   Card c;
   const Mistral5Desc& d = nano();
-  c.t = std::make_unique<ld::Table>(table_of(c.w, d, draft, mqb::experts::whole(d.expert_blocks(), d.experts.count), {rank, kCards}, files));
+  c.t = std::make_unique<ld::Table>(table_of(c.w, d, draft, mqb::experts::residence(routed_of(d, kCards, draft), rank, kCards), {rank, kCards}, files));
   return c;
 }
 
@@ -96,8 +96,9 @@ void plans(const Files& released, const Files& int4) {
         const Model m = model_of(four ? int4 : released, d, ask, kCards);
         CHECK_EQ(m.dims.hadamard, four ? 128u : 0u);
         const size_t room = size_t(kCard - mqb::serve::kDefaultReserveGb * 1e9);
-        const std::vector<size_t> bytes(kCards, room);
-        const model::AtWidth start = at_width(m, bytes, size_t(100e9));
+        std::vector<size_t> spare;
+        for (uint32_t r = 0; r < kCards; ++r) spare.push_back(room - least(m, r).on_card());
+        const model::AtWidth start = at_width(m, spare, size_t(100e9));
         CHECK(start.fits && start.whole);   // no expert in host memory
         size_t most = 0;
         for (uint32_t r = 0; r < kCards; ++r) {
@@ -114,13 +115,6 @@ void plans(const Files& released, const Files& int4) {
     }
 }
 
-// The bytes a card's share may take: the least of its plan and what the start leaves it.
-std::vector<size_t> room_of(const Model& m, std::span<const size_t> spare) {
-  std::vector<size_t> bytes;
-  for (uint32_t r = 0; r < kCards; ++r) bytes.push_back(least(m, r).on_card() + spare[r]);
-  return bytes;
-}
-
 // The model as a start asks it, on a machine with kHost bytes of host memory free, whatever this one has.
 constexpr size_t kHost = size_t(100e9);
 class Machine final : public model::ModelFamily {
@@ -128,8 +122,8 @@ class Machine final : public model::ModelFamily {
   explicit Machine(Files files) : files_(std::move(files)) {}
   const model::FamilyInfo& info() const override { return family().info(); }
   bool takes(const model::CheckpointFacts& c) const override { return family().takes(c); }
-  model::CrossingAsk crossings(const model::CopyAsk& ask, uint32_t cards) const override {
-    return family().crossings(ask, cards);
+  model::CrossingAsk crosses(const model::CopyAsk& ask, uint32_t cards) const override {
+    return family().crosses(ask, cards);
   }
   PoolGrowth pool_growth(const model::CopyAsk& ask, uint32_t cards) const override {
     return family().pool_growth(ask, cards);
@@ -146,7 +140,7 @@ class Machine final : public model::ModelFamily {
   model::AtWidth at_width(const model::CheckpointFacts&, const model::CopyAsk& ask,
                           std::span<const size_t> spare) const override {
     const Model m = model_of(files_, nano(), ask, kCards);
-    return model::mistral5::at_width(m, room_of(m, spare), kHost);
+    return model::mistral5::at_width(m, spare, kHost);
   }
   std::vector<std::unique_ptr<model::FamilyCard>> cards(std::span<l0::Context* const> ctx,
                                                         const model::CheckpointFacts& c, const model::CopyAsk& ask,
@@ -190,7 +184,7 @@ void starts(const Files& files, const char* const name) {
   const model::CheckpointFacts facts{.dir = files->dir()};
   const ProcessorConfig pictures = processor_config(files->dir());
   const uint32_t side = pictures.most_side / pictures.patch, all = d.expert_blocks() * d.experts.count;
-  const auto held = tower_memory(tower_desc(files->dir(), *info.settings->media.image), side * side);
+  const auto held = tower_plan(tower_desc(files->dir(), *info.settings->media.image), side * side).memory;
   const size_t tower = held.weights + held.scratch, reserve = size_t(serve::kDefaultReserveGb * 1e9);
   const std::vector<std::vector<size_t>> memory(1, std::vector<size_t>(kCards, size_t(kCard)));
   std::printf("%s: the image tower takes %.2f GB of a card\n", name, tower / 1e9);
@@ -224,7 +218,7 @@ void starts(const Files& files, const char* const name) {
           CHECK_EQ(plan.ask.max_len, info.trained_context);
           const std::vector<size_t> drafts = beside(plan.ask, kCards);
           const Model m = model_of(files, d, plan.ask, kCards);
-          const Settled settled = settle(m, room_of(m, plan.spare), kHost);
+          const Settled settled = settle(m, plan.spare, kHost);
           const mqb::experts::Segment loan = segment(m);
           const uint32_t pages = plan.ask.pool_pages + settled.pool.segment * settled.pool.borrow;
           Start s;
@@ -232,9 +226,12 @@ void starts(const Files& files, const char* const name) {
             // the share, what it may put experts and pages in, the drafter, the tower and the bytes kept free
             const size_t share = serve::taken(serve::share_of(machine, facts, plan.ask, r, kCards));
             CHECK_EQ(share + plan.spare[r] + serve::of_card(drafts, r) + towers[r] + reserve, memory[0][r]);
-            for (uint32_t l = 0; l < d.expert_blocks(); ++l) s.experts[r] += settled.tier[r].n_vram(l);
-            s.bytes[r] = s.experts[r] * mqb::blocks::LatentExperts().bytes(m.dims.experts()).both() +
-                         pages * (loan.bytes[r] / loan.pages);
+            for (uint32_t l = 0; l < d.expert_blocks(); ++l) {
+              const uint32_t n = settled.tier[r].n_vram(l);
+              s.experts[r] += n;
+              s.bytes[r] += n * mqb::experts::expert_bytes(m.dims.routed, l, kCards).both();
+            }
+            s.bytes[r] += pages * (loan.bytes[r] / loan.pages);
           }
           if (len.is_auto)
             std::printf("%s, --spec %s, %u request%s, %s: a pool of up to %u tokens; %u and %u of %u routed experts on "

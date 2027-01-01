@@ -1,34 +1,51 @@
 #include "model/muse15/lists.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "model/muse15/sizes.h"
-#include "model/settings.h"
-#include "mqb/berghain/lists.h"
+#include "mqb/blocks/row_moves.h"
 
 namespace model::muse {
 
-std::vector<ListRow> lists(uint32_t requests, const Built& built) {
-  constexpr auto kAny = mqb::berghain::ListGroup::Of::Any;
-  std::vector<mqb::berghain::ListGroup> groups;
+Names names(const Dims& s, uint32_t rows) {
+  const std::string m = std::to_string(rows);
+  return {"residual_step_fp32_M" + m + "_W2048_R8192" + s.shared(), kernels::kv_paged("residual_step_fp32_M" + m + "_W0" + s.shared()),
+          "attention_step_fp32_M" + m + "_T34" + s.heads() + "_W2048_R8192",
+          kernels::kv_paged("attention_step_fp32_M" + m + "_T" + std::to_string(kFullTgt) + s.heads() + "_F")};
+}
+
+std::vector<ListRow> lists(const Dims& share, const mqb::andermatt::ListsAsk& ask) {
+  constexpr auto kAny = mqb::andermatt::ListGroup::Of::Any;
+  using Deal = std::span<const uint8_t>;
+  // The linears take 32 rows at once; every other launch of a step is of 16 rows at most, and 32 rows run in halves.
+  const auto chains = [&](uint32_t rows, Deal) { return rows <= kHalf || ask.built(kernels::linear::packed4_codes_variant(rows)); };
+  // the kernels that read a row's keys by its path, and the mover of a kept path
+  const auto trees = [&](uint32_t rows, Deal deal) {
+    const Names n = names(share, std::min(rows, kHalf));
+    return chains(rows, deal) && ask.built(mqb::blocks::RowMover::kKernel) &&
+           std::ranges::all_of(std::array{n.prep_ring, n.prep_pages, n.attn_ring, n.attn_pages},
+                               [&](const std::string& b) { return ask.built(b + kTreeForm); });
+  };
+  std::vector<mqb::andermatt::ListGroup> groups;
   // A chain may take a list's every row, ids copied out of its own text among them; a tree has at most a Control's.
   const auto add = [&](ListRole role, std::vector<uint32_t> rows, uint32_t variants, uint32_t least = 1) {
-    groups.push_back({.role = role, .of = kAny, .rows = std::move(rows), .run = role == ListRole::Tree ? kHalf : 0, .least = least,
-                      .variants = variants, .grouped_from = 1, .start_upto = 1});
+    const bool tree = role == ListRole::Tree;
+    groups.push_back({.role = role, .of = kAny, .rows = std::move(rows), .built = tree ? decltype(groups[0].built)(trees) : chains,
+                      .run = tree ? kHalf : 0, .least = least, .variants = variants, .grouped_from = 1, .start_upto = 1});
   };
   add(ListRole::Step, {1, 2}, 1);
   add(ListRole::Step, {4, 8, kHalf}, 2);
-  if (built.rows32) add(ListRole::Step, {kMostRows}, 1, 2);   // for several requests
-  for (const uint32_t rows : {8u, kHalf, kMostRows}) {   // 32 rows run in halves, each with the kernels of 16
-    if (!(rows == 8 ? built.tree8 : built.tree16) || (rows == kMostRows && !built.rows32)) continue;
+  add(ListRole::Step, {kMostRows}, 1, 2);   // for several requests
+  for (const uint32_t rows : {8u, kHalf, kMostRows}) {
     add(ListRole::Tree, {rows}, rows > kHalf ? 1 : 2);
     groups.push_back({.role = ListRole::Keep, .of = kAny, .rows = {rows}, .after = [rows](const ListRow& r, uint8_t) { return r.role == ListRole::Tree && r.rows == rows; }});
   }
   groups.push_back({.role = ListRole::Best, .of = kAny});   // for a sampler and a grammar
-  return mqb::berghain::list_table(groups, {.requests = requests, .a_card = kMuse15.requests_a_card, .step_rows = built.most}).rows;
+  return mqb::andermatt::list_table(groups, ask).rows;
 }
 
 bool has_trees(std::span<const ListRow> table) { return std::ranges::contains(table, ListRole::Tree, &ListRow::role); }
@@ -38,24 +55,10 @@ uint32_t block_keys(uint32_t len) {
   return std::max(kFullBlockMin, ((len + kFullTgt - 1u) / kFullTgt + 31u) & ~31u);
 }
 
-Fill fill(const ListRow& list, std::span<const StepRun> runs, uint32_t stride, uint32_t requests, uint32_t max_len) {
-  const auto bad = [](const std::string& what) { throw std::invalid_argument("muse: a step: " + what); };
-  if (list.role != ListRole::Step && list.role != ListRole::Tree) bad("a list that computes no rows");
-  if (runs.empty()) bad("no run");
+Fill fill(const ListRow& list, std::span<const StepRun> runs, uint32_t stride) {
   const bool tree = list.role == ListRole::Tree;
   std::array<bool, kMostRows> taken{};
-  for (const StepRun& r : runs) {
-    const uint32_t n = uint32_t(r.ids.size());
-    if (r.request >= requests) bad("request " + std::to_string(r.request) + " of " + std::to_string(requests));
-    if (n == 0 || uint64_t(r.row0) + n > list.rows)
-      bad("rows " + std::to_string(r.row0) + " to " + std::to_string(r.row0 + n) + " of a list of " +
-          std::to_string(list.rows));
-    if (uint64_t(r.pos) + n > max_len) bad("positions past " + std::to_string(max_len));
-    if (!r.parent.empty() && (r.parent.size() != n || n > kHalf)) bad("a tree of 1 to 16 rows names a parent a row");
-    if (!tree && !mqb::draft_tree::is_chain(r.parent)) bad("a draft tree in a list of chains");
-    for (uint32_t i = 0; i < n; ++i)
-      if (std::exchange(taken[r.row0 + i], true)) bad("two runs on row " + std::to_string(r.row0 + i));
-  }
+  for (const StepRun& r : runs) std::fill_n(taken.begin() + r.row0, r.ids.size(), true);
 
   Fill f;
   const uint32_t per = std::min(list.rows, kHalf);   // a Control's rows

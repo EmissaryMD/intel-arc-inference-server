@@ -132,7 +132,7 @@ struct Room {
     mqb::media_tower::Cut c;
     at = img::scratch(c, {.rows = patches, .hidden = t.width, .heads = t.heads, .head_dim = d.head(),
                           .x_least = size_t(mqb::media_tower::pad_n(patches / (t.merge * t.merge))) * d.merged(),
-                          .slab = size_t(t.width) * std::max(t.mlp, qkv),
+                          .slab = size_t(t.width) * std::max(t.mlp, qkv), .stream = t.stream,
                           .sums = std::max({qkv, t.mlp, t.projector, d.out}),
                           .act = std::max(t.mlp, t.projector), .out = d.out,
                           .in = mqb::media_tower::pad_k(d.patch_dim())});
@@ -273,7 +273,7 @@ class Tower final : public img::Vit {
     });
     w.norm(kNorm, x, xn, w_.pre.as<uint16_t>(), w_.pre_bias.as<uint16_t>(), n);
     w.keep(stages, "embed", xn, n, H);
-    gather(w, xn, room_.to_window, x, n);
+    gather(w, xn, room_.to_window, x, n, w.fp32());
 
     const std::vector<img::Segment> runs = stages ? places_.raster_runs() : std::vector<img::Segment>{};
     const img::Body body{.hidden = H, .heads = d_.tower.heads, .head_dim = d_.head(), .mlp = d_.tower.mlp, .norm = kNorm,
@@ -287,16 +287,16 @@ class Tower final : public img::Vit {
         },
         [&](uint32_t l) { return std::span<const img::Segment>(d_.full_attn[l] ? places_.all : places_.windows); },
         [&](uint32_t l) {
-          if (l % 12 == 0) w.keep(stages, "block" + std::to_string(l), x, n, H, runs);
-          if (l + 1 == d_.tower.layers) w.keep(stages, "last", x, n, H, runs);
+          if (l % 12 == 0) w.keep_x(stages, "block" + std::to_string(l), n, H, runs);
+          if (l + 1 == d_.tower.layers) w.keep_x(stages, "last", n, H, runs);
         });
 
-    // back to raster order, the norm, four patches' channels interleaved into one row
-    gather(w, x, room_.to_raster, xn, n);
-    w.norm(kNorm, xn, w.qkv(), w_.post.as<uint16_t>(), w_.post_bias.as<uint16_t>(), n);
+    // the norm, back to raster order, four patches' channels interleaved into one row
+    w.norm_x(kNorm, w.qkv(), w_.post.as<uint16_t>(), w_.post_bias.as<uint16_t>(), n);
+    gather(w, w.qkv(), room_.to_raster, xn, n);
     const uint32_t tokens = in.out.rows(), proj = d_.tower.projector, text = d_.out;
     w.cx.launch(w.kernel("media_tower_int4_int8", "media_tower_pixel_shuffle"), tokens, 1, 1,
-                {PtrArg(w.qkv()), PtrArg(x), arg_val(in.grid.w)});
+                {PtrArg(xn), PtrArg(x), arg_val(in.grid.w)});
     w.keep(stages, "tower", x, tokens, d_.merged());
 
     // the adapter, the projection and its norm; their linears have no bias
@@ -311,8 +311,9 @@ class Tower final : public img::Vit {
     });
   }
 
-  void gather(img::Walk& w, const uint16_t* from, size_t order, uint16_t* to, uint32_t n) const {
-    w.cx.launch(w.kernel("media_tower_int4_int8", "media_tower_gather"), n, 1, 1, {PtrArg(from), PtrArg(w.at(order)), PtrArg(to)});
+  // `fp32`: into fp32 rows.
+  void gather(img::Walk& w, const uint16_t* from, size_t order, uint16_t* to, uint32_t n, bool fp32 = false) const {
+    w.cx.launch(w.kernel("media_tower_int4_int8", fp32 ? "media_tower_gather_fp32" : "media_tower_gather"), n, 1, 1, {PtrArg(from), PtrArg(w.at(order)), PtrArg(to)});
   }
 
   static constexpr const char* kNorm = "media_layer_norm_1536";
@@ -373,14 +374,8 @@ void check_tower_layout(const std::string& dir) {
   }
 }
 
-mqb::media_tower::Tower::Memory tower_memory(const TowerDesc& d, uint32_t patches) {
-  Weights w;
-  return {.weights = table_of(w, d, nullptr).bytes(loader::Place::Card), .scratch = Room(d, patches).at.bytes};
-}
-
-std::unique_ptr<mqb::media_tower::Tower> make_tower(l0::Context& card, const std::string& dir, const TowerDesc& d,
-                                         uint32_t patches) {
-  return std::make_unique<Tower>(card, dir, d, patches);
+img::TowerPlan tower_plan(const TowerDesc& d, uint32_t patches) {
+  return img::plan_of<Weights, Tower>(d, patches, Room(d, patches).at.bytes, [](Weights& w, const TowerDesc& of) { return table_of(w, of, nullptr); });
 }
 
 }  // namespace model::muse

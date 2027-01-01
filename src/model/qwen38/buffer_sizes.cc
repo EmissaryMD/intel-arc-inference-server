@@ -93,39 +93,28 @@ size_t gdn_state_bytes(const model::ModelDesc& desc) {
 }
 }  // namespace
 
-KvLayer KvLayout::layer(void* k_base, void* v_base, uint32_t l) const {
-  auto at = [](void* base, size_t off) {
-    return static_cast<void*>(static_cast<uint8_t*>(base) + off);
+mqb::mnemosyne::PoolLayers kv_layers(const model::ModelDesc& desc, uint32_t layers, KvCache kv, bool head) {
+  using mqb::mnemosyne::RowOf;
+  using Holds = mqb::mnemosyne::PoolTensor::Holds;
+  const bool int8 = kv == KvCache::Int8;
+  const size_t row = size_t(desc.fa_kv_heads) * Q::kFaHeadDim * (int8 ? 1 : 2), scale = int8 ? size_t(desc.fa_kv_heads) * 2 : 0;
+  const auto of = [&](RowOf is, size_t bytes) {
+    return mqb::mnemosyne::PoolTensor{.is = is, .row_bytes = bytes, .holds = head ? Holds::Whole : Holds::Share};
   };
-  KvLayer r;
-  r.k = at(k_base, rows_offset(l));
-  r.v = at(v_base, rows_offset(l));
-  if (form == KvCache::Int8) {
-    r.ks = at(k_base, scales_offset(l));
-    r.vs = at(v_base, scales_offset(l));
+  return {.layers = layers, .tensors = {of(RowOf::K, row), of(RowOf::V, row), of(RowOf::KScales, scale), of(RowOf::VScales, scale)},
+          .behind = head};
+}
+
+mqb::mnemosyne::PoolRows kv_rows(uint32_t max_len, std::vector<mqb::mnemosyne::PoolLayers> groups) {
+  using mqb::mnemosyne::RowOf;
+  std::vector<mqb::mnemosyne::PoolMemory> memories, image;
+  for (uint32_t g = 0; g < groups.size(); ++g) {
+    memories.push_back({.of = g, .holds = {RowOf::K, RowOf::KScales}, .by_layer = false});
+    memories.push_back({.of = g, .holds = {RowOf::V, RowOf::VScales}, .by_layer = false});
   }
-  return r;
-}
-
-KvLayer KvLayout::at_base(KvLayer l, uint32_t base) const {
-  if (base == 0) return l;
-  auto at = [](void* p, size_t off) { return p ? static_cast<void*>(static_cast<uint8_t*>(p) + off) : nullptr; };
-  l.k = at(l.k, size_t(base) * row_bytes());
-  l.v = at(l.v, size_t(base) * row_bytes());
-  l.ks = at(l.ks, size_t(base) * scale_row_bytes());
-  l.vs = at(l.vs, size_t(base) * scale_row_bytes());
-  return l;
-}
-
-// One K (or V) allocation of `layers` FA layers in the given form (KvLayout).
-KvLayout kv_layout(uint32_t max_len, const model::ModelDesc& desc, uint32_t layers, KvCache kv) {
-  KvLayout l;
-  l.form = kv;
-  l.max_len = max_len;
-  l.kv_heads = desc.fa_kv_heads;
-  l.head_dim = Q::kFaHeadDim;
-  l.layers = layers;
-  return l;
+  for (const RowOf is : {RowOf::K, RowOf::KScales, RowOf::V, RowOf::VScales})
+    for (uint32_t g = 0; g < groups.size(); ++g) image.push_back({.of = g, .holds = {is}});
+  return {max_len, std::move(groups), std::move(memories), std::move(image)};
 }
 
 PersistentSizes PersistentDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
@@ -135,7 +124,7 @@ PersistentSizes PersistentDims::sizes(uint32_t max_len, const model::ModelDesc& 
   s.gdn_state = gdn_state_bytes(desc);
   s.conv_ring = size_t{desc.gdn_layers} * kConvRing * desc.gdn_conv_dim() * kBf16;
   // bf16 [fa_layers][max_len][kv-heads][256], or the int8 rows + fp16 scales.
-  s.kv_k = kv_layout(max_len, desc, desc.fa_layers, kv).bytes();
+  s.kv_k = kv_rows(max_len, {kv_layers(desc, desc.fa_layers, kv)}).bytes(0);
   s.kv_v = s.kv_k;
   return s;
 }
@@ -204,7 +193,7 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
   s.slab = size_t{desc.intermediate} * kernels::linear::kPfSlabWidth * kBf16;
   s.pf_s = size_t{desc.fa_gqa()} * kC * max_len * kFp32;
   s.pf_p = size_t{desc.fa_gqa()} * kC * max_len * kBf16;
-  // Where they are built, the int8 flash path's widening and the split flash (flash_split_span): its unnormalised O [n][q-heads][c8][256], then m and l
+  // Where they are built, the int8 flash path's widening and the reads in spans (attn.h, prompt_reads): their unnormalised O [n][q-heads][c8][256], then m and l
   // [n][q-heads][c8] each, for the most spans a chunk at most max_len deep holds, (max_len - 1) / kFoldSpan + 1, at
   // kSplitMaxRows rows - Qwen3.8 one card 101 MB at 65536, 406 MB at 262144; a tp card half that.
   if (kernels::attention::split_flash_built(desc.fa_q_heads, desc.fa_kv_heads)) {
@@ -220,7 +209,7 @@ MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
   contract_assert(seqs <= mqb::mnemosyne::SlotDims::kMaxTpSeqs);
   MtpSizes s{};
   s.hctl = sizeof(mqb::blocks::Control);
-  s.kv_k = kv_layout(max_len, desc, 1, kv).bytes();   // the head's own (17th) KV layer
+  s.kv_k = kv_rows(max_len, {kv_layers(desc, 1, kv, true)}).bytes(0);   // the head's own (17th) KV layer
   s.kv_v = s.kv_k;
   s.hh = size_t{hh_rows(seqs, shared)} * desc.hidden * kBf16;
   s.dh = size_t{desc.hidden} * kBf16;
@@ -231,7 +220,7 @@ MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
 MtpSizes MtpDims::tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv,
                            uint32_t seqs, uint32_t shared) {
   MtpSizes s = sizes(max_len, card, kv, seqs, shared);
-  s.kv_k = kv_layout(max_len, head, 1, kv).bytes();   // the head's layer at its own kv heads
+  s.kv_k = kv_rows(max_len, {kv_layers(head, 1, kv, true)}).bytes(0);   // the head's layer at its own kv heads
   s.kv_v = s.kv_k;
   return s;
 }

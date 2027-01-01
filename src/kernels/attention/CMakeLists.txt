@@ -187,13 +187,9 @@ endif()
 if(B70_TP)
   set(TP_FA_HEADS FA_Q_HEADS=12 FA_KV_HEADS=2)
   b70_variant(attention SET tp NAME attention_step_prep_M1_Q12KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=1 ${TP_FA_HEADS})
-  b70_variant(attention SET tp NAME attention_step_walk_M1_T${ATTN_V2_TGT}_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
-              DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS})
   if(B70_KV8)
     b70_variant(attention SET tp NAME attention_step_prep_M1_Q12KV2_KV8 SOURCE ${KV8_CL}
                 DEFINES ${KV8_PREP_DEFINES} M=1 QKV_S=2 ${TP_FA_HEADS})
-    b70_variant(attention SET tp NAME attention_step_walk_M1_T${ATTN_V2_TGT}_Q12KV2_KV8 SOURCE ${KV8_CL}
-                DEFINES ${CTRL_DEFINES} KV8_DEC=1 M=1 TGT=${ATTN_V2_TGT} ${TP_FA_HEADS})
   endif()
 endif()
 if(B70_VERIFY_DPAS AND B70_MTP)
@@ -401,8 +397,7 @@ endif()
 # model::tp_card_desc's shapes beyond the tensor-parallel M = 1 list - the folded crossing only:
 #   GDN      delta_step_defer_M<M>_GK8V24 (the DFlash block below: the list keeps its rows pending, no state slot a
 #            row), M = 1..4; residual_step_gated_head_M<M>_GK8V24, M = 2..4
-#   FA       attention_step_prep / attention_step_walk at M = 2..4, 12 q / 2 kv, and their _KV8 twins; attention_rows at 12 / 2 with the
-#            one-card M = 2..4 lines' levers (the PAIR split, PVX by M)
+#   FA       attention_step_prep at M = 2..4, 12 q / 2 kv, and its _KV8 twins; the attention itself in the form of every list (POOL_ATTN_TGT)
 #   MLP      residual_step_silu_mul_M<M>_I8704 (gate||up at S 8: the per-card linear_rows row has no 2x8 work-group)
 #   cards/step.cl    cards_step at M = 2..4 (folded, S4) per rank, cards_step_argmax at M = 2..4 per vocabulary half
 #   linears  the per-card linear_rows rows (kernels::linear::kSmallMTuning's rows, built in the small-M GEMM block below)
@@ -412,25 +407,9 @@ endif()
 if(B70_TP AND B70_MTP)
   foreach(MM 2 3 4)
     b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${TP_FA_HEADS})
-    b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
-                DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS})
     if(B70_KV8)
       b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2_KV8 SOURCE ${KV8_CL}
                   DEFINES ${KV8_PREP_DEFINES} M=${MM} QKV_S=2 ${TP_FA_HEADS})
-      b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2_KV8 SOURCE ${KV8_CL}
-                  DEFINES ${CTRL_DEFINES} KV8_DEC=1 M=${MM} TGT=${ATTN_V2_TGT} ${TP_FA_HEADS})
-    endif()
-    if(B70_VERIFY_DPAS)
-      b70_variant(attention SET tp NAME attention_rows_M${MM}_T${ATTN_V2_TGT}_Q12KV2 SOURCE ${VDPAS_CL}
-                  DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} ${VDPAS_LEVERS_PAIR} PVX=${_vdpas_pvx_${MM}}
-                          KV8=0 ${TP_FA_HEADS}
-                  OPTIONS ${VDPAS_OPTIONS})
-      if(B70_KV8)
-        b70_variant(attention SET tp NAME attention_rows_M${MM}_T${ATTN_V2_TGT}_Q12KV2_KV8 SOURCE ${VDPAS_CL}
-                    DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} ${VDPAS_LEVERS_PAIR}
-                            PVX=${_vdpas_pvx_${MM}} KV8=1 ${TP_FA_HEADS}
-                    OPTIONS ${VDPAS_OPTIONS})
-      endif()
     endif()
   endforeach()
 endif()
@@ -441,33 +420,19 @@ endif()
 # M = 1..4 lists, at model::tp_card_desc's shapes (the folded crossing):
 #   GDN      delta_step_defer_M<M>_GK8V24, M = 1..8 (below: the list keeps its rows pending, no state slot a row);
 #            residual_step_gated_head_M<M>_GK8V24, M = 5..8
-#   FA       attention_step_prep / attention_step_walk at M = 5..8, 12 q / 2 kv, and their _KV8 twins; attention_rows at 12 / 2 with the
-#            one-card M = 5..8 lines' levers (SOLO: the PAIR split of 2..4 rows does not fit 6+ row blocks)
+#   FA       attention_step_prep at M = 5..8, 12 q / 2 kv, and its _KV8 twins; the 8-row attention, attention_rows and its reduce at 12 / 2
+#            with the one-card line's levers (SOLO: the PAIR split of 2..4 rows does not fit 6+ row blocks)
 #   MLP      residual_step_silu_mul_M<M>_I8704, M = 5..8
 #   cards/step.cl    cards_step at M = 5..8 (folded, S4) per rank, cards_step_argmax at M = 5..8 per vocabulary half
 #   linears  the per-card linear_rows rows (kernels::linear::kSmallMTuning's rows, now at M = 2..8: the small-M GEMM block below)
 if(B70_TP AND B70_MTP AND B70_VERIFY_M8)
   foreach(MM 5 6 7 8)
     b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${TP_FA_HEADS})
-    b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
-                DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS})
     if(B70_KV8)
       b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2_KV8 SOURCE ${KV8_CL}
                   DEFINES ${KV8_PREP_DEFINES} M=${MM} QKV_S=2 ${TP_FA_HEADS})
-      b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2_KV8 SOURCE ${KV8_CL}
-                  DEFINES ${CTRL_DEFINES} KV8_DEC=1 M=${MM} TGT=${ATTN_V2_TGT} ${TP_FA_HEADS})
     endif()
     if(B70_VERIFY_DPAS)
-      b70_variant(attention SET tp NAME attention_rows_M${MM}_T${ATTN_V2_TGT}_Q12KV2 SOURCE ${VDPAS_CL}
-                  DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} ${VDPAS_LEVERS_SOLO} PVX=${_vdpas_pvx_${MM}} KV8=0
-                          ${TP_FA_HEADS}
-                  OPTIONS ${VDPAS_OPTIONS})
-      if(B70_KV8)
-        b70_variant(attention SET tp NAME attention_rows_M${MM}_T${ATTN_V2_TGT}_Q12KV2_KV8 SOURCE ${VDPAS_CL}
-                    DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} ${VDPAS_LEVERS_SOLO} PVX=${_vdpas_pvx_${MM}} KV8=1
-                            ${TP_FA_HEADS}
-                    OPTIONS ${VDPAS_OPTIONS})
-      endif()
       if(MM EQUAL 8)   # the one-card 8-row verify's 8 key blocks a row (model::q38::verify_attn_blocks)
         b70_variant(attention SET tp NAME attention_step_walk_M8_T8_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
                     DEFINES ${CTRL_DEFINES} M=8 TGT=8 EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS})
@@ -507,9 +472,6 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8)
     b70_variant(attention SET tp NAME attention_step_walk_M16_T${POOL_ATTN_TGT}_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
                 DEFINES ${CTRL_DEFINES} M=16 TGT=${POOL_ATTN_TGT} EXP2=${ATTN_V2_EXP2} REDUCE_ONLY=1 ${TP_FA_HEADS})
   endif()
-  # the list's v2 binary at 16 rows, built beside the one form
-  b70_variant(attention SET tp NAME attention_step_walk_M16_T${ATTN_V2_TGT}_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
-              DEFINES ${CTRL_DEFINES} M=16 TGT=${ATTN_V2_TGT} EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS})
 endif()
 add_ocloc_kernel(attention_step_fp32_M1_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_fp32.cl
                  DEFINES ${CTRL_DEFINES} M=1 TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
@@ -1122,44 +1084,22 @@ endif()
 # block) plus KV_PAGED and the card's shape defines; no source is copied, and a one-sequence tp engine binds none of
 # these. What a slot's lists and the row lists bind on a card (model::q38::tp_decode_names):
 #   attention_step_prep_M<M>_Q12KV2[_KV8]_PG2048          a slot's plain, MTP verify and tap verify lists' KV writers (M = 1..8)
-#   attention_step_walk_M<M>_T32_Q12KV2[_KV8]_PG2048        their decode attention, and attention_rows at the tp lines' levers
-#   attention_rows_M<M>_T<T>_Q12KV2[_KV8]_PG2048 (with the 8-row lists' reduce attention_step_walk_M8_T8 at 8 key blocks)
+#   attention_rows_M<M>_T8_Q12KV2[_KV8]_PG2048            their decode attention at the pool's key blocks, and its reduce,
+#   attention_step_walk_M<M>_T8_Q12KV2[_KV8]_PG2048
 #   delta_step_rows_M<M>_GK8V24                   the row lists' delta-net step (M = 2..8): BR_GDN_TP's strides are one
 #                                               whole-model state of the card (48 x 24 x 128 x 128 floats) and ring
 #                                               (48 x 32 x 5120 ushorts)
-#   attention_step_prep_M<M>_Q12KV2[_KV8]_ROWS_PG2048     the row lists' KV writers and attention (M = 2..8)
-#   attention_step_walk_M<M>_T32_Q12KV2[_KV8]_ROWS_PG2048
+#   attention_step_prep_M<M>_Q12KV2[_KV8]_ROWS_PG2048     the row lists' KV writers (M = 2..8, 16, 32)
+#   attention_rows_M8_T8_Q12KV2[_KV8]_ROWS_PG2048         their attention, 8 rows of a request a work-group, and its reduce
 # The MTP head is whole on each card at one card's shapes: its paged and row binaries are the one-card blocks above.
 if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   foreach(MM 1 2 3 4 5 6 7 8)
     b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2${PG} SOURCE ${ATTN_CL}
                 DEFINES ${ATTN_DEFINES} M=${MM} ${TP_FA_HEADS} KV_PAGED=${KV_PAGE})
-    b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2${PG} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
-                DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS}
-                        KV_PAGED=${KV_PAGE})
     b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2_KV8${PG} SOURCE ${KV8_CL}
                 DEFINES ${KV8_PREP_DEFINES} M=${MM} QKV_S=2 ${TP_FA_HEADS} KV_PAGED=${KV_PAGE})
-    b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2_KV8${PG} SOURCE ${KV8_CL}
-                DEFINES ${CTRL_DEFINES} KV8_DEC=1 M=${MM} TGT=${ATTN_V2_TGT} ${TP_FA_HEADS} KV_PAGED=${KV_PAGE})
   endforeach()
   if(B70_VERIFY_DPAS)
-    foreach(MM 2 3 4 5 6 7)   # 8 rows bind 8 key blocks (below)
-      if(MM LESS_EQUAL 4)
-        set(_tpg_lv ${VDPAS_LEVERS_PAIR} PVX=${_vdpas_pvx_${MM}})
-      else()
-        set(_tpg_lv ${VDPAS_LEVERS_SOLO} PVX=${_vdpas_pvx_${MM}})
-      endif()
-      foreach(KV8 0 1)
-        set(_kv "")
-        if(KV8)
-          set(_kv _KV8)
-        endif()
-        b70_variant(attention SET tp NAME attention_rows_M${MM}_T${ATTN_V2_TGT}_Q12KV2${_kv}${PG} SOURCE ${VDPAS_CL}
-                    DEFINES ${CTRL_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} ${_tpg_lv} KV8=${KV8} ${TP_FA_HEADS}
-                            KV_PAGED=${KV_PAGE}
-                    OPTIONS ${VDPAS_OPTIONS})
-      endforeach()
-    endforeach()
     b70_variant(attention SET tp NAME attention_step_walk_M8_T8_Q12KV2${PG} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
                 DEFINES ${CTRL_DEFINES} M=8 TGT=8 EXP2=${ATTN_V2_EXP2} ${TP_FA_HEADS} KV_PAGED=${KV_PAGE})
     b70_variant(attention SET tp NAME attention_step_walk_M8_T8_Q12KV2_KV8${PG} SOURCE ${KV8_CL}
@@ -1215,12 +1155,6 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
                 DEFINES ${ATTN_DEFINES} ${BROW_DEFINES} M=${MM} ${TP_FA_HEADS} KV_PAGED=${KV_PAGE})
     b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2_KV8_ROWS${PG} SOURCE ${KV8_CL}
                 DEFINES ${KV8_PREP_DEFINES} ${BROW_DEFINES} M=${MM} QKV_S=2 ${TP_FA_HEADS} KV_PAGED=${KV_PAGE})
-    b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2_ROWS${PG} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/attention/step_walk.cl
-                DEFINES ${CTRL_DEFINES} ${BROW_DEFINES} M=${MM} TGT=${ATTN_V2_TGT} EXP2=${ATTN_V2_EXP2}
-                        ${TP_FA_HEADS} KV_PAGED=${KV_PAGE})
-    b70_variant(attention SET tp NAME attention_step_walk_M${MM}_T${ATTN_V2_TGT}_Q12KV2_KV8_ROWS${PG} SOURCE ${KV8_CL}
-                DEFINES ${CTRL_DEFINES} ${BROW_DEFINES} KV8_DEC=1 M=${MM} TGT=${ATTN_V2_TGT} ${TP_FA_HEADS}
-                        KV_PAGED=${KV_PAGE})
   endforeach()
   foreach(MM 16 32)
     b70_variant(attention SET tp NAME attention_step_prep_M${MM}_Q12KV2_ROWS${PG} SOURCE ${ATTN_CL}

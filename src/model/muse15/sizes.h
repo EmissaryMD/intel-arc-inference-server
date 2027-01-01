@@ -10,8 +10,10 @@
 #include "mqb/draft_tree/rows.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/mnemosyne/kv_form.h"
+#include "mqb/mnemosyne/pool_rows.h"
 #include "mqb/prefill/cut.h"
 #include "mqb/prefill/prefill_chunks.h"
+#include "mqb/serve/second_forms.h"
 
 // Muse Glimmer 1.5's measures that more than one of its parts reads: the rings, the global layers' key blocks and
 // pages, the prompt pass's rows and the bf16 weight copies. Host only.
@@ -22,10 +24,6 @@ inline constexpr uint32_t kRingKeep = 2047;       // sliding window 2048 include
 inline constexpr uint32_t kSlidingTgt = 34;
 inline constexpr uint32_t kFullTgt = 128;         // a global row's most key blocks (attention/step_fp32.cl's TGT) ...
 inline constexpr uint32_t kFullBlockMin = 128;    // ... and its shortest block, in keys (BLK_MIN)
-// The groups of a global layer's launch at one and two rows, over a card's KV heads: those past a row's key blocks return at
-// once, and the launch is faster with them. On two cards at 131k keys a one-row step takes 18.4 ms and a two-row one 18.8;
-// with the 128 blocks' groups alone 24.0 and 20.5. From four rows on the blocks' groups alone are the fastest.
-inline constexpr uint32_t kFullGroups = 1024;
 inline constexpr uint32_t kPrefillChunk = 4096;
 // Whether a unit's partial sums cross between the `cards` sharing the copy as int8 rows: the model's settings for the
 // pass, or B70_TP_I8_SUMS (int8 rows need the build's pack and sum of the model's rows).
@@ -48,6 +46,10 @@ inline constexpr uint32_t kSnapRows = mqb::prefill::kRestoreGrid + mqb::prefill:
 // layers' keys in spans cut from its own length and depth, so its rows round as no wider chunk's do. The settings'
 // value for the number of cards (prompt.cut, the int8 pass's `whole`), which the cut holds a run together by.
 inline constexpr uint32_t split_rows(uint32_t tp_world) { return model::kMuse15.prompt.cut.at(tp_world).l0_int8.whole; }
+static_assert(std::ranges::all_of(model::kMuse15.cards(), [](uint32_t cards) {
+                const model::KeySpans* const spans = model::kMuse15.prompt.key_spans ? model::kMuse15.prompt.key_spans->find(cards) : nullptr;
+                return !spans || spans->rows == split_rows(cards);
+              }), "a run that reads in spans rounds by its rows: the cut must keep every such run whole");
 // `l0` chunks of up to this many rows (the settings' prompt.direct_rows) multiply straight from the packed weights;
 // longer ones unpack each weight to bf16 first, the same bits.
 inline constexpr uint32_t direct_rows(uint32_t tp_world) { return mqb::prefill::direct_rows(model::kMuse15, tp_world); }
@@ -76,39 +78,23 @@ inline size_t max_linear_kn(const model::Muse15Desc& d, uint32_t tp_world = 1) {
 inline constexpr uint32_t kPoolBase = 256, kPoolSeg = 32;
 
 // --prefill-backend l0 keeps bf16 copies of whole linears where a card has room (a linear without one is unpacked again
-// on every chunk): in layer order, each that still fits `budget`, which nothing else wants; of the others, each that
-// still fits the pool's segments, `lent` bytes back to back.
-struct CopyPlace {
-  enum class In : uint32_t { None, Own, Segments };
-  In in = In::None;
-  size_t bytes = 0, at = 0;   // at: its offset in the segments
-};
-inline std::vector<CopyPlace> copy_places(const model::Muse15Desc& d, size_t budget, size_t lent = 0,
-                                             uint32_t tp_world = 1) {
-  std::vector<CopyPlace> r;   // [layer][linear]
-  size_t at = 0;
-  for (uint32_t l = 0; l < d.layers; ++l) {
-    for (model::MuseLinearId id : d.layer_linears()) {
-      const model::MuseLinear w = d.linear(id);
-      CopyPlace c{CopyPlace::In::None, size_t(w.K) * w.N / tp_world * 2, 0};
-      if (c.bytes <= budget) {
-        c.in = CopyPlace::In::Own;
-        budget -= c.bytes;
-      } else if (c.bytes <= lent - at) {
-        c.in = CopyPlace::In::Segments;
-        c.at = at;
-        at += c.bytes;
-      }
-      r.push_back(c);
-    }
-  }
-  return r;
+// on every chunk), worth it in layer order.
+inline mqb::serve::SecondForms copies_of(const model::Muse15Desc& d, uint32_t cards) {
+  mqb::serve::SecondForms out;   // [layer][linear]
+  for (uint32_t l = 0; l < d.layers; ++l)
+    for (model::MuseLinearId id : d.layer_linears()) out.bytes.push_back(size_t(d.linear(id).K) * d.linear(id).N / cards * 2);
+  return out;
 }
 
-// A page's bytes on a card: kKvPage positions of the global layers' packed K, V and scales.
-inline size_t page_bytes(const model::Muse15Desc& d, uint32_t tp_world = 1) {
-  const size_t kv_n_loc = d.kv_n() / tp_world;
-  return size_t(d.global_before(d.layers)) * mqb::mnemosyne::kKvPage * (kv_n_loc + kv_n_loc / d.kv_group * 8);
+// What a position leaves in the global layers on a card: K and V as packed 4-bit codes, and the scales and offsets of both.
+inline std::vector<mqb::mnemosyne::PoolLayers> pool_layers(const model::Muse15Desc& d, uint32_t cards) {
+  using mqb::mnemosyne::RowOf;
+  const size_t values = d.kv_n() / cards, codes = values / 2, scales = values / d.kv_group * 8;
+  return {{.layers = d.global_before(d.layers), .tensors = {{RowOf::K, codes}, {RowOf::V, codes}, {RowOf::KScales, scales}}}};
+}
+// A page's bytes on a card.
+inline size_t page_bytes(const model::Muse15Desc& d, uint32_t cards = 1) {
+  return mqb::mnemosyne::PoolRows(mqb::mnemosyne::kKvPage, pool_layers(d, cards)).bytes();
 }
 
 }  // namespace model::muse

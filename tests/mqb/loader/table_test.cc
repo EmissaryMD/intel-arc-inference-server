@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -140,6 +142,41 @@ std::string sums(const std::string& dir, uint32_t cards, const std::string& cach
   c.clear();   // before their contexts
   return s;
 }
+// Two copies of a checkpoint in one process, each with its cards: what the first has in host memory is the second's too where both
+// leave the same experts there, is shown to who looks at every expert, and stays as long as one of them holds it.
+void copies(const std::string& dir) {
+  l0::Context first(0);
+  l0::Context second(first, 1);
+  const std::vector<uint8_t> on{1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0}, other{1, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1};
+  using Seen = std::map<std::pair<std::string, uint32_t>, std::vector<uint8_t>>;
+  const auto load = [&](l0::Context& ctx, std::vector<Layer>& to, const std::vector<uint8_t>& where) {
+    Card c;
+    ld::Table t = table(dir, c, {}, {where, kExperts});
+    Seen seen;
+    std::mutex mutex;
+    ld::Table* const of = &t;
+    l0::Context* const at = &ctx;
+    ld::load({&of, 1}, {&at, 1}, {.name = "small", .item = [&](uint32_t, const ld::Fill& f, uint32_t e, std::span<const uint8_t> bytes) {
+      const std::lock_guard lock(mutex);
+      seen[{f.name, e}].assign(bytes.begin(), bytes.end());
+    }});
+    to = std::move(c.layers);
+    return seen;
+  };
+  std::vector<Layer> a, b, c;
+  const Seen all = load(first, a, on);
+  CHECK_EQ(all.size(), size_t(2 * kExperts));
+  CHECK(!a[0].mirror.filled && a[0].mirror.ptr() && a[1].mirror.ptr());
+  CHECK(load(second, b, on) == all);
+  for (uint32_t l = 0; l < 2; ++l) CHECK(b[l].mirror.filled && b[l].mirror.ptr() == a[l].mirror.ptr());
+  CHECK(b[0].experts.ptr() != a[0].experts.ptr());
+  a.clear();
+  CHECK(load(first, c, other) == all);   // layer 0's experts as before, layer 1's others
+  CHECK(c[0].mirror.ptr() == b[0].mirror.ptr() && !c[1].mirror.filled && c[1].mirror.ptr() != b[1].mirror.ptr());
+  b.clear(), c.clear();
+  load(first, a, on);
+  CHECK(!a[0].mirror.filled);
+}
 std::string refusal(const std::string& dir) {
   Card c;
   const std::vector<uint8_t> on(2 * kExperts, 1);
@@ -149,6 +186,29 @@ std::string refusal(const std::string& dir) {
     return e.what();
   }
   return "";
+}
+
+// Lines of a layer's experts are cut among the cards that have the layer: layer 0 by both cards, layer 1 whole on the second,
+// where the first loads nothing of it and still knows its tensors.
+void apart(const std::string& dir) {
+  constexpr std::array kApart = [] {
+    std::array lines = kLayer;
+    lines[0].experts = lines[1].experts = true;
+    return lines;
+  }();
+  for (const uint32_t rank : {0u, 1u}) {
+    Card c;
+    ld::Table t(ld::Checkpoint::open(dir), {rank, 2});
+    const ld::Residence experts{.items = kExperts, .shares = {{rank, 2}, {0, rank}}};
+    t.skip("visual.*", "the image tower");
+    t.add(c.model, kModel, Shape{});
+    for (uint32_t l = 0; l < 2; ++l) t.add(c.layers[l], kApart, Shape{l}, l, &experts);
+    t.close();
+    CHECK(c.layers[0].qk.N == 48 && c.layers[0].down.K == 64);
+    CHECK(rank == 0 ? c.layers[1].qk.bytes() == 0 && c.layers[1].down.bytes() == 0 : c.layers[1].qk.N == 96 && c.layers[1].down.K == 128);
+    CHECK_EQ(c.layers[1].small.bytes(), c.layers[0].small.bytes());
+    CHECK_EQ(c.layers[1].experts.bytes(), c.layers[0].experts.bytes());   // no residence says otherwise: all on the card
+  }
 }
 
 // A buffer computed from two tensors, the second one named by `reads`; and the same with that name left out.
@@ -295,6 +355,8 @@ int main() {
     CHECK(sums(good, cards, cache, c) == plain);   // packed, and written
     CHECK(sums(good, cards, cache, c) == plain);   // read
   }
+  apart(good);
+  copies(good);
   t["layers.0.extra"] = {"BF16", {4}, random_bytes(8)};
   const std::string extra = written(root / "extra", t);
   CHECK(refusal(extra).contains("layers.0.extra"));

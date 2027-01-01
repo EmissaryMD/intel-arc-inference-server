@@ -1,20 +1,46 @@
 #include "mqb/blocks/expert_layer.h"
 
 namespace mqb::blocks {
+namespace {
 
-void ExpertLayer::step(const ExpertStep& s, const ExpertRouter& router, Recorder& to, const Finish& finish) {
+// The rows' sums over what the second product left. Where the cards exchange them it is the launch of a card's part, wherever
+// the layer lies.
+void leave_sums(const ExpertStep& s, Recorder& to, const ExpertLayer::Finish& finish) {
+  const ExpertFormat& form = *s.weights.format;
+  ArgList sum;
+  sum.ptr(s.room.route).ptr(s.room.parts);
+  if (!s.sums) return finish(form.bind(ExpertPart::Finish, s), sum);
+  const ExpertMail& m = *s.sums;
+  sum.ptr(m.out).ptr(m.in).ptr(m.state).num(m.spins).num(m.rank);
+  if (!m.takes) to.fill(m.in, ~0u, ExpertStep::mailed(form, s.rows.rows, s.widths.hidden));   // zeros, as cards/mail.h writes them
+  if (s.widths.split) return finish(form.bind(ExpertPart::Finish, s), sum);
+  ExpertStep part = s;
+  part.widths.split = true;
+  finish(form.bind(ExpertPart::Finish, part), sum);
+}
+
+}  // namespace
+
+void ExpertLayer::step(const ExpertStep& s, Recorder& to, const Finish& finish) {
   const ExpertWeights& w = s.weights;
   const ExpertFormat& form = *w.format;
   const experts::Host::Channel& cpu = s.cpu;
   const bool planned = s.rows.order == ExpertRows::Order::Planned, on_cpu = s.rows.cpu;
+  if (s.away) {
+    if (s.between) s.between();
+    if (!s.sums) return;
+    to.fill(s.room.route, 0, size_t(s.rows.rows) * ExpertStep::kRouteWords * 4);
+    to.fill(s.room.parts, 0, size_t(s.rows.rows) * s.widths.slots() * s.widths.hidden * 4);
+    return leave_sums(s, to, finish);
+  }
   const auto split_of = [&](ArgList& a) { a.num64(cpu.mlo).num64(cpu.msz).ptr(cpu.dec); };   // which experts the CPU takes
 
   ArgList r;
-  r.ptr(router.logits);
-  if (router.bias) r.ptr(router.bias);
+  r.ptr(s.logits);
+  if (w.bias) r.ptr(w.bias);
   r.ptr(s.room.route);
   if (on_cpu) r.ptr(s.in).ptr(cpu.x).ptr(cpu.route);
-  to.run(router.bind, r);
+  to.run(form.bind(ExpertPart::Route, s), r);
   if (on_cpu) to.signal(cpu.ready);
   if (s.between) s.between();
   form.before_up(s, to);
@@ -50,14 +76,16 @@ void ExpertLayer::step(const ExpertStep& s, const ExpertRouter& router, Recorder
   if (on_cpu) down.ptr(cpu.cpu_y);
   if (!parts) return finish(form.bind(ExpertPart::Down, s), down);
   to.run(form.bind(ExpertPart::Down, s), down);
-  ArgList sum;
-  sum.ptr(s.room.route).ptr(s.room.parts);
-  if (s.sums) sum.ptr(s.sums->out).ptr(s.sums->in).ptr(s.sums->state).num(s.sums->spins).num(s.sums->rank);
-  finish(form.bind(ExpertPart::Finish, s), sum);
+  leave_sums(s, to, finish);
 }
 
 bool ExpertLayer::chunk(ExpertChunk c, Recorder& to) {
   const ExpertFormat& form = *c.weights.format;
+  if (c.away) {
+    if (c.part == ExpertChunk::Part::First) return true;
+    if (c.ahead) c.ahead->release(c.layer, to);   // the read ahead goes on past the layer
+    return false;
+  }
   if (c.part != ExpertChunk::Part::Second) {
     c.sort.record(to, c.routes, c.table, c.rows, c.table.tiles ? c.tiles() : 0, c.listed);
     to.stage(Recorder::Stage::Sorted);

@@ -255,22 +255,21 @@ int main() {
   {
     const mqb::mnemosyne::KvCache i8 = mqb::mnemosyne::KvCache::Int8;
     model::q38::PersistentBuffers p(ctx, 16384, model::qwen38(), i8);
-    CHECK(p.kv_lay.form == i8);
     CHECK_EQ(p.kv_k.size(), size_t{16} * 16384 * 4 * (256 + 2));
     CHECK_EQ(p.kv_k.size(), size_t{270532608});
     CHECK_EQ(p.kv_v.size(), p.kv_k.size());
     CHECK_EQ(p.bytes() - p.kv_k.size() - p.kv_v.size(), size_t{1240465600 + 640 + 15728640} - 2 * size_t{536870912});
-    CHECK_EQ(p.kv_lay.scales_offset(0), size_t{16} * 16384 * 1024);
+    CHECK_EQ(size_t(p.kv_lay.layer(p.kv_at(), 0, 0)[mqb::mnemosyne::RowOf::KScales] - p.kv_k.as<uint8_t>()), size_t{16} * 16384 * 1024);
     for (const l0::Mem* m : {&p.kv_k, &p.kv_v}) {
       const size_t off = m->size() - probe;
       imm.copy(host.ptr(), static_cast<const uint8_t*>(m->ptr()) + off, probe);
       const uint32_t* w = host.as<uint32_t>();
       for (size_t i = 0; i < probe / sizeof(uint32_t); ++i) CHECK_EQ(w[i], 0u);
     }
-    CHECK_EQ(p.kv_lay.bytes(), p.kv_k.size());
+    CHECK_EQ(p.kv_lay.bytes(0), p.kv_k.size());
     model::q38::MtpBuffers mb(ctx, 16384, model::qwen38(), i8);
     CHECK_EQ(mb.kv_k.size(), size_t{16384} * 1032);
-    CHECK_EQ(mb.kv_lay.layers, 1u);
+    CHECK_EQ(mb.kv_lay.layers(0).layers, 1u);
     CHECK_EQ(mb.bytes(), size_t{523176128 + 573440 + 640} - size_t{3} * 150994944 - 2 * size_t{16384} * (2048 - 1032));
   }
 

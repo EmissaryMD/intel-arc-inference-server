@@ -203,14 +203,14 @@ S whole(uint32_t rows, uint32_t) { return S::whole(1, rows); }
 
 mqb::prefill::Cut apart(uint32_t lanes, uint32_t rows) {
   mqb::prefill::Cut c;
-  c.rows = {{0, rows}};
-  c.lanes = lanes, c.even = 64, c.multiple = 64, c.runs = 8;
+  c.rows = {{0, rows, 64}};
+  c.lanes = lanes, c.multiple = 64, c.runs = 8;
   c.block = 2048, c.grid = 64, c.stride = 2048, c.margin = 8;
   return c;
 }
 mqb::prefill::Cut joined(uint32_t lanes, uint32_t rows) {
   mqb::prefill::Cut c = apart(lanes, rows);
-  c.joined = true, c.even = 0;
+  c.joined = true, c.rows[0].even = 0;
   return c;
 }
 
@@ -659,7 +659,7 @@ void walks(uint32_t cards) {
     Copy c(cards, 1, r);
     for (uint32_t i = 0; cards > 1 && i < cards; ++i) c.us[i].first = 5000 / cards * i, c.us[i].held = 5000 / cards;
     mqb::prefill::Cut cut = apart(1, 2048);
-    cut.even = 0;
+    cut.rows[0].even = 0;
     mqb::prefill::XMXCaesar x(c, cut, whole, mqb::prefill::Pass::L0);
     CHECK(x.facts().sets && x.facts().reads && x.facts().whole_rows == 2048);
     std::vector<int32_t> sets(500, -1);   // a state of 200 rows and two questions
@@ -749,7 +749,7 @@ void walks(uint32_t cards) {
   if (cards > 1) {   // else the shortest whose chunk is split, two in flight where one is not yet, two requests in one
     Copy c(cards, 2, room);
     mqb::prefill::Cut cut = apart(2, 2048);
-    cut.even_from = 4096;
+    cut.rows[0].even_least = 4096;
     mqb::prefill::XMXCaesar x(c, cut, [cards](uint32_t rows, uint32_t) {
       return S(cards, S::Rule{.min_rows = 1025, .step = 64}, rows);
     }, mqb::prefill::Pass::L0);

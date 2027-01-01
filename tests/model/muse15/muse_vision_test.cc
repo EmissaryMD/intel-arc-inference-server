@@ -8,7 +8,7 @@
 // <oracle dir> holds one directory a case (case.json, rgb.u8, patches.bf16, out.f32): a computed square, screenshot,
 // wide, tall and small picture, and encoded files. Every case is encoded twice on one tower built for the largest.
 //
-//   1. bytes: the tower's two allocations are the planned ones (tower_memory)
+//   1. bytes: the tower's two allocations are the planned ones (tower_plan)
 //   2. refusals: an image over max_patches, a grid of more than one frame and an odd grid throw
 //   3. the pixels: preprocess_muse of a computed case's picture gives the processor's grid and its patches, every bf16
 //      word (a case from an encoded file keeps load_image's picture, before the processor paints a transparency key:
@@ -18,13 +18,12 @@
 //      block 0's and the last block's output, the tower's output after the pixel shuffle.
 //      The bars, in 1 - cosine of a row to the fp32 run's, the mean and the worst row (tools/oracle/muse_vision_bars.txt
 //      has the numbers behind them):
-//        embed     3e-5 / 1e-4       block12   1e-4 / 3.5e-4
-//        block0    3e-5 / 1.2e-4     block24   3e-4 / 1e-2
-//        block36, block48, last, tower, out: 3 times the distance of the reference's own bf16 run at that stage, at
-//        least 2.7e-2 / 0.38, 7.4e-2 / 0.75, 9.7e-3 / 1.11, 0.42 / 1.00 and 0.18 / 0.70
-//      The late stages are a gross check: one channel of the residual stream grows past 25,000, where a bf16 step is
-//      128 and more, and each layer norm subtracts the row's mean, so its rounding alone shifts every other channel.
-//      The early ones place a difference: a wrong position read shows at embed, one wrong block at the next stage kept.
+//        embed     3e-5 / 1e-4       block24   1.4e-4 / 3e-3     last    2.5e-3 / 0.92
+//        block0    3e-5 / 1.2e-4     block36   2.6e-3 / 0.23     tower   0.1 / 1.05
+//        block12   6e-5 / 2.5e-4     block48   3.3e-2 / 0.85     out     0.065 / 0.74
+//      From block 36 on single rows of a picture lie far from the fp32 run: 0.21, 0.77, 0.84, 0.98 and 0.67 are the most, and
+//      a bar a tenth above them holds each. The early stages place a difference: a wrong position read shows at embed, one
+//      wrong block at the next stage kept.
 //   5. determinism: the second encode is bitwise the first
 //
 // Prints each case's numbers and encode times (the first call includes the kernels' first launch). Exit 77 (SKIP)
@@ -128,33 +127,34 @@ std::vector<float> widen(const std::vector<uint16_t>& v) {
   return f;
 }
 
+std::vector<float> values(const TowerRun::Stages& stages, const std::string& name) {
+  for (const auto& s : stages)
+    if (s.name == name) return s.wide.empty() ? widen(s.rows) : s.wide;
+  CHECK(!"a stage of this name");
+  return {};
+}
+
 struct Bar {
   double mean, worst;
-  bool gross = false;   // three times the bf16 run's own distance where that is more
 };
 
-// One stage of a case, ours (bf16 words) against <stage>.f32, beside the reference's bf16 run (<stage>.bf16) where the
+// One stage of a case, ours against <stage>.f32, beside the reference's bf16 run (<stage>.bf16) where the
 // case holds it. False when outside the stage's bars.
-bool judge(const fs::path& dir, const std::string& stage, const std::vector<uint16_t>& ours, size_t rows, size_t cols,
+bool judge(const fs::path& dir, const std::string& stage, const std::vector<float>& ours, size_t rows, size_t cols,
            const Bar& bar) {
   const fs::path f32 = dir / (stage + ".f32"), bf16 = dir / (stage + ".bf16");
   if (!fs::exists(f32)) return true;
   const std::vector<float> ref = read_raw<float>(f32);
-  const Gap g = gap(widen(ours), ref, rows, cols);
+  const Gap g = gap(ours, ref, rows, cols);
   const double mean = 1.0 - g.mean_cos, worst = 1.0 - g.min_cos;
-  double mean_bar = bar.mean, worst_bar = bar.worst;
   std::string twin = "no bf16 run";
   if (fs::exists(bf16)) {
     const Gap b = gap(widen(read_raw<uint16_t>(bf16)), ref, rows, cols);
-    if (bar.gross) {
-      mean_bar = std::max(mean_bar, 3 * (1.0 - b.mean_cos));
-      worst_bar = std::max(worst_bar, 3 * (1.0 - b.min_cos));
-    }
     char text[120];
     std::snprintf(text, sizeof text, "bf16 run %.2e / %.2e / %.4g", 1.0 - b.mean_cos, 1.0 - b.min_cos, b.max_abs);
     twin = text;
   }
-  const bool ok = g.finite && mean <= mean_bar && worst <= worst_bar;
+  const bool ok = g.finite && mean <= bar.mean && worst <= bar.worst;
   std::printf("  %-7s 1 - cos to fp32: mean %.2e, worst row %.2e (row %u), max|d| %.4g of %.4g | %s  %s\n", stage.c_str(),
               mean, worst, g.worst, g.max_abs, g.max_ref, twin.c_str(),
               ok ? "ok" : "**OUTSIDE THE BARS**");
@@ -213,9 +213,9 @@ int main(int argc, char** argv) {
   uint32_t max_patches = 0;
   for (const Case& c : cases) max_patches = std::max(max_patches, c.patches());
   l0::Context ctx(0);
-  const mqb::media_tower::Tower::Memory plan = tower_of::tower_memory(d, max_patches);
+  const mqb::media_tower::Tower::Memory plan = tower_of::tower_plan(d, max_patches).memory;
   std::printf("vision tower: weights %zu B, scratch %zu B for %u patches\n", plan.weights, plan.scratch, max_patches);
-  const auto tower = tower_of::make_tower(ctx, snap, d, max_patches);
+  const auto tower = tower_of::tower_plan(d, max_patches).make(ctx, snap);
   CHECK(tower->memory().weights == plan.weights && tower->memory().scratch == plan.scratch);
   TowerRun encode(ctx, *tower, d.patch_dim(), d.out);
   CHECK(encode.refuses(2, 2, 2));                     // more than one frame
@@ -250,13 +250,13 @@ int main(int argc, char** argv) {
     const std::vector<uint16_t> again = encode(patches, c.t, c.h, c.w);
     std::printf("  encode %.1f ms with its stages read back, %.1f ms second\n", first_ms, encode.ms);
     const std::pair<const char*, Bar> bars[] = {{"embed", {3e-5, 1e-4}},          {"block0", {3e-5, 1.2e-4}},
-                                                {"block12", {1e-4, 3.5e-4}},      {"block24", {3e-4, 1e-2}},
-                                                {"block36", {2.7e-2, 0.38, true}}, {"block48", {7.4e-2, 0.75, true}},
-                                                {"last", {9.7e-3, 1.11, true}}};
-    for (const auto& [name, bar] : bars) ok &= judge(c.dir, name, stage(stages, name), n, d.tower.width, bar);
-    ok &= judge(c.dir, "tower", stage(stages, "tower"), tokens, d.merged(), {0.42, 1.00, true});
+                                                {"block12", {6e-5, 2.5e-4}},      {"block24", {1.4e-4, 3e-3}},
+                                                {"block36", {2.6e-3, 0.23}},      {"block48", {3.3e-2, 0.85}},
+                                                {"last", {2.5e-3, 0.92}}};
+    for (const auto& [name, bar] : bars) ok &= judge(c.dir, name, values(stages, name), n, d.tower.width, bar);
+    ok &= judge(c.dir, "tower", values(stages, "tower"), tokens, d.merged(), {0.1, 1.05});
     CHECK(fs::exists(c.dir / "out.f32"));
-    ok &= judge(c.dir, "out", out, tokens, d.out, {0.18, 0.70, true});
+    ok &= judge(c.dir, "out", widen(out), tokens, d.out, {0.065, 0.74});
     if (write) {
       std::ofstream f(c.dir / "out.card", std::ios::binary);
       f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size() * 2));

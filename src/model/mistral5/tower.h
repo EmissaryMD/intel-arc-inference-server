@@ -5,12 +5,11 @@
 // tensors are the release's vision_encoder.*, pre_mm_projector_norm, patch_merger.* and vision_language_adapter.*, bf16
 // (3.3 GB). tools/oracle/nemochonk_vision_ref.py is the reference.
 #include <cstdint>
-#include <memory>
 #include <string>
 
 #include "kernels/media/kernels.h"
 #include "mqb/media_tower/image/desc.h"
-#include "mqb/media_tower/units.h"
+#include "mqb/media_tower/image/units.h"
 
 namespace model::mistral5 {
 
@@ -26,7 +25,6 @@ TowerDesc tower_desc(const std::string& dir, const mqb::media_tower::ImageTower&
 bool has_tower(const std::string& dir);
 
 // The card memory for pictures of up to `patches` patches, and the tower that makes them.
-mqb::media_tower::Tower::Memory tower_memory(const TowerDesc& d, uint32_t patches);
-std::unique_ptr<mqb::media_tower::Tower> make_tower(l0::Context& card, const std::string& dir, const TowerDesc& d, uint32_t patches);
+img::TowerPlan tower_plan(const TowerDesc& d, uint32_t patches);
 
 }  // namespace model::mistral5

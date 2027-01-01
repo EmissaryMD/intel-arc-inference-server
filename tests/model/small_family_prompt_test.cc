@@ -14,6 +14,7 @@
 //   - a walk that ends between two units, one that ends inside a unit, a crossing whose event or word never comes: the
 //     call fails within its bound, its requests are lost and the next call is right
 //   - the start's call, and its request reset
+//   - the same ids where the chunks of a walk share the experts' calls
 //   - all of it again with the prompts' ids brought by the host while the cards read them; a read that fails: thrown before
 //     a snapshot point behind it is stored, and the next call is right; what is warmed for the next call, and how much of a
 //     waiting prompt
@@ -164,13 +165,15 @@ struct Form {
   model::KvForm kv = model::KvForm::Bf16;
   model::Wait waits = model::Wait::Word;
   bool host_rows = false;   // the host brings the prompts' ids
+  bool whole = false;       // some layers of experts lie whole on a card
+  bool together = false;    // the chunks of a walk share the experts' calls
 };
 constexpr uint32_t kTwoLanes = 2;
 mqb::prefill::Cut cut_of(const Form& f) {
   mqb::prefill::Cut c;
-  c.rows = {{0, kPromptRows}};
+  c.rows = {{.from = 0, .rows = kPromptRows, .even = f.joined ? 0u : 8u, .together = f.together ? UINT32_MAX : 0}};
   c.lanes = kTwoLanes, c.multiple = 8, c.runs = 3;
-  c.joined = f.joined, c.even = f.joined ? 0 : 8;
+  c.joined = f.joined;
   c.block = kBlock, c.grid = 8, c.stride = kBlock;
   return c;
 }
@@ -182,7 +185,7 @@ std::vector<uint32_t> prompt_ids(uint32_t n, uint32_t seed) {
 
 struct Bench {
   Bench(std::span<l0::Context* const> cards, const Form& f, uint32_t max_len = 80)
-      : family({.images = f.images, .host_rows = f.host_rows ? &rows : nullptr}),
+      : family({.images = f.images, .experts_together = f.together, .whole_experts = f.whole, .host_rows = f.host_rows ? &rows : nullptr}),
         model(f.kv),
         copy(cards, family, {.max_len = max_len, .requests = kRequests, .pool_pages = kPages, .kv = f.kv}),
         prompt(cards, copy, kTwoLanes, f.waits),
@@ -531,6 +534,17 @@ int main() {
         reads(cards, {.joined = joined, .split = split, .kv = split ? model::KvForm::Int8 : model::KvForm::Bf16});
         for (const uint32_t images : {kImages, 0u})
           snapshots(cards, {.joined = joined, .split = split, .images = images});
+        if (n > 1) reads(cards, {.joined = joined, .split = split, .whole = true});
+        for (const bool whole : {false, true}) {
+          if (whole && n == 1) continue;
+          const Form together{.joined = joined, .split = split, .whole = whole, .together = true};
+          const uint32_t before = experts_calls_together();
+          reads(cards, together);
+          if (!joined) CHECK(experts_calls_together() > before);   // two halves; joined chunks are as wide as a call
+          snapshots(cards, together);
+          taps(cards, together);
+          failures(cards, together);
+        }
         if (joined != split) second_page(cards, {.joined = joined, .split = split});
         late_saves(cards, {.joined = joined, .split = split});
         late_in_place(cards, {.joined = joined, .split = split});

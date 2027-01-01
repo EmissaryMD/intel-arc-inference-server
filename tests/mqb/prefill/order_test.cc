@@ -352,6 +352,60 @@ void chats() {
   CHECK(now < 0.8 * was);
 }
 
+// Two halves of a chunk, layers of a mixer whose rows cross, experts whose calls may take both halves' rows, and what follows them.
+std::vector<Unit> halves(uint32_t n) {
+  std::vector<Unit> all;
+  for (uint32_t l = 0; l < n; ++l) {
+    const uint32_t u = 3 * l + 1;
+    all.push_back({.macs = 1000 * kUs, .sends = 600 * kCopied, .reads = u, .leaves = u});
+    all.push_back({.macs = 1000 * kUs, .sends = 100 * kCopied, .leaves = u + 1, .ahead = l + 1, .waits = false,
+                   .together = l + 1});
+    all.push_back({.macs = 400 * kUs, .sends = 600 * kCopied, .reads = u + 2, .leaves = u + 2});
+  }
+  return all;
+}
+void together() {
+  const auto order = [](const Chunks& chunks, uint32_t lanes, bool fits, uint32_t cards = 2) {
+    return mqb::prefill::order(same(chunks), lanes, cards, 0, fits);
+  };
+  for (const uint32_t n : {2u, 3u, 4u}) {
+    const Chunks walk(n, halves(20));
+    const Order each = order(walk, n, false), all = order(walk, n, true);
+    CHECK(each.takes.empty() && all.takes.size() == all.steps.size());
+    CHECK_EQ(mqb::prefill::test::problem(walk, n, 0, all.steps), std::string());
+    CHECK(all.us < 1.3 * each.us);
+    // each call takes every chunk's rows in the first one's step, and the others' same units stand right behind it
+    std::vector<size_t> at(n, 0);
+    uint32_t calls = 0;
+    for (size_t i = 0; i < all.steps.size(); ++i) {
+      const uint32_t call = walk[0][at[all.steps[i]]++].together;
+      if (call == 0) {
+        CHECK_EQ(all.takes[i], 1u);
+        continue;
+      }
+      const uint32_t c = calls++ % n;
+      CHECK(all.steps[i] == c && all.takes[i] == (c == 0 ? n : 0u));
+      if (c != 0) CHECK(walk[0][at[c] - 1].together == walk[0][at[all.steps[i - 1]] - 1].together);
+    }
+    CHECK_EQ(calls, 20 * n);
+    // more chunks than lanes, chunks with other calls, one chunk: each its own
+    CHECK(order(Chunks(n + 1, walk[0]), n, true).takes.empty());
+    Chunks other = walk;
+    other.back() = halves(19);
+    CHECK(order(other, n, true).takes.empty() && order({walk[0]}, n, true).takes.empty());
+  }
+  // a mixer of one card: its rows are waited for by all
+  Chunks alone(2, halves(20));
+  for (std::vector<Unit>& units : alone)
+    for (uint32_t l = 0; l < 20; l += 5) units[3 * l].alone = l / 5 % 2, units[3 * l].macs *= 4;
+  const Order near = order(alone, 2, false), took = order(alone, 2, true);
+  CHECK(near.takes.empty() && !took.takes.empty() && took.us < 1.3 * near.us);
+  // a unit in front of a call that reads what the chunk before leaves behind it: no order has both
+  Chunks behind(2, halves(20));
+  behind[1][0].reads = 2;
+  CHECK(order(behind, 2, true).takes.empty());
+}
+
 void refusals() {
   const auto refused = [](const Chunks& chunks, uint32_t lanes, uint32_t places = 0) {
     try {
@@ -376,6 +430,7 @@ int main() {
   apart();
   beside_typical();
   chats();
+  together();
   refusals();
   std::printf("order_test OK\n");
   return 0;

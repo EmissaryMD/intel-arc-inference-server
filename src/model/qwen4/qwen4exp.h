@@ -7,6 +7,7 @@
 #include "common/json.h"
 #include "model/settings.h"
 #include "mqb/blocks/weights.h"   // GemvShape, WeightKind, Fuse
+#include "mqb/prefill/pass.h"
 
 // Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`, config.json model_type `qwen4_exp`)
 // as data - its own table, loader and kernels. Every number of `qwen4exp()` is the checkpoint's
@@ -118,6 +119,8 @@ void validate(const Q4Placement& p, const Qwen4ExpDesc& d);
 // card builds name these.
 inline constexpr uint32_t kQ4TpCards = 2;
 Qwen4ExpDesc q4_tp_card(const Qwen4ExpDesc& one, uint32_t rank);
+// Card `rank`'s of `cards`: on one card the model.
+Qwen4ExpDesc q4_card(const Qwen4ExpDesc& one, uint32_t rank, uint32_t cards);
 
 struct Qwen4ExpDesc {
   std::string name, architecture, model_type, prefix;   // "qwen3.8-flash-next", "Qwen4ExpForConditionalGeneration",
@@ -169,9 +172,13 @@ struct Qwen4ExpDesc {
   uint32_t pool_long = 0;
   // Nor this: the copy has lists that verify draft trees, whose rows' new keys lie behind the pool's.
   bool draft_trees = false;
-  // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
-  // linears on the rotated int8 walk (qwen4::pf_int8_bytes), everything else as l0.
+  // Not the checkpoint's either: the prompt pass is the int8 one (`--prefill-backend l0-int8`), and the cards the model runs on, by which
+  // the settings name the kinds of products it multiplies in int8 (prompt.int8_products).
   bool pf_int8 = false;
+  uint32_t cards = 1;
+  mqb::prefill::Pass pass() const { return pf_int8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0; }
+  Forms<ProductKind> int8_kinds() const;
+  bool int8(ProductKind kind) const { return int8_kinds().has(kind); }
   // The int8 pass launches its own binary of the GDN's intra-chunk stages, where one is built (ModelDesc::gdn_intra_i8):
   // Qwen4-35B-A3B. Not Flash-Next, where its loss is not judged; a tensor-parallel card of it has Qwen3.8's 8 / 24
   // heads and so the same binaries.
@@ -250,6 +257,13 @@ std::string q4_model_name(const Qwen4ExpDesc& d);
 // The settings of the engine's models: Qwen3.8-Flash-Next's own file, a Qwen4 checkpoint Qwen4-35B-A3B's.
 inline const Settings& q4_settings(const Qwen4ExpDesc& d) {
   return d.name == "qwen3.8-flash-next" ? kFlashNext : kQwen4;
+}
+// A dense model has no experts.
+inline Forms<ProductKind> Qwen4ExpDesc::int8_kinds() const {
+  Forms<ProductKind> kinds;
+  for (const ProductKind k : {ProductKind::Mixers, ProductKind::Residuals, ProductKind::Experts})
+    if (q4_settings(*this).prompt.int8_kinds(pf_int8, cards).has(k) && !(k == ProductKind::Experts && dense())) kinds.add(k);
+  return kinds;
 }
 
 }  // namespace model

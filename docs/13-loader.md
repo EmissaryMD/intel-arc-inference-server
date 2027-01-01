@@ -203,6 +203,10 @@ Every file is read once. Up to four threads read 64 MiB at a time in the files' 
 straight into pinned host memory, and a thread for each card sends it. The tensors read and not yet packed take 8 GiB of host
 memory at most, and never more than a quarter of what is free.
 
+Two copies of a model in one process (`--parallel replica` or `replica-tp`) share host memory: a buffer there that another
+copy has filled with the same bytes is used in place, and stays until the last copy that reads it is gone. A copy asked for the
+same as one that runs leaves the same experts off its cards, so both read one set of them.
+
 `--weights-cache DIR` keeps a model's packed buffers on disk, for every model that writes text; towers, drafters and
 the d1 models are packed at every start. An entry is a folder
 `<checkpoint>-<cards>-<16 hex digits>` with a file for each card. The digits are a hash of all its bytes follow from: the

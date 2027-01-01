@@ -31,7 +31,7 @@ std::span<const uint32_t> SessionPast::after(std::span<const uint32_t> text) {
     entries += run_.has_value();
   }
   const auto boundary = std::find_if(text.rbegin(), text.rbegin() + std::ptrdiff_t(std::min<size_t>(64, text.size())),
-                                     [](uint32_t id) { return id >= berghain::PromptLookup::kBoundaryFloor; });
+                                     [](uint32_t id) { return id >= andermatt::PromptLookup::kBoundaryFloor; });
   store_.submit(text.last(size_t(boundary - text.rbegin())), text.size());
   if (!run_) return {};
   const size_t at = text.size() - run_->step;

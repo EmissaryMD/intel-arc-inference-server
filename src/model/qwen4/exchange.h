@@ -13,6 +13,7 @@
 // holds the MTP head (kHeadRows), and the rows a drafter taps to the card that takes them (kTaps).
 #pragma once
 #include <cstdint>
+#include <optional>
 #include <span>
 
 #include "mqb/fiber/ubers_meer_fiber.h"
@@ -56,14 +57,10 @@ using S = mqb::fiber::UbersMeerFiber;
 // owned()). A card keeps the partial sums, the
 // selection rows and its x rows it sent until a later crossing of the receiver vouches for the copy; the residual
 // rows, the route rows, the ring and the rotation's words it writes again right behind.
-inline S::Crossing crossing(Group group, uint32_t u, uint32_t cards, std::span<const Block> blocks) {
+// `only`: the one card that sends, of partial sums that one card alone has a part of; nothing: every card does.
+inline S::Crossing crossing(Group group, uint32_t u, uint32_t cards, std::span<const Block> blocks, std::optional<uint32_t> only = {}) {
   const S::Rows rows{0, blocks.empty() ? 1 : blocks.front().count};
-  std::vector<S::Copy> who;
-  for (uint32_t from = 0; from < cards; ++from)
-    for (uint32_t to = 0; to < cards; ++to) {
-      if (from == to) continue;
-      who.push_back({from, to, rows, S::Kind::Finished});
-    }
+  std::vector<S::Copy> who = S::sent_by(only, S::whole(cards, rows.count).to_others(rows, S::Kind::Finished));
   const bool kept = group == kSums || group == kSelection || group == kOwnRows;
   S::Crossing c{u, group, std::move(who), {}, S::Dst::Free, kept ? S::Src::Kept : S::Src::Rewritten};
   for (const Block& b : blocks)

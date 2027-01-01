@@ -2,7 +2,7 @@
 // The scheduler: which request holds a place on which copy of the model, and what its callbacks are told. A request is
 // queued, granted a place (what of its prompt the prefix cache or the place's last chat holds is asked then, not at its
 // arrival), read, and written until it ends. What a step holds - whose prompt rows, which drafts, which list, what
-// each request keeps - is Berghain's (mqb/berghain/round.h); the scheduler hands it the requests of a copy and gives each
+// each request keeps - is MQBAndermatt's (mqb/andermatt/round.h); the scheduler hands it the requests of a copy and gives each
 // what it wrote.
 //
 // One tick (MQBScheduler::tick):
@@ -13,7 +13,7 @@
 //      (kGatherS), so requests sent together start together. A short restore from the prefix cache is waited for
 //   4. a step of every copy that has requests and runs none
 //
-// The per-id rules run in the step itself, between its verify and what its requests keep (mqb::berghain::Text): an EOS (unless
+// The per-id rules run in the step itself, between its verify and what its requests keep (mqb::andermatt::Text): an EOS (unless
 // ignore_eos, or min_tokens not reached) ends the request without being emitted, a stop string or the length ends it,
 // and the server writes ids of its own there (SchedRequest::force_due). The place then holds exactly the prompt and the
 // ids the request wrote, whatever was drafted.

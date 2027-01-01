@@ -294,6 +294,8 @@ void Table::put(Ask a) {
       f.parts.push_back(one);
     }
 
+  if (a.share.cards == 0) return;   // another card's: its tensors are known, and nothing of them is loaded here
+
   // this card's rows and inputs
   std::vector<uint32_t> N;   // each part's
   for (size_t p = 0; p < parts.size(); ++p)
@@ -306,7 +308,7 @@ void Table::put(Ask a) {
     pad_to = a.cut->pad_to;
     if (a.cut->k1) f.k0 = a.cut->k0, f.K = a.cut->k1 - a.cut->k0;
   } else {
-    const uint32_t cards = a.split == Split::Outputs ? share_.cards : 1, rank = a.split == Split::Outputs ? share_.rank : 0;
+    const uint32_t cards = a.split == Split::Outputs ? a.share.cards : 1, rank = a.split == Split::Outputs ? a.share.rank : 0;
     for (const uint32_t n : N)
       if (n % cards != 0) refuse(std::format("{}: {} outputs are not {} cards' shares", f.name, n, cards));
     if (a.fuse == Fuse::Concat) {
@@ -320,9 +322,9 @@ void Table::put(Ask a) {
           for (uint32_t i = 0; i < 16; ++i) f.rows.push_back({p, rank * n + at + i});
     }
     if (a.split == Split::Inputs) {
-      if (f.K % share_.cards != 0) refuse(std::format("{}: {} inputs are not {} cards' shares", f.name, f.K, share_.cards));
-      f.K /= share_.cards;
-      f.k0 = share_.rank * f.K;
+      if (f.K % a.share.cards != 0) refuse(std::format("{}: {} inputs are not {} cards' shares", f.name, f.K, a.share.cards));
+      f.K /= a.share.cards;
+      f.k0 = a.share.rank * f.K;
     }
   }
   if (d.pad_k != 0) {

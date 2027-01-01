@@ -29,7 +29,7 @@ T* row_at(T* base, size_t row, size_t row_bytes) {
 // The sums' bf16 kernels: the glue's plain rounding and add.
 mqb::fiber::UbersMeerSums sums_of(const Share& s) {
   using Sums = mqb::fiber::UbersMeerSums;
-  const bool int8 = cross::Fiber::sums_int8(kInkling2.prompt.exchange, s.part.cards, s.shape.int8_pass);
+  const bool int8 = cross::Fiber::sums_int8(kInkling2.prompt.exchange, s.part.cards, s.shape.forms.int8_pass());
   return Sums({.cards = s.part.cards, .width = D::hidden, .rows = s.shape.prompt_rows,
                .form = int8 ? Sums::Form::Int8 : Sums::Form::Bf16, .from = Sums::Type::F32, .to = Sums::Type::F32,
                .bf16 = {std::string(kernels::residual::kTpConvMixPrompt), "residual_conv_mix_pack",
@@ -54,18 +54,14 @@ struct Units::Record {
   const bool split;                    // the cards split its rows
   const uint32_t row0, own;            // this card's rows of the work between the products: every row on a whole chunk
   std::vector<Own> parts;              // ... by the parts they are of
-  // The int8 pass: which of its operands come from fp32 values (mqb/prefill/fp32_operands.h): the glue rotates and
-  // quantises its norms' and its controller's rows itself, the attention stores its gated output as fp32 rows.
-  const bool int8, mix_q, control_q, wo_f32;
+  const mqb::blocks::PromptForms& forms;
   const std::string glue;
 
   Record(Units& units, const mqb::prefill::Chunk& c, Walk& walk)
       : u(units), s(u.s_), chunk(c), w(walk), b(u.lane(w)), into(u.into_), p(s.part), m(c.rows),
         hidden(size_t(m) * D::hidden * kF32), arow(size_t(m) * D::hidden * kBf16), split(c.split.split()),
         row0(split ? c.split.own(p.rank).first : 0), own(split ? c.split.own(p.rank).count : m),
-        int8(s.shape.int8_pass), mix_q(int8 && mqb::prefill::fp32_op(mqb::prefill::kInkMix, !p.split())),
-        control_q(int8 && mqb::prefill::fp32_op(mqb::prefill::kInkCtrl, !p.split())),
-        wo_f32(int8 && mqb::prefill::fp32_op(mqb::prefill::kInkWo, !p.split())),
+        forms(s.shape.forms),
         glue(p.split() ? kernels::residual::kTpConvMixPrompt : kernels::residual::kConvMixPrompt) {
     for (const mqb::prefill::Part& t : c.parts) {
       const uint32_t first = std::max(t.row0, row0), end = std::min(t.row0 + t.rows, row0 + own);
@@ -105,7 +101,25 @@ struct Units::Record {
     const cross::Range r = xs_range(slot, per);
     return at(b.int8_scales, r.at + row * r.row_bytes);
   }
+  // How the glue leaves the rows of the products behind it: in bf16; or, where these read int8 rows and the glue rounds them itself, from
+  // its fp32 values (mqb/prefill/fp32_operands.h), in its build `form` with their int8 rows and scales (`per` a row) beside them.
+  struct Left {
+    std::string form{};
+    uint32_t per = 0;   // 0: bf16 alone
+  };
+  Left left(mqb::prefill::Fp32Op op, bool int8, Left as) const {
+    return int8 && mqb::prefill::fp32_op(op, !p.split()) ? as : Left{};
+  }
+  Left for_attention(mqb::prefill::Fp32Op op) const { return left(op, forms.int8(ProductKind::Attention), {"_Q", 1}); }
+  Left for_experts(uint32_t layer, mqb::prefill::Fp32Op op) const { return left(op, s.int8_experts(layer), {"_Q64", kGroups64}); }
+  // A launch of the glue that leaves them: `launch(binary, group, where the int8 rows go...)`, from the chunk's row `row` on.
+  template <class F>
+  void leave(const Left& to, F&& launch, uint32_t row = 0) const {
+    if (to.per) launch(glue + to.form, kGlueQuantGroup, glue_xq(0, row), glue_xs(0, to.per, row));
+    else launch(glue, 128u);
+  }
   void glue_wrote(uint32_t streams, uint32_t per) {
+    if (per == 0) return;
     w.quantized = nullptr;
     for (uint32_t i = 0; i < 3; ++i)
       w.glue_q[i] = i < streams ? GlueRows{activ(i), glue_xq(i), glue_xs(i, per), per} : GlueRows{};
@@ -113,15 +127,16 @@ struct Units::Record {
   // This card's rows of `streams` streams rotated and quantised here, unless the glue did: they cross as int8 rows and
   // scales, half the bytes, and each card quantises its own.
   void quantize_own(uint32_t streams, uint32_t per) {
-    if (w.glue_q[0].input == activ(0)) return;
+    if (in_int8(0)) return;
     for (uint32_t i = 0; i < streams; ++i)
       s.launch(into, "linear_prompt_int8_rot256_K" + std::to_string(D::hidden), per == 1 ? "linear_prompt_int8_rot256_quant" : "linear_prompt_int8_rot256_quant_g64",
                16 * D::hidden / 256, own, 1, row_at(activ(i), row0, D::hidden * kBf16), glue_xq(i, row0),
                glue_xs(i, per, row0));
     glue_wrote(streams, per);
   }
+  bool in_int8(uint32_t slot) const { return w.glue_q[slot].input == activ(slot); }   // ... of stream `slot` lie there
   void gather(Crossing& x, uint32_t slot) const {
-    if (w.glue_q[slot].input != activ(slot)) {
+    if (!in_int8(slot)) {
       x.ranges.push_back({cross::kInputs, slot * arow, D::hidden * kBf16});
     } else {   // every reader of the stream's other rows reads them as int8
       x.ranges.push_back(xq_range(slot));
@@ -139,7 +154,7 @@ struct Units::Record {
   };
   void control(void* last, const void* query, const void* messages, const std::string& layer,
                std::span<const char* const> names, std::array<const void*, 3> norms, bool shared_mix,
-               const std::string& form, const Post* post);
+               const Left& to, const Post* post);
 
   Crossing halfway() const {
     w.halfway = true;
@@ -157,7 +172,6 @@ struct Units::Record {
   std::optional<Crossing> experts(const Inkling2Visit& v);
   std::optional<Crossing> experts_rest(const Inkling2Visit& v);
   void combine(const Inkling2Visit& v, std::span<const Rows> tiles);
-  std::pair<std::vector<Rows>, std::vector<Rows>> tiles() const;
   void visit_end(const Inkling2Visit& v);
   std::optional<Crossing> last();
 
@@ -183,24 +197,22 @@ struct Units::Record {
   }
 };
 
-// A prompt linear: the int8 pass's rotated copy, or the shared GEMMs over unpacked bf16 columns.
+// A prompt linear: over turned int8 rows where the weight lies for them, or the shared GEMMs over unpacked bf16 columns.
 void Units::Record::linear(const std::string& name, uint32_t rows, const void* input, void* output) {
-  if (const auto it = s.rotated.find(name); it != s.rotated.end()) {
-    // the input rotated and quantised once, for every linear that shares it; rows and columns past the linear's read
+  if (const auto it = s.turned.find(name); it != s.turned.end()) {
+    // the input turned and rounded once, for every linear that shares it; rows and columns past the linear's read
     // as zeros and are not stored
-    const auto& [data, K, N, columns] = it->second;
-    const void *xq = at(b.int8_rows), *xs = at(b.int8_scales);
-    if (const auto g = std::ranges::find(w.glue_q, input, &GlueRows::input); g != w.glue_q.end()) {
-      xq = g->xq, xs = g->xs;
-    } else if (w.quantized != input) {
-      const bool f32_rows = b.int8_f32 && input == b.int8_f32->ptr();
-      s.launch(into, "linear_prompt_int8_rot256_K" + std::to_string(K) + (f32_rows ? "_F32" : ""), "linear_prompt_int8_rot256_quant", 16 * K / 256, rows, 1,
-               input, at(b.int8_rows), at(b.int8_scales));
+    mqb::blocks::Operand::Places at_rows{.bf16 = const_cast<void*>(input), .values = at(b.int8_rows), .scales = at(b.int8_scales)};
+    const auto g = std::ranges::find(w.glue_q, input, &GlueRows::input);
+    const bool left = g != w.glue_q.end();
+    if (left) at_rows.values = g->xq, at_rows.scales = g->xs;
+    mqb::blocks::PromptProduct product = mqb::blocks::PromptProduct::of(forms, ProductKind::Attention, it->second, rows, at_rows, {});
+    if (!left && w.quantized != input) {
+      product.makes_rows(b.int8_f32 && input == b.int8_f32->ptr());
       w.quantized = input;
       w.glue_q = {};
     }
-    mqb::blocks::Int8Product{.K = K, .N = N}.record(s.kernels, into, rows, xq, xs, data, columns,
-                                               data + size_t(K) * columns, N, output, N);
+    product.record(s.kernels, into, rows, rows, output);
     return;
   }
   const auto& t = s.tensor(name);
@@ -214,13 +226,9 @@ void Units::Record::linear(const std::string& name, uint32_t rows, const void* i
     into.list.copy(at(b.linear_tail_input), row_at(input, whole, row), tail * row);
     into.list.fill(at(b.linear_tail_input, tail * row), 0, (tile - tail) * row);
   }
-  // A linear's whole N at once where the slab holds it and a tail's padded tile fits its buffer. Between
-  // kWholeSmallRows and 1,024 rows linear_prompt_bf16_short is slower over a whole N than over 1,024 columns a launch: a pass of
-  // 1,024 rows 30k deep takes 307 ms with the whole N and 281 without, of 256 rows 170 and 163, of 59 rows 131 and 135.
-  // Among cards, whose linears are half as wide, only on large chunks (2.4 to 2.7 % slower at 256 and 1,000 rows, 1.5 %
-  // faster at 4,096).
-  constexpr uint32_t kWholeSmallRows = 128;
-  const bool whole_n = (large || (!p.split() && rows <= kWholeSmallRows)) &&
+  // A linear's whole N at once where the slab holds it and a tail's padded tile fits its buffer
+  const model::WholeColumns* const few = kInkling2.prompt.whole_columns->find(p.cards);
+  const bool whole_n = (large || (few && rows <= few->rows)) &&
                        b.linear_slab->size() >= size_t(t.K) * t.N * kBf16 &&
                        (!tail || size_t(tile) * t.N * kF32 <= b.linear_tail_output->size());
   const uint32_t step = whole_n ? t.N : kPromptSlab;
@@ -247,24 +255,22 @@ void Units::Record::linear(const std::string& name, uint32_t rows, const void* i
 
 void Units::Record::mix_norm(const void* last, const void* query, uint32_t queries, const void* q, const void* key,
                              const void* v) {
-  if (!mix_q) {
-    s.launch(into, glue, "residual_conv_mix_depth_norm", 128, queries, own, bank(), query, activ(0), w.finished + 1, m, s.desc.eps,
-             q, key, v, last, row0);
-    return;
-  }
-  s.launch(into, glue + "_Q", "residual_conv_mix_depth_norm", kGlueQuantGroup, queries, own, bank(), query, activ(0),
-           w.finished + 1, m, s.desc.eps, q, key, v, last, row0, glue_xq(0), glue_xs(0, 1));
-  glue_wrote(queries, 1);
+  const Left to = for_attention(mqb::prefill::kInkMix);
+  leave(to, [&](const std::string& binary, uint32_t group, const auto&... int8_rows) {
+    s.launch(into, binary, "residual_conv_mix_depth_norm", group, queries, own, bank(), query, activ(0), w.finished + 1, m, s.desc.eps,
+             q, key, v, last, row0, int8_rows...);
+  });
+  glue_wrote(queries, to.per);
 }
 
-// The controller over `names`' streams, its first row into `last` where it takes the attention's rows in. `form` "_Q" /
-// "_Q64": it rotates and quantises its rows, its mixes fp32 between its two kernels.
+// The controller over `names`' streams, its first row into `last` where it takes the attention's rows in. Where it leaves int8 rows
+// itself (`to`), its mixes are fp32 between its two kernels.
 void Units::Record::control(void* last, const void* query, const void* messages, const std::string& layer,
                             std::span<const char* const> names, std::array<const void*, 3> norms, bool shared_mix,
-                            const std::string& form, const Post* post) {
-  const std::string cg = glue + form;
+                            const Left& to, const Post* post) {
+  const std::string cg = glue + to.form;
   const auto streams = uint32_t(names.size());
-  const size_t mixed_row = D::hidden * (form.empty() ? kBf16 : kF32), row = D::hidden * kF32;
+  const size_t mixed_row = D::hidden * (to.per ? kF32 : kBf16), row = D::hidden * kF32;
   void *mixed = at(b.controller), *cat = at(b.controller, 3 * hidden), *low = at(b.controller, 12 * hidden);
   if (post) {
     for (const Own& o : parts) {
@@ -296,10 +302,9 @@ void Units::Record::control(void* last, const void* query, const void* messages,
              gates[1], gates[2], gates[3], gates[4], gates[5], norms[0], norms[1], norms[2], m, s.desc.eps, row0,
              rows...);
   };
-  if (form.empty()) return blend();
-  const uint32_t per = form == "_Q64" ? kGroups64 : 1;
-  blend(glue_xq(0), glue_xs(0, per));
-  glue_wrote(streams, per);
+  if (to.per) blend(glue_xq(0), glue_xs(0, to.per));
+  else blend();
+  glue_wrote(streams, to.per);
 }
 
 void Units::Record::embed() {
@@ -334,30 +339,28 @@ std::optional<Units::Crossing> Units::Record::attention_glue(const Inkling2Visit
   const void* knorm = window ? qnorm : s.weight(layer + "k_input_norm.weight");
   const void* vnorm = window ? qnorm : s.weight(layer + "v_input_norm.weight");
   if (l == 0) {   // every row on every card: there is no work in front of it to split
-    if (mix_q) {
-      s.launch(into, glue + "_Q", "residual_conv_mix_norm", kGlueQuantGroup, m, 1, w.current, nullptr, qnorm, activ(0), s.desc.eps,
-               glue_xq(0), glue_xs(0, 1));
-      glue_wrote(1, 1);
-    } else {
-      s.launch(into, glue, "residual_conv_mix_norm", 128, m, 1, w.current, nullptr, qnorm, activ(0), s.desc.eps);
-    }
+    const Left to = for_attention(mqb::prefill::kInkMix);
+    leave(to, [&](const std::string& binary, uint32_t group, const auto&... int8_rows) {
+      s.launch(into, binary, "residual_conv_mix_norm", group, m, 1, w.current, nullptr, qnorm, activ(0), s.desc.eps, int8_rows...);
+    });
+    glue_wrote(1, to.per);
     return std::nullopt;
   }
   const void* query = s.weight(kRoot + "attn_res.attn_queries." + std::to_string(l - 1));
   if (v.controller)
     control(w.current, query, at(b.messages), layer, std::array{"attn", "k", "v"}, {qnorm, knorm, vnorm}, window,
-            control_q ? "_Q" : "", nullptr);
+            for_attention(mqb::prefill::kInkCtrl), nullptr);
   else
     mix_norm(w.current, query, window ? 1 : 3, qnorm, window ? nullptr : knorm, window ? nullptr : vnorm);
   if (!split) return std::nullopt;
   // q's stream first; k's and v's (where one row does not serve all three) cross behind it
   w.gathered = true;
   const uint32_t streams = window && !v.controller ? 1 : 3, taps = window ? 1 : 3;
-  if (int8) quantize_own(streams, 1);
+  if (forms.int8(ProductKind::Attention)) quantize_own(streams, 1);
   Crossing x;
   for (uint32_t i = 0; i < streams; ++i) {
     gather(x, i);
-    if (int8 && i < taps) {   // the bf16 linear's rows in place of the bf16 rows it reads
+    if (in_int8(i) && i < taps) {   // the bf16 linear's rows in place of the bf16 rows it reads
       const Small o = small()[i];
       linear(layer + "attn." + o.name, own, row_at(activ(i), row0, D::hidden * kBf16),
              row_at(small_out(o), row0, 64 * kF32));
@@ -381,7 +384,7 @@ std::optional<Units::Crossing> Units::Record::attention(const Inkling2Visit& v) 
     linear(a + "wq_du.weight", m, activ(0), q);
     linear(a + "gate_attn.weight", m, activ(0), gate);
     linear(a + "wr_du.weight", m, activ(0), relative);   // q's int8 rows, before k's and v's
-    const bool small_here = !split || !int8 || v.layer == 0;   // else each card ran them before the crossing
+    const bool small_here = !split || !forms.int8(ProductKind::Attention) || v.layer == 0;   // else each card ran them before the crossing
     if (small_here) linear(a + bf16[0].name, m, activ(0), small_out(bf16[0]));
     if (w.late_arrive) std::exchange(w.late_arrive, nullptr)();
     const void *ak = activ(one ? 0 : 1), *av = activ(one ? 0 : 2);
@@ -404,7 +407,7 @@ std::optional<Units::Crossing> Units::Record::attention(const Inkling2Visit& v) 
   void* sinks = row_at(small_out(bf16[0]), p.first_q(), kF32);
   for (const mqb::prefill::Part& t : chunk.parts) keys_and_scores(v, a, t, q, gate, relative, sinks, kt, vt);
   w.phase = 1;
-  const void* scores = wo_f32 ? at(b.int8_f32) : at(b.attention);
+  const void* scores = at(b.int8_f32 ? b.int8_f32 : b.attention);
   if (!p.split()) {
     linear(a + "wo_ud.weight", m, scores, raw_attn());
     return std::nullopt;
@@ -423,8 +426,8 @@ void Units::Record::keys_and_scores(const Inkling2Visit& v, const std::string& a
                                     void* gate, void* relative, void* sinks, void* kt, void* vt) {
   const D& d = s.desc;
   const View view = s.view(t.request);
-  const Share::Cache c = s.cache(v, view);
-  const bool window = v.window != 0, kv8 = c.ks != nullptr;
+  const mqb::blocks::CacheRows c = s.cache(v, view);
+  const bool window = v.window != 0, kv8 = c.scaled();
   const uint32_t ring = window ? kRing : 0;
   // a window visit's convolution taps lie [channel][4], a full visit's [4][channel]
   const char* taps = window ? "weight" : "static_w";
@@ -440,10 +443,10 @@ void Units::Record::keys_and_scores(const Inkling2Visit& v, const std::string& a
           (kv8 ? "_KV8" : "") + "_PAGED";
   const std::string flash = (p.split() ?
       kernels::attention::tp_prompt_window(window) : kernels::attention::prompt_window(window)) +
-                            (kv8 ? s.shape.int8_pass ? "_KV8_I8S_PAIR" : "_KV8_PAIR" : "_PAIR") +
-                            (window ? "" : "_PAGED") + (wo_f32 ? "_F32" : "");
-  void* scores = wo_f32 ? at(b.int8_f32) : at(b.attention);
-  const size_t score_row = p.q_n() * (wo_f32 ? kF32 : kBf16);
+                            (kv8 ? forms.int8(ProductKind::Scores) ? "_KV8_I8S_PAIR" : "_KV8_PAIR" : "_PAIR") +
+                            (window ? "" : "_PAGED") + (b.int8_f32 ? "_F32" : "");
+  void* scores = at(b.int8_f32 ? b.int8_f32 : b.attention);   // fp32 rows where o_proj's int8 rows are made of them
+  const size_t score_row = p.q_n() * (b.int8_f32 ? kF32 : kBf16);
   for (uint32_t r0 = 0; r0 < t.rows; r0 += kPromptAttentionRows) {
     const uint32_t n = std::min(kPromptAttentionRows, t.rows - r0), pos = t.pos + r0;
     const size_t row = size_t(t.row0) + r0;
@@ -465,8 +468,8 @@ void Units::Record::keys_and_scores(const Inkling2Visit& v, const std::string& a
           p.kv_heads(), 1, pq, args...);
     };
     if (kv8) {
-      prepare(c.ks, c.vs);
-      attend(c.k, c.v, c.ks, c.vs, out, pos, n, pr, rel, ps, pg, view.pages);
+      prepare(c.k_scales, c.v_scales);
+      attend(c.k, c.v, c.k_scales, c.v_scales, out, pos, n, pr, rel, ps, pg, view.pages);
     } else {
       prepare();
       if (window) attend(c.k, c.v, out, pos, n, pr, rel, ps, pg);
@@ -484,58 +487,40 @@ std::optional<Units::Crossing> Units::Record::experts_glue(const Inkling2Visit& 
   const void* query = s.weight(kRoot + "attn_res.mlp_queries." + std::to_string(l));
   const void* norm = s.weight(layer + "mlp_norm.weight");
   const Post post{raw_attn(), s.weight(layer + "attn_sconv.weight"), v.block_boundary ? nullptr : w.current, v.conv_slot};
-  // an NVFP4 layer's s4 copy reads the rows as int8 with a scale a 64 columns: from the glue, where it writes them
-  const bool from_glue = s.s4_experts[l] != nullptr && (v.controller ? control_q : mix_q);
+  // an NVFP4 layer's s4 copy reads the rows as int8 with a scale a 64 columns
+  const Left to = for_experts(l, v.controller ? mqb::prefill::kInkCtrl : mqb::prefill::kInkMix);
   if (v.controller) {
     control(w.next, query, at(b.messages, 3 * arow), layer, std::array{"mlp"}, {norm, nullptr, nullptr}, true,
-            from_glue ? "_Q64" : "", &post);
+            to, &post);
   } else {
     const size_t row = D::hidden * kF32;
     for (const Own& o : parts) {
       const uint32_t r = o.part->row0;
-      const auto mix = [&](const std::string& variant, uint32_t group, const auto&... quantised) {
+      leave(to, [&](const std::string& variant, uint32_t group, const auto&... quantised) {
         s.launch(into, variant, "residual_conv_mix_post_norm", group, o.rows, 1, row_at(bank(), r, row), row_at(w.next, r, row),
                  query, row_at(activ(0), r, D::hidden * kBf16), norm, w.finished + 1, m, s.desc.eps,
                  row_at(post.raw, r, row), at(s.state.conv_attn, history_h(*o.part, post.visit)), post.taps,
                  row_at(post.prior, r, row), o.first, quantised...);
-      };
-      if (from_glue) mix(glue + "_Q64", kGlueQuantGroup, glue_xq(0, r), glue_xs(0, kGroups64, r));
-      else mix(glue, 128);
+      }, r);
     }
-    if (from_glue) glue_wrote(1, kGroups64);
+    glue_wrote(1, to.per);
   }
   if (!split) return std::nullopt;
   w.gathered = true;
   void* logits = at(b.route_logits, size_t(row0) * D::experts * kF32);
   linear(layer + "mlp.gate.weight", own, row_at(activ(0), row0, D::hidden * kBf16), logits);
-  s.launch(into, kernels::experts::fp4_route_select(), "experts_step_fp4_route", 128, 1, own, logits, s.weight(layer +
-      "mlp.gate.bias"),
-           at(b.routes, row0 * kRouteRow));
-  if (s.s4_experts[l]) quantize_own(1, kGroups64);
+  mqb::blocks::ListRecorder list(into.list, s.kernels);
+  s.experts.route(l, own, logits, at(b.routes, row0 * kRouteRow), list);
+  if (s.int8_experts(l)) quantize_own(1, kGroups64);
   Crossing x;
   gather(x, 0);
   x.ranges.push_back({cross::kRoutes, 0, kRouteRow});
   return x;
 }
 
-// The tiles of the experts' rows some other card adds, and the ones only this card adds: whole tiles of the chunk.
-std::pair<std::vector<Units::Rows>, std::vector<Units::Rows>> Units::Record::tiles() const {
-  std::vector<bool> crosses((m + kPromptExpertTile - 1) / kPromptExpertTile, false);
-  for (const Fiber::Copy& c : chunk.split.plan(Fiber::Kind::Sum, w.prompts))
-    if (c.from == p.rank)
-      for (uint32_t i = c.rows.first / kPromptExpertTile; i * kPromptExpertTile < c.rows.end(); ++i) crosses[i] = true;
-  std::pair<std::vector<Rows>, std::vector<Rows>> out;
-  for (uint32_t i = 0; i < crosses.size(); ++i) {
-    std::vector<Rows>& to = crosses[i] ? out.first : out.second;
-    const uint32_t first = i * kPromptExpertTile, count = std::min(m, first + kPromptExpertTile) - first;
-    if (!to.empty() && to.back().end() == first) to.back().count += count;
-    else to.push_back({first, count});
-  }
-  return out;
-}
-
 // This card's part of the experts' sum for rows of whole tiles, into sum_part.
 void Units::Record::combine(const Inkling2Visit& v, std::span<const Rows> rows) {
+  if (!s.experts.here(v.layer)) return;   // it has none
   const std::string layer = inkling2_layer_prefix(v.layer);
   for (const Rows& r : rows)
     s.launch(into, std::string(kernels::experts::kTpPromptFp4), "experts_prompt_fp4_combine_conv", 256, D::hidden / 256,
@@ -550,22 +535,15 @@ void Units::Record::combine(const Inkling2Visit& v, std::span<const Rows> rows) 
 std::optional<Units::Crossing> Units::Record::experts(const Inkling2Visit& v) {
   const uint32_t l = v.layer;
   const std::string layer = inkling2_layer_prefix(l);
+  mqb::blocks::ListRecorder to(into.list, s.kernels);
   const std::string moe(p.split() ? kernels::experts::kTpPromptFp4 : kernels::experts::kPromptFp4);
-  if (!split) {
+  if (!split && s.experts.here(l)) {
     linear(layer + "mlp.gate.weight", m, activ(0), at(b.route_logits));
-    s.launch(into, kernels::experts::fp4_route_select(), "experts_step_fp4_route", 128, 1, m, at(b.route_logits),
-        s.weight(layer + "mlp.gate.bias"),
-             at(b.routes));
+    s.experts.route(l, m, at(b.route_logits), at(b.routes), to);
   }
   using Half = mqb::blocks::ExpertChunk::Part;
-  mqb::blocks::ExpertChunk c;
-  c.part = !split || chunk.cuts != mqb::prefill::Cuts::All ? Half::Whole : w.halfway ? Half::Second : Half::First;
-  c.rows = m;
-  c.int8 = s.s4_experts[l] != nullptr;
-  c.widths = expert_widths(p);
-  c.weights = s.experts(l);
-  c.shape = {.experts = D::experts, .per_row = D::top_k, .tile = kPromptExpertTile, .item = kernels::experts::kPromptFp4Rows};
-  c.sort = {.binary = std::string(kernels::experts::kPromptSort), .lanes = D::experts, .block = kPromptExpertTile};
+  mqb::blocks::ExpertChunk c = s.experts.chunk(l, m, !split || chunk.cuts != mqb::prefill::Cuts::All ? Half::Whole
+                                                     : w.halfway ? Half::Second : Half::First);
   c.table = {.counts = at(b.expert_counts), .header = at(b.expert_header), .rows = at(b.expert_rows),
              .pairs = at(b.expert_pairs), .items = at(b.expert_items)};
   c.in = activ(0);
@@ -577,16 +555,14 @@ std::optional<Units::Crossing> Units::Record::experts(const Inkling2Visit& v) {
     quantize_own(1, kGroups64);
     return mqb::blocks::Int8Rows{w.glue_q[0].xq, w.glue_q[0].xs};
   };
-  c.listed = c.items();
-  mqb::blocks::ListRecorder to(into.list, s.kernels);
   if (mqb::blocks::ExpertLayer::chunk(c, to)) return halfway();
   w.halfway = false;
   w.gathered = false;
   if (p.split()) {
     Crossing x;
-    x.part = at(b.sum_part), x.sum = raw_mlp();
+    x.part = at(b.sum_part), x.sum = raw_mlp(), x.only = s.experts.sums_of(l);
     if (split) {   // the rows other cards add first; the rest while they cross
-      combine(v, tiles().first);
+      combine(v, chunk.split.tiles_in_turn(p.rank, m, kPromptExpertTile, w.prompts).first);
       w.sent_first = x.more = true;
     } else {
       combine(v, std::array{Rows{0, m}});
@@ -606,11 +582,11 @@ std::optional<Units::Crossing> Units::Record::experts(const Inkling2Visit& v) {
 }
 
 std::optional<Units::Crossing> Units::Record::experts_rest(const Inkling2Visit& v) {
-  combine(v, tiles().second);
+  combine(v, chunk.split.tiles_in_turn(p.rank, m, kPromptExpertTile, w.prompts).second);
   w.sent_first = false;
   w.phase = 2;
   Crossing x;
-  x.part = at(b.sum_part), x.sum = raw_mlp();
+  x.part = at(b.sum_part), x.sum = raw_mlp(), x.only = s.experts.sums_of(v.layer);
   return x;
 }
 
@@ -639,8 +615,7 @@ void Units::Record::visit_end(const Inkling2Visit& v) {
 // Behind the last visit: the final norm's rows, for a head and as the drafter's last tap. A chunk that ends no prompt
 // and holds no row in a drafter's window needs neither.
 std::optional<Units::Crossing> Units::Record::last() {
-  const bool taps =
-      std::ranges::any_of(chunk.parts, [&](const mqb::prefill::Part& t) { return s.prompt_taps.at(chunk, t) != nullptr; });
+  const bool taps = !s.prompt_taps.of(chunk).empty();
   if (std::exchange(w.gathered, false) || !(chunk.heads || taps)) return std::nullopt;
   mix_norm(w.current, s.weight(kRoot + "attn_res.output_query"), 1, s.weight(kRoot + "norm.weight"), nullptr, nullptr);
   if (taps)
@@ -662,7 +637,7 @@ Units::Units(Share& share, l0::CmdList& list)
       ends_(share.shape.requests) {}
 
 mqb::prefill::Room Units::room(mqb::prefill::Pass pass) const {
-  if ((pass == mqb::prefill::Pass::L0Int8) != s_.shape.int8_pass)
+  if (pass != s_.shape.forms.pass)
     throw std::logic_error("Inkling 2 Mini: the copy was made for the other prompt pass");
   return room_of(s_.shape);
 }
@@ -670,7 +645,10 @@ mqb::prefill::Room Units::room(mqb::prefill::Pass pass) const {
 mqb::prefill::Room Units::room_of(const Shape& shape) {
   // The state behind a chunk's rows is what each visit leaves of them, so a snapshot point ends its request's rows of
   // the chunk.
-  return {.rows = shape.prompt_rows, .requests = shape.requests, .image = true, .image_tail = 0, .images = shape.images(), .file_value_bytes = kF32};
+  mqb::prefill::Room r = mqb::prefill::room_for(shape.cut, shape.prompt_rows, shape.requests);
+  r.image_tail = 0;
+  r.file_value_bytes = kF32;
+  return r;
 }
 
 void* Units::buffer(uint32_t lane, uint32_t buffer) const {
@@ -716,14 +694,14 @@ void Units::begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::
   }
 }
 
-cross::Fiber::Crossing Units::sum_of(const mqb::prefill::Chunk& chunk, const Walk& w, uint32_t point) const {
-  return cross::sum(point, chunk.split, w.prompts, sums_);
+cross::Fiber::Crossing Units::sum_of(const mqb::prefill::Chunk& chunk, const Walk& w, uint32_t point, std::optional<uint32_t> only) const {
+  return cross::sum(point, chunk.split, w.prompts, sums_, only);
 }
 
 void Units::arrive(const mqb::prefill::Chunk& chunk, Walk& w, uint32_t point, At& at) {
   const Crossing x = *std::exchange(w.crossing, std::nullopt);
   if (x.part) {
-    at.arrive(sum_of(chunk, w, point));
+    at.arrive(sum_of(chunk, w, point, x.only));
     const PromptOf<Buffer>& b = lane(w);
     // every card's part of the sum in rank order: this card's packed rows, the others' in the landing
     const uint32_t rank = s_.part.rank;
@@ -732,7 +710,11 @@ void Units::arrive(const mqb::prefill::Chunk& chunk, Walk& w, uint32_t point, At
       parts[k] = k == rank ? packed(b, s_.shape.prompt_rows)
                            : model::inkling2::at(b.sum_landing, cross::landing_at(point, sums_) +
                                                                     (k < rank ? k : k - 1) * cross::landing_room(sums_));
-    for (const Rows& r : chunk.split.reads(s_.part.rank, w.prompts)) sums_.add(s_.kernels, into_, parts, x.sum, r);
+    for (const Rows& r : chunk.split.reads(s_.part.rank, w.prompts)) {
+      for (uint32_t k = 0; x.only && k < s_.part.cards; ++k)
+        if (k != *x.only) sums_.none([&](void* to, uint32_t word, size_t bytes) { into_.list.fill(to, word, bytes); }, parts[k], r);
+      sums_.add(s_.kernels, into_, parts, x.sum, r);
+    }
     return;
   }
   at.arrive(cross::gather(point, cross::kGather, chunk.split, {}));
@@ -742,12 +724,13 @@ void Units::arrive(const mqb::prefill::Chunk& chunk, Walk& w, uint32_t point, At
 
 void Units::send(const mqb::prefill::Chunk& chunk, Walk& w, uint32_t point, Crossing x, At& at) {
   if (x.part) {
-    const Fiber::Crossing sum = sum_of(chunk, w, point);
+    const Fiber::Crossing sum = sum_of(chunk, w, point, x.only);
+    const bool mine = x.only.value_or(s_.part.rank) == s_.part.rank;
     for (const Fiber::Copy& c : sum.rows)
       if (c.from == s_.part.rank) sums_.pack(s_.kernels, into_, x.part, packed(lane(w), s_.shape.prompt_rows), c.rows);
     at.send(sum);
     if (x.more) x = record(chunk, w).value();
-    for (const Rows& r : chunk.split.reads_alone(s_.part.rank, w.prompts)) sums_.pack(s_.kernels, into_, x.part, packed(lane(w), s_.shape.prompt_rows), r);
+    for (const Rows& r : mine ? chunk.split.reads_alone(s_.part.rank, w.prompts) : std::vector<Rows>{}) sums_.pack(s_.kernels, into_, x.part, packed(lane(w), s_.shape.prompt_rows), r);
   } else {
     const std::span<const cross::Range> all(x.ranges);
     at.send(cross::gather(point, cross::kGather, chunk.split, x.late ? all.first(x.late) : all));
@@ -781,13 +764,13 @@ std::optional<Units::Crossing> Units::record(const mqb::prefill::Chunk& chunk, W
 }
 
 std::vector<mqb::prefill::Unit> Units::units(const mqb::prefill::Chunk& chunk) const {
-  if (!s_.part.split()) return {mqb::prefill::Unit{}};
+  if (!s_.part.split()) return {mqb::prefill::Unit{}};   // a unit ends where rows cross
   // asked before begin(): the staging does not know this call's parts yet
   const bool taps = s_.prompt_taps && std::ranges::any_of(chunk.parts, [](const mqb::prefill::Part& t) { return t.tap0 < t.rows; });
   return unit_facts(s_.desc.visits,
                     {.pos = chunk.parts.front().pos, .rows = chunk.rows,
                      .own = chunk.split.split() ? chunk.split.own(0).count : chunk.rows, .split = chunk.split.split(),
-                     .cut = chunk.cuts == mqb::prefill::Cuts::All, .q = s_.part.q_n(), .kv = s_.part.kv_n(), .inter = s_.part.inter(),
+                     .cut = chunk.cuts == mqb::prefill::Cuts::All, .q = s_.part.q_n(), .kv = s_.part.kv_n(), .inter = mqb::experts::widest(s_.experts.facts(), s_.part.cards),
                      .sum_bytes = sums_.shape().form == Fiber::Form::Int8 ? 1u : 2u, .route_bytes = kRouteRow,
                      .tap_bytes = taps ? kTapRow : 0, .heads = chunk.heads});
 }

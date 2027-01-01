@@ -131,9 +131,9 @@ consteval auto common_lines(std::string_view p) {
 template <const auto& ways>
 consteval std::array<LayerLine, 2> experts(When when) {
   return {LayerLine{.to = &Q4Layer::gate_up, .from = name(kLayerName, "mlp.experts.{e}.gate_proj|up_proj"), .ways = ways,
-                    .split = Split::Outputs, .fuse = mqb::loader::Fuse::Turns16, .dims = kGateUp, .aside = &Q4Layer::mirror, .when = when},
+                    .split = Split::Outputs, .fuse = mqb::loader::Fuse::Turns16, .dims = kGateUp, .aside = &Q4Layer::mirror, .experts = true, .when = when},
           LayerLine{.to = &Q4Layer::down, .from = name(kLayerName, "mlp.experts.{e}.down_proj"), .ways = ways, .split = Split::Inputs,
-                    .dims = kDown, .aside = &Q4Layer::mirror, .when = when}};
+                    .dims = kDown, .aside = &Q4Layer::mirror, .experts = true, .when = when}};
 }
 
 constexpr std::array kCommon = common_lines(kLayerName);
@@ -161,9 +161,9 @@ constexpr std::array kLayer = std::to_array<LayerLine>({
     {.to = &Q4Layer::qsa_o, .from = name(kLayerName, "self_attn.o_proj"), .ways = kLinear, .split = Split::Inputs, .dims = kQsaOut,
      .when = kQsa},
     {.to = &Q4Layer::shared, .from = name(kLayerName, "mlp.shared_expert.gate_proj|up_proj"), .ways = kShared, .split = Split::Outputs,
-     .fuse = mqb::loader::Fuse::Turns16, .dims = kSharedGateUp, .when = kMoe},
+     .fuse = mqb::loader::Fuse::Turns16, .dims = kSharedGateUp, .experts = true, .when = kMoe},
     {.to = &Q4Layer::shared, .behind = true, .from = name(kLayerName, "mlp.shared_expert.down_proj"), .ways = kShared,
-     .split = Split::Inputs, .dims = kSharedDown, .when = kMoe},
+     .split = Split::Inputs, .dims = kSharedDown, .experts = true, .when = kMoe},
     {.to = &Q4Layer::mlp_gate_up, .from = name(kLayerName, "mlp.gate_proj|up_proj"), .ways = kLinear, .split = Split::Outputs,
      .fuse = mqb::loader::Fuse::Turns16, .dims = kDenseGateUp, .when = kDense},
     {.to = &Q4Layer::mlp_down, .from = name(kLayerName, "mlp.down_proj"), .ways = kLinear, .split = Split::Inputs, .dims = kDenseDown,
@@ -226,10 +226,9 @@ constexpr model::Check kPartFilled = mqb::loader::filled(joined(kPart, kHeadPart
 static_assert(kPartFilled.ok, kPartFilled.error);
 }  // namespace
 
-mqb::loader::Table table_of(Q4DevicePart& part, const Qwen4ExpDesc& d, const TableAsk& ask, const mqb::experts::Tier& tier,
+mqb::loader::Table table_of(Q4DevicePart& part, const Qwen4ExpDesc& d, const TableAsk& ask, const mqb::loader::Residence& experts,
                             mqb::loader::Share at, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint) {
   Of of{.d = &d, .max_len = ask.max_len, .holds_embedding = at.rank == 0};
-  const mqb::loader::Residence residence{.on_card = tier.vram, .items = d.experts};
   mqb::loader::Table t(std::move(checkpoint), at);
   t.skip("model.visual.*", "the image tower");
   t.skip("expert-profile:*", "how often an expert is used, which the plan reads");
@@ -242,9 +241,8 @@ mqb::loader::Table table_of(Q4DevicePart& part, const Qwen4ExpDesc& d, const Tab
     of.layer = l;
     of.qsa = d.is_qsa(l);
     t.add(layer, kCommon, of, l);
-    t.add(layer, kLayer, of, l);
-    const auto& experts = d.forms.int8() ? kExperts8 : d.forms.int3(l) ? kExperts3 : kExperts4;
-    t.add(layer, experts, of, l, d.dense() ? nullptr : &residence);
+    t.add(layer, kLayer, of, l, &experts);
+    t.add(layer, d.forms.int8() ? kExperts8 : d.forms.int3(l) ? kExperts3 : kExperts4, of, l, &experts);
   }
   t.add(part, kPart, of);
   const bool head = ask.head && at.rank == mqb::fiber::UbersMeerFiber::drafter_card(at.cards);

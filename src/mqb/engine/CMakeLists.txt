@@ -2,9 +2,10 @@
 #
 # The card engine: a model's share on card r of N as the conductor drives it, written once for every model against
 # the interface a model plugs into (model/model_family.h).
-add_library(b70_mqb_engine_card STATIC card/lists.cc card/step.cc card/keep.cc card/chat.cc conductor.cc copy_seats.cc)
+add_library(b70_mqb_engine_card STATIC card/lists.cc card/step.cc card/keep.cc card/chat.cc conductor.cc copy_seats.cc
+            host_plan.cc)
 target_include_directories(b70_mqb_engine_card PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70_mqb_engine_card PUBLIC b70_l0 b70_model b70_mqb_mnemosyne b70_mqb_speculation)
+target_link_libraries(b70_mqb_engine_card PUBLIC b70_l0 b70_model b70_mqb_experts b70_mqb_mnemosyne b70_mqb_speculation)
 
 # The conductor as the other components see it: the drafters' cards, the prompt pass's copy, the rounds' cards;
 # and the maker of a whole copy from a model's plug-in (copy.h).

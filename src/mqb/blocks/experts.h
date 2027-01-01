@@ -17,9 +17,12 @@ struct ExpertShape {
   uint32_t experts = 0, per_row = 0;   // per_row: the experts a row goes to
   uint32_t tile = 32, item = 64;
   bool shared = false;
+  uint32_t together = 1;   // the work items a work-group of some product takes
 
   uint32_t tiles(uint32_t rows) const { return most(rows, tile); }
   uint32_t items(uint32_t rows) const { return most(rows, item); }
+  // The work items the sort writes: whole work-groups of them.
+  uint32_t listed(uint32_t rows) const { return (items(rows) + together - 1) / together * together; }
 
  private:
   uint32_t most(uint32_t rows, uint32_t unit) const {

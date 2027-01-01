@@ -11,6 +11,7 @@
 #include "common/card_fault.h"
 #include "kernels/kernels.h"
 #include "l0/written_once.h"
+#include "model/limits.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/mnemosyne/kv_form.h"
 
@@ -37,8 +38,12 @@ Copy::Copy(std::span<l0::Context* const> ctx, const model::ModelFamily& family,
   kernels::check_whole_build();
   const uint32_t n = uint32_t(ctx.size());
   model::CopyAsk ask = asked;
+  // the next step's rows of a table are read ahead, beside the model's own drafting layer on few cards alone
+  const std::optional<model::Ngram> table = family.info().settings ? family.info().settings->ngram : std::nullopt;
+  ask.tells_next = table && (!speculation::wants_head(ask.drafter) || n <= table->ahead_drafter_cards);
   std::vector<model::CardSeat> seats = seats_.add(family.crossings(ask, n));
   for (uint32_t r = 0; r < n && r < spare.size(); ++r) seats[r].spare_bytes = spare[r];
+  host_plan_ = HostPlan::settle(ctx, family, checkpoint, ask, seats);
   shares_ = family.cards(ctx, checkpoint, ask, seats);
   if (const uint32_t rows = model::most_rows(shares_[0]->lists()); rows > ask.step_rows)
     throw std::logic_error(std::format("{}: a list of {} rows, and what stands beside the model takes {} of a step", family.info().name, rows,
@@ -67,19 +72,27 @@ Copy::Copy(std::span<l0::Context* const> ctx, const model::ModelFamily& family,
       *conductor_, ctx, shares, drafters_.get(),
       PromptCopy::Shape{prompt.cut.lanes, prompt.cut.joined, prompt.waits, ask.max_len,
                         {family.info().vocab, checkpoint.hidden}});
-  // every card multiplies in the forms the model names for the pass (FamilyInfo::int8_products), whatever room it had
-  for (uint32_t r = 0; r < n; ++r) {
-    const std::vector<std::string_view> named = model::int8_products(family.info(), ask.pass, n), held = shares_[r]->memory().int8;
-    if (held != named)
+  // every card multiplies in the forms the model's settings name for the pass (prompt.int8_products), whatever room it had
+  const bool int8_pass = ask.pass == mqb::prefill::Pass::L0Int8;
+  int8_kinds_ = family.info().settings->prompt.int8_kinds(int8_pass, n);
+  if (const model::Limits* const limits = family.info().limits; int8_pass && limits) both_ways_ = limits->by.at(n).both_ways;
+  for (uint32_t r = 0; r < n; ++r)
+    if (const auto held = shares_[r]->memory().int8; held != int8_kinds_)
       throw std::logic_error(std::format("{}: card {} multiplies {} in int8 in the prompt pass, the model names {}",
-                                         family.info().name, r, held, named));
-  }
+                                         family.info().name, r, model::names(held), model::names(int8_kinds_)));
   prompt_ = std::make_unique<mqb::prefill::XMXCaesar>(
       *prompt_copy_, prompt.cut, prompt.split, ask.pass);
   batch_ = std::make_unique<BatchCards>(*conductor_, prices, ask.max_len, family.info().vocab, ask.deterministic,
                                         [this](uint32_t request) { return prompt_->head(request); });
   for (uint32_t q = 0; q < ask.requests; ++q) conductor_->reset(q);
   conductor_->memory_check();   // what the start wrote is what later checks compare with
+}
+
+void Copy::int8_kinds(model::Forms<model::ProductKind> kinds) {
+  if (((kinds.bits ^ int8_kinds_.bits) & ~both_ways_.bits) != 0)
+    throw std::invalid_argument(std::format("the prompt pass multiplies {} in int8, asked for {}: only {} can change", model::names(int8_kinds_),
+                                            model::names(kinds), model::names(both_ways_)));
+  for (uint32_t r = 0; r < cards(); ++r) prompt_copy_->units(r).int8_kinds(kinds);
 }
 
 mqb::prefill::Read Copy::read(const mqb::prefill::Call& call) {

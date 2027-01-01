@@ -13,6 +13,16 @@ void PathMover::ring(std::vector<void*> buffers, size_t row_bytes, uint32_t rows
 void PathMover::pool(std::vector<void*> buffers, size_t row_bytes) {
   kinds_.push_back({By::Pool, mover_.kind(std::move(buffers), row_bytes, row_bytes), row_bytes});
 }
+void PathMover::pool(std::span<const speculation::CardRows> tensors) {
+  std::vector<std::pair<size_t, std::vector<void*>>> sizes;
+  for (const speculation::CardRows& t : tensors) {
+    if (!t.base || t.positions != 1) continue;
+    auto at = std::ranges::find(sizes, t.row_bytes, [](const auto& s) { return s.first; });
+    if (at == sizes.end()) at = sizes.insert(at, {t.row_bytes, {}});
+    at->second.push_back(t.base);
+  }
+  for (auto& [row_bytes, buffers] : sizes) pool(std::move(buffers), row_bytes);
+}
 void PathMover::step(std::vector<void*> buffers, size_t row_bytes) {
   kinds_.push_back({By::Row, mover_.kind(std::move(buffers), row_bytes, row_bytes), row_bytes});
 }

@@ -70,7 +70,7 @@ option(B70_KV8 "build the --kv-cache int8 variants" ON)
 #            the one-card S4, L0 with the one-card cells' defines (add_gemv_variant);
 #            the int8 head 5120 x 124160; a||b is the one-card binary (128 columns, 48 real)
 #   prep     residual_step_silu_mul_M1_I8704, residual_step_gated_head_M1_GK8V24; the norm pair's SP0 fold and finish are one card's
-#   GDN, FA  delta_step_M1_GK8V24, attention_step_prep_M1_Q12KV2 / attention_step_walk_M1_T32_Q12KV2 and their _KV8 twins
+#   GDN, FA  delta_step_M1_GK8V24, attention_step_prep_M1_Q12KV2, attention_rows_M1_T8_Q12KV2 with its reduce, and their _KV8 twins
 #   cards/step.cl    cards_step (cards_step_send + cards_step_fold) per rank, cards_step_argmax per vocabulary half
 #   sends    the lists bind out_proj / o_proj / down with cards_step_send as their tail (linear_step_int4 _TF, linear_rows _tf at
 #            the verify rows: TP_FOLD_SEND, cards/fold_send.h - the last work-group under a chunk sends it); cards_step_send is

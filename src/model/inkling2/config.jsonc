@@ -12,10 +12,12 @@
   // The requests at once a card.
   "requests_a_card": 8,
 
-  // The image tower: a vision transformer over patches of 20 pixels behind a class token, and a projector.
+  // The image tower: a vision transformer over patches of 20 pixels behind a class token, and a projector. stream: in bf16 its
+  // rows are 0.0022 from an fp32 run at most (1 - cosine, the mean of a picture; five pictures).
   "media": {
     "image": { "patch": 20, "merge": 2, "layers": 23, "width": 1024, "heads": 16, "mlp": 4096, "positions": 32,
-               "projector": 4096, "norm": 0.00001, "theta": 10000 }
+               "projector": 4096, "norm": 0.00001, "theta": 10000, "stream": "bf16",
+               "transparency": "key" }
   },
 
   // The drafter with a checkpoint of its own: what that must say, field by field. Its taps count the 48 visits of the
@@ -40,6 +42,14 @@
     "1": { "several": true, "source": { "basis": "estimate" } },
     "2": { "several": true, "source": { "basis": "estimate" } }
   },
+  // The work-groups a step's attention starts for each block of keys, from so many rows on: two halves of the rows side by side, the same
+  // bits. One card: 2 rows are read faster whole. Two cards have half the heads each.
+  "read_groups": {
+    "1": { "steps": [{ "rows": 4, "groups": 2 }], "source": { "basis": "estimate" } },
+    "2": { "steps": [{ "rows": 2, "groups": 2 }], "source": { "basis": "estimate" } }
+  },
+  // Every number of rows stands at every position.
+  "row_limits": null,
 
   // The activations the linears of a step read, where the model was trained on quantised ones: its checkpoint quantises the
   // weights alone, as those of its drafters do.
@@ -62,9 +72,26 @@
               "copies": "of 6,170 ids copied from a file into tool calls it got none wrong",
               "cache": { "form": "int8", "reason": "its attention multiplies the int8 keys and values" } },
 
-    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "choice_slices": null, "laid_rows": null,
     "delta_blocks": null,
+    // Its attention takes a chunk in parts of 2,048 rows, as many as a window's ring has room for beside the keys they read.
+    "key_spans": null, "read_launches": null,
+    // The kinds of products l0-int8 multiplies in int8, each by itself; a kind's distances from fp32 (ulp) and its times (ms) stand
+    // beside it once they are measured. experts: the first product of the layers in NVFP4, which has an int8
+    // form on two cards alone.
+    "int8_products": { "1": [{ "kind": "attention", "int8": true, "source": { "basis": "estimate" } },
+                             { "kind": "experts", "int8": false, "source": { "basis": "estimate" } },
+                             { "kind": "scores", "int8": true, "source": { "basis": "estimate" } }],
+                       "2": [{ "kind": "attention", "int8": true, "source": { "basis": "estimate" } },
+                             { "kind": "experts", "int8": true, "source": { "basis": "estimate" } },
+                             { "kind": "scores", "int8": true, "source": { "basis": "estimate" } }] },
     "int8_bf16_rows": null,
+    // whole_columns, 1 card, ms of a pass 30k deep, whole and in runs of 1,024 columns: 1,024 rows 307 and 281, 256 rows 170 and
+    // 163, 59 rows 131 and 135. 2 cards, whose products are half as wide: 2.4 to 2.7 % slower whole at 256 and 1,000 rows. Chunks
+    // past 1,024 rows take the kernel of 256-row tiles, whole at any split (1.5 % faster at 4,096 rows on 2 cards).
+    "whole_columns": { "1": { "rows": 128, "source": { "basis": "estimate" } } },
+    // state_images: with one chunk under way two, so that it is not held up by the save of the point before it
+    "state_images": { "images": 2, "a_request": false, "source": { "basis": "estimate" } },
     // The experts' activation is a launch of its own in both passes.
     "activation_in_product": { "1": { "l0": false, "l0_int8": false, "source": { "basis": "estimate" } },
                                "2": { "l0": false, "l0_int8": false, "source": { "basis": "estimate" } } },
@@ -93,8 +120,12 @@
              "l0": { "multiple": 64, "margin": 8 },
              "l0_int8": { "multiple": 64, "margin": 8 },
              "source": { "basis": "estimate" } },
-      // rows: 2,048 up to 8k ids, so that several chunks are in flight; above, the scratch's own width reads faster.
-      // slack: up to 256 rows past a prompt's last whole chunk run inside it.
+      // rows: 2,048 up to 8k ids, so that several chunks are in flight; above, the scratch's own width reads faster. Two even
+      // halves in their place, t/s, higher is better: 2,302 ids 5,848 and 5,623, 2,558 ids 6,608 and 6,596, 2,702 ids 6,245
+      // and 6,857, 3,070 ids 7,038 and 7,415, 3,582 ids 7,486 and 7,352, 3,710 ids 7,179 and 7,453: slower at most lengths.
+      // slack: up to 256 rows past a prompt's last whole chunk run inside it. together: none, though a call of the experts takes about
+      // 0.65 ms a layer whatever its rows, 31 ms of a prompt in two chunks: the launch that adds an expert layer's sums runs its
+      // convolution over the chunk's own history.
       "2": { "width": [{ "rows": 4096 }],
              "rows": [{ "from": 0, "rows": 2048 }, { "from": 8192, "rows": 16384 }], "slack": 256,
              "joined": true, "by_position": false, "runs": 16, "block": 2048, "grid": 64, "stride": 4096,
@@ -122,6 +153,13 @@
       "1": { "share": 0.65, "source": { "basis": "estimate" } },
       // Two cards: no pair timed on this model, the value Qwen4-35B-A3B and Muse Glimmer 1.5 are timed with.
       "2": { "share": 0.65, "source": { "basis": "estimate" } }
+    },
+    // The share of the best speed a prompt is read at below which no prompt call beside answers falls; a call takes 400 ms at
+    // most. Higher: long prompts end earlier, and the answers beside them write slower meanwhile.
+    "prompt_share": {
+      // Not timed on this model with a higher share.
+      "1": { "share": 0.6, "source": { "basis": "estimate" } },
+      "2": { "share": 0.6, "source": { "basis": "estimate" } }
     },
     // Whether a request's drafts may branch, several ids after one: the round then checks a tree of them.
     // Every further row reads more experts: at most 2 % faster in a replay of recorded rounds, slower at 1 request.

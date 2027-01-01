@@ -48,6 +48,11 @@ inline std::string tp_argmax_variant(unsigned M, unsigned rows, unsigned used, u
          std::to_string(base);
 }
 
+// ... over `columns` logits that are all real ids, for up to 8 rows or 16 (`wide`).
+inline std::string tp_argmax_every_id(unsigned columns, bool wide, unsigned base) {
+  return "cards_step_argmax_N" + std::to_string(columns) + (wide ? "_W16" : "") + "_B" + std::to_string(base);
+}
+
 // cards/step.cl's send and sum at the drafter's 8 rows over a crossing of `s` slices (1: linear_rows_int8; 4: the int4 split-K).
 // `M` 16 (DSpine's block) and 32 (the batched draft's), on the target's 32-row landing with a flag a chunk
 // (TP_CHUNK_FLAG: cards_step_send at grid (FOLD_G, 1)).

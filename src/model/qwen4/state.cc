@@ -46,37 +46,8 @@ void Card::state_pieces(uint32_t r, uint32_t pos, bool load, bool snapshot, std:
 // every card; the head's lie whole on the card that has it (the others name them without a base), one row
 // behind: a row needs the next id.
 std::vector<mqb::speculation::CardRows> Card::kv_tensors() const {
-  using mqb::speculation::LayerRows;
-  using Holds = mqb::speculation::CardRows::Holds;
-  const size_t rows = pool_->rows;
-  const uint32_t block = desc_.idx_compress;
-  // a tensor this card has not keeps a line of memory: its rows are the other card's
-  const auto base = [&](const l0::Mem& mem, Holds holds, size_t at) {
-    return holds == Holds::Alone && !has_head() ? nullptr : mem.as<uint8_t>() + at;
-  };
-  // a layer's K rows, then its V rows
-  const auto pair = [&](const l0::Mem& mem, size_t row, uint32_t layers, Holds holds) {
-    const auto of = [&](size_t at) -> LayerRows {
-      return {.first = {.base = base(mem, holds, at), .row_bytes = row, .offset = at, .holds = holds,
-                        .behind = holds == Holds::Alone},
-              .layers = layers, .apart = 2 * rows * row};
-    };
-    return std::vector<LayerRows>{of(0), of(rows * row)};
-  };
-  const auto keys = [&](const l0::Mem& mem, size_t row, uint32_t layers, Holds holds) {
-    return std::vector<LayerRows>{{.first = {.base = base(mem, holds, 0), .row_bytes = row, .holds = holds, .positions = block,
-                                             .behind = holds == Holds::Alone},
-                                   .layers = layers, .apart = rows / block * row}};
-  };
-  const uint32_t layers = desc_.qsa_before(desc_.layers), head = model().head ? 1 : 0;
-  const model::Qwen4ExpDesc& of_head = one();   // its rows lie whole on their card
-  return mqb::speculation::layer_tensors(
-      {pair(pool_->kv, qwen4::kv_row_bytes(desc_), layers, Holds::PageShare),
-       pair(pool_->kv_scale, kv_scale_row_bytes(desc_), layers, Holds::PageShare),
-       keys(pool_->idx_keys, idx_key_slot_bytes(desc_), layers, Holds::Whole),
-       pair(pool_->mtp_kv, qwen4::kv_row_bytes(of_head), head, Holds::Alone),
-       pair(pool_->mtp_kv_scale, kv_scale_row_bytes(of_head), head, Holds::Alone),
-       keys(pool_->mtp_idx_keys, idx_key_slot_bytes(of_head), head, Holds::Alone)});
+  // a tensor this card has not is the other card's
+  return pool_layout(desc_, pool_->placement, pool_->rows, model().head ? &one() : nullptr, has_head()).tensors(pool_->at());
 }
 
 void Card::saved(uint32_t, uint32_t pos, std::span<uint8_t> image) {
@@ -126,10 +97,10 @@ FamilyCard::Memory Card::memory() const {
   m.kv += pool_->bytes(gs::Group::Kv);
   m.state += pool_->bytes(gs::Group::State) + step_taps_.bytes();
   if (units_) m.scratch = units_->bytes() + (experts_ ? experts_->bytes() : 0);
-  if (units_ && units_->int8_mixers()) m.int8.push_back(kInt8Mixers);
-  if (p.hc_up_i8) m.int8.push_back(kInt8Residuals);
-  if (kernels::experts::pf_moe_i8(one())) m.int8.push_back(kInt8Experts);
-  if (rank() == 0) m.later = state_images(state_bytes()).most();   // one memory for the cards
+  if (units_ && units_->int8_mixers()) m.int8.add(ProductKind::Mixers);
+  if (p.hc_up_i8) m.int8.add(ProductKind::Residuals);
+  if (kernels::experts::pf_moe_i8(one())) m.int8.add(ProductKind::Experts);
+  if (rank() == 0) m.later = state_images(state_bytes(), room_of(model(), copy_->loaded.pf_rows).images).most();   // one memory for the cards
   return m;
 }
 

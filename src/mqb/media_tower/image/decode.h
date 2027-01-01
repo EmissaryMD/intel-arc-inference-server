@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "common/parallel_for.h"
+#include "mqb/media_tower/settings.h"
 
 namespace mqb::media_tower::image {
 
@@ -76,7 +77,7 @@ common::ThreadBudget& image_threads();
 //   White   every one is composited onto white, and no key is left: PIL's convert("RGBA") pasted onto a white picture. A gray
 //           picture's alpha, a palette's (each index its own) and a 32-bit BMP's under an alpha mask count too; a key
 //           of a 16-bit colour is one only where its values are a byte's
-enum class Transparency { Key, White };
+using media_tower::Transparency;
 // The same bytes decoded so, with the same refusals.
 Picture decode_picture(std::span<const uint8_t> bytes, Transparency transparency = Transparency::Key);
 

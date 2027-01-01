@@ -54,7 +54,6 @@ class Tapped final : public mqb::speculation::Taps {
   const CardSeat::Landing* landing(uint32_t rows) const override;
   void* event(uint32_t n) const override { return card_.event(n); }
   mqb::speculation::StepHead* step_head() override { return head_.get(); }
-  void drafted(mqb::speculation::Request request, uint32_t pos, std::span<const uint32_t> ids) override;
   uint32_t max_len() const override { return card_.model().max_len; }
   uint32_t first_len() const override { return qwen4::first_len(card_.model().desc, card_.model().max_len); }
   uint32_t requests() const override { return card_.desc().seqs; }

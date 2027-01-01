@@ -1,19 +1,20 @@
 #pragma once
 // How a request that samples - or is held to a mask, a grammar or a penalty - picks its ids from the rows of a step
-// (mqb::berghain::Sampler): the keyed draw of mqb/speculation/spec_accept.h at each row's position, so its text is the same whatever
+// (mqb::andermatt::Sampler): the keyed draw of mqb/speculation/spec_accept.h at each row's position, so its text is the same whatever
 // was drafted and whatever runs beside it.
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <vector>
 
-#include "mqb/berghain/round.h"
+#include "mqb/andermatt/round.h"
 #include "mqb/speculation/spec_accept.h"
 #include "server/deps.h"
 
 namespace mqb::scheduler {
 
-class RowSampler final : public berghain::Sampler {
+class RowSampler final : public andermatt::Sampler {
  public:
   // `s` outlives the sampler and may change between two steps (its seen ids, its grammar's state).
   RowSampler(const server::Sampling& s, uint32_t vocab_used) : s_(s), key_(speculation::noise_key(s)), vocab_used_(vocab_used) {}
@@ -29,7 +30,12 @@ class RowSampler final : public berghain::Sampler {
   // rules allow.
   float temperature() const { return s_.greedy || s_.top_k == 1 ? 0.f : speculation::dflash_temperature(s_); }
 
-  std::optional<uint32_t> draw(const berghain::Row& best) override {
+  // Greedy under a ban, with nothing else that moves a logit (each of those makes the request a sampled one of one id).
+  bool by_best() const override { return s_.greedy; }
+  bool takes(uint32_t best) const override { return !s_.banned || std::ranges::find(*s_.banned, best) == s_.banned->end(); }
+  bool keeps_rows() const override { return s_.ban_asked; }
+
+  std::optional<uint32_t> draw(const andermatt::Row& best) override {
     const uint32_t c = uint32_t(best.ids.size());
     if (best.logits.size() != c || !speculation::top_rows_usable(s_, c)) return std::nullopt;
     const std::optional<speculation::FilteredProbs> f =
@@ -38,6 +44,11 @@ class RowSampler final : public berghain::Sampler {
     return next(speculation::draw(*f, {key_, pos_}));
   }
   uint32_t draw_whole(std::span<const float> logits) override {
+    if (s_.greedy) {   // the best id left
+      server::Sampling one = s_;
+      one.top_k = 1;
+      return next(speculation::filter_probs(logits.data(), vocab_used_, one, tail_).ids.at(0));
+    }
     return next(speculation::draw(speculation::filter_probs(logits.data(), vocab_used_, s_, tail_), {key_, pos_}));
   }
 

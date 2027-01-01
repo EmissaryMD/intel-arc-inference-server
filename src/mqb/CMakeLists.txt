@@ -1,5 +1,5 @@
 # The components every model shares, one folder each.
-add_subdirectory(berghain)
+add_subdirectory(andermatt)
 add_subdirectory(blocks)
 add_subdirectory(chat)
 add_subdirectory(engine)

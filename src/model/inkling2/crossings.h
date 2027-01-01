@@ -7,6 +7,7 @@
 // rows of the streams the next products read; what only the k and v products read crosses behind the rest and is
 // waited for there).
 #include <cstdint>
+#include <optional>
 #include <span>
 
 #include "model/inkling2/inkling2.h"
@@ -49,16 +50,15 @@ inline Fiber::Src kept(const Fiber& rows) { return rows.split() ? Fiber::Src::Ke
 inline size_t landing_room(const mqb::fiber::UbersMeerSums& sums) {
   return size_t(sums.shape().rows) * sums.shape().width * 2;
 }
-// Where crossing `c`'s rows land: two landings, by the crossing's parity, each with the other cards' rows one behind
-// the other in rank order. A landing's rows of an earlier crossing are added by their receiver before the sender,
-// which waits for the receiver's rows in between, sends these.
+// Where crossing `c`'s rows land: each landing has the other cards' rows one behind the other in rank order.
 inline size_t landing_at(uint32_t c, const mqb::fiber::UbersMeerSums& sums) {
-  return (c % 2) * (sums.shape().cards - 1) * landing_room(sums);
+  return mqb::fiber::UbersMeerFiber::landing_of(c) * (sums.shape().cards - 1) * landing_room(sums);
 }
-// Crossing `c`'s parts of a sum: the rows each other card adds. `prompts`: each request's rows of the chunk.
+// Crossing `c`'s parts of a sum: the rows each other card adds. `prompts`: each request's rows of the chunk. `only`: the one card
+// that has a part; nothing: every card has one.
 inline Fiber::Crossing sum(uint32_t c, const Fiber& rows, std::span<const Fiber::Rows> prompts,
-                           const mqb::fiber::UbersMeerSums& sums) {
-  return Fiber::sum_crossing(c, kSum, rows.plan(Fiber::Kind::Sum, prompts), sums.shape().form, sums.shape().width,
+                           const mqb::fiber::UbersMeerSums& sums, std::optional<uint32_t> only = {}) {
+  return Fiber::sum_crossing(c, kSum, Fiber::sent_by(only, rows.plan(Fiber::Kind::Sum, prompts)), sums.shape().form, sums.shape().width,
                              {kPacked, kPacked, kLanding, sums.scales_at()}, landing_at(c, sums), landing_room(sums),
                              kept(rows));
 }

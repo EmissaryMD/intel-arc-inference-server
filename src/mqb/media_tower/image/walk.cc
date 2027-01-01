@@ -17,7 +17,8 @@ Scratch scratch(Cut& c, const ScratchAsk& a) {
   s.rows = pad_n(a.rows);
   s.chunk = std::min(s.rows, Scratch::kChunk);
   const size_t every = size_t(s.rows) * a.hidden, chunk = s.chunk;
-  s.x = c.take(std::max(every, a.x_least) * 2);
+  s.stream = a.stream;
+  s.x = c.take(std::max(every * (a.stream == Stream::Fp32 ? 2 : 1), a.x_least) * 2);
   s.xn = c.take(std::max(every, a.xn_least) * 2);
   s.qkv = c.take(size_t(3) * a.heads * s.rows * a.head_dim * 2);
   s.slab = c.take(a.slab * 2);
@@ -45,7 +46,7 @@ void Walk::finish(Epi e, uint32_t rows, uint32_t N, const uint16_t* bias, uint16
     cx.launch(k, rows, 1, 1, {PtrArg(sums()), arg_val(Np), PtrArg(bias), PtrArg(to), arg_val(N), arg_val(N)});
 }
 
-void Walk::norm(const char* build, const uint16_t* from, uint16_t* to, const uint16_t* weight, const uint16_t* bias,
+void Walk::norm(const std::string& build, const uint16_t* from, uint16_t* to, const uint16_t* weight, const uint16_t* bias,
                 uint32_t rows) {
   cx.launch(kernel(build, "media_layer_norm"), rows, 1, 1, {PtrArg(from), PtrArg(weight), PtrArg(bias), PtrArg(to)});
 }
@@ -82,17 +83,31 @@ const uint16_t* Walk::padded(const media_tower::Input& in) {
   return host_.data();
 }
 
-void Walk::keep(std::vector<media_tower::Tower::Stage>* stages, std::string name, const uint16_t* from, uint32_t rows,
-                uint32_t width, std::span<const Segment> runs) {
-  if (!stages) return;
-  stages->push_back({std::move(name), std::vector<uint16_t>(size_t(rows) * width)});
-  uint16_t* to = stages->back().rows.data();
+// The rows from `from` on, one run behind the other, to the places of `to` that `runs` name.
+template <class T>
+static void keep_rows(mqb::prefill::Context& cx, std::vector<T>& to, const void* from, uint32_t rows, uint32_t width,
+                      std::span<const Segment> runs) {
+  to.resize(size_t(rows) * width);
   const Segment whole{0, rows};
   if (runs.empty()) runs = {&whole, 1};
+  const T* at = static_cast<const T*>(from);
   for (const Segment& s : runs) {
-    cx.copy(to + size_t(s.first) * width, from, size_t(s.rows) * width * 2);
-    from += size_t(s.rows) * width;
+    cx.copy(to.data() + size_t(s.first) * width, at, size_t(s.rows) * width * sizeof(T));
+    at += size_t(s.rows) * width;
   }
+}
+
+void Walk::keep(std::vector<media_tower::Tower::Stage>* stages, std::string name, const uint16_t* from, uint32_t rows,
+                uint32_t width, std::span<const Segment> runs) {
+  if (stages) keep_rows(cx, stages->emplace_back(std::move(name)).rows, from, rows, width, runs);
+}
+
+void Walk::keep_x(std::vector<media_tower::Tower::Stage>* stages, std::string name, uint32_t rows, uint32_t width,
+                  std::span<const Segment> runs) {
+  if (!stages) return;
+  auto& s = stages->emplace_back(std::move(name));
+  if (fp32()) keep_rows(cx, s.wide, x(), rows, width, runs);
+  else keep_rows(cx, s.rows, x(), rows, width, runs);
 }
 
 }  // namespace mqb::media_tower::image

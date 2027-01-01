@@ -15,7 +15,7 @@
 #include "model/inkling2/taps.h"
 #include "model/settings.h"
 #include "model/inkling2/tensors.h"
-#include "mqb/loader/load.h"
+#include "mqb/loader/cards.h"
 #include "mqb/loader/once.h"
 #include "mqb/loader/snapshot.h"
 #include "mqb/fiber/tp_protocol.h"
@@ -25,8 +25,6 @@
 namespace model::inkling2 {
 namespace {
 constexpr std::array kPasses{mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8};
-// the experts of the layers in NVFP4, their first product (Share::rotate_experts)
-constexpr std::array kInt8Products{Int8Products{.products = kInt8Attention}, Int8Products{.products = kInt8Experts, .from_cards = 2}};
 constexpr std::array kKvForms{KvForm::Bf16, KvForm::Int8};
 constexpr Check kFits = fits(kInkling2, "src/model/inkling2/config.jsonc", kLimits);
 static_assert(kFits.ok, kFits.error);
@@ -45,22 +43,22 @@ class Family final : public ModelFamily {
                                  .vocab = D::vocab, .vocab_used = D::vocab_used, .trained_context = D::trained_max_len,
                                  .requests_a_card = kInkling2.requests_a_card, .drafters = kDrafters,
                                  .passes = kPasses, .limits = &kLimits,
-                                 .int8_products = kInt8Products, .kv_forms = kKvForms, .media = true};
+                                 .kv_forms = kKvForms, .media = true, .taps = {.layers = kTapVisits}};
     return info;
   }
 
   bool takes(const CheckpointFacts& checkpoint) const override { return checkpoint.model_type == kInkling2Type; }
 
-  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override {
+  CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const override {
     CrossingAsk out;
-    if (cards < 2) return out;
     // A step of more than kRows rows crosses on a landing of its own: the kernels' layout follows its rows.
     for (const uint32_t rows : {kRows, kStepRows}) {
       if (rows > shape_of(ask, cards).step_rows) continue;
       const mqb::fiber::tp::Layout l = sum_landing(rows);
       out.landings.push_back({.rows = rows, .turns = mqb::fiber::tp::kSlots,
                               .row_bytes = l.total_bytes() / (size_t(rows) * mqb::fiber::tp::kSlots),
-                              .counter_bytes = l.counter_bytes(), .own_bytes = size_t(rows) * D::hidden * kF32});
+                              .counter_bytes = l.counter_bytes(), .own_bytes = size_t(rows) * D::hidden * kF32,
+                              .words = true});
     }
     return out;
   }
@@ -73,9 +71,10 @@ class Family final : public ModelFamily {
     const Shape shape = shape_of(ask, cards);
     const size_t loaded = mqb::loader::once(files, [](const auto& files, bool drafter, uint32_t rank, uint32_t cards) {
       Weights w;
-      return table_of(w, description(*files), drafter, {rank, cards}, files).bytes(mqb::loader::Place::Card);
+      const Inkling2Desc d = description(*files);
+      return table_of(w, d, drafter, mqb::experts::residence(routed_of(d, false), rank, cards), {rank, cards}, files).bytes(mqb::loader::Place::Card);
     }, shape.own_drafter, rank, cards);
-    return sizes(d, loaded, shape, {rank, cards}).memory();
+    return sizes(d, loaded, shape, {rank, cards}).all;
   }
 
   std::unique_ptr<mqb::media_tower::Units> media(const mqb::media_tower::Ask& ask) const override { return media_units(ask, *kInkling2.media.image); }
@@ -104,19 +103,10 @@ class Family final : public ModelFamily {
     for (const CardSeat& seat : seats) check_ask(*this, ask, seat.rank, seat.cards);
     const auto files = mqb::loader::Checkpoint::open(checkpoint.dir);
     const D d = description(*files);
-    std::vector<std::unique_ptr<Card>> made;
-    std::vector<mqb::loader::Table*> tables;
-    for (size_t i = 0; i < seats.size(); ++i) {
-      made.push_back(std::make_unique<Card>(*ctx[i], d, files, ask, seats[i]));
-      tables.push_back(&made.back()->share().to_load());
-    }
-    mqb::loader::load(tables, ctx, {.name = std::string(info().name), .cache = std::string(ask.weights_cache)});
-    std::vector<std::unique_ptr<FamilyCard>> out;
-    for (std::unique_ptr<Card>& card : made) {
-      card->loaded();
-      out.push_back(std::move(card));
-    }
-    return out;
+    auto made = mqb::loader::load_cards(ctx, {.name = std::string(info().name), .cache = std::string(ask.weights_cache)},
+                                        [&](uint32_t r) { return std::make_unique<Card>(*ctx[r], d, files, ask, seats[r]); });
+    for (const auto& card : made) card->loaded();
+    return mqb::loader::as_cards<FamilyCard>(std::move(made));
   }
 };
 

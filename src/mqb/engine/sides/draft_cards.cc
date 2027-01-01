@@ -21,6 +21,13 @@ void DraftCards::run(const speculation::Submission& s) { c_.call(s.requests, lis
 
 void DraftCards::hold(const speculation::Submission& s) { c_.hold(s.requests, lists_of(s), found_of(s)); }
 
+void DraftCards::drafted(speculation::Request request, uint32_t pos, std::span<const uint32_t> ids) {
+  std::vector<uint32_t> next{c_.pending(request)};
+  next.append_range(ids);
+  const model::FamilyCard::NextIds behind{.request = request, .pos = pos, .first = 1, .ids = next};
+  c_.card(0).comes({&behind, 1});
+}
+
 void DraftCards::retap() {
   c_.idle();
   for (uint32_t r = 0; r < c_.cards(); ++r) c_.card(r).retap();

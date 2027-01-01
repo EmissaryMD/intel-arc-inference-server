@@ -85,15 +85,15 @@ struct XMXCaesar::State {
       }
     return forms;
   }
-  const Order& known(Forms forms, uint32_t places) {
-    std::vector<uint32_t> key{places};
+  const Order& known(Forms forms, uint32_t places, bool together) {
+    std::vector<uint32_t> key{places, together};
     for (std::vector<std::vector<Unit>>& chunks : forms)
       for (std::vector<Unit>& units : chunks) {
         std::ranges::transform(units, units.begin(), rounded);
         key.push_back(lists.try_emplace(units, uint32_t(lists.size())).first->second);
       }
     const auto [at, fresh] = orders.try_emplace(std::move(key));
-    if (fresh) at->second = order(forms, cut.lanes, copy.cards(), places);
+    if (fresh) at->second = order(forms, cut.lanes, copy.cards(), places, together);
     return at->second;
   }
   // Units that a card computes alone take longer the deeper the chunk stands, and their order takes a search: it is looked for
@@ -103,16 +103,17 @@ struct XMXCaesar::State {
     uint32_t places = 0;   // of the card with the fewest of those that copy experts ahead
     for (uint32_t r = 0; r < copy.cards(); ++r)
       if (const uint32_t n = copy.units(r).copies_ahead(plan, walk); n != 0) places = places ? std::min(places, n) : n;
+    const bool together = chunks.front().together != 0;
     Forms forms = forms_of(chunks);
     bool one = false;
     for (const std::vector<Unit>& units : forms[0])
       one = one || std::ranges::any_of(units, [](const Unit& u) { return u.alone != Unit::kEvery; });
     Order o;
-    if (one) {
+    if (one && !together) {
       Typical near = typical(chunks, room.rows, split);
-      o = order_like(forms, cut.lanes, copy.cards(), places, known(forms_of(near.chunks), places));
+      o = order_like(forms, cut.lanes, copy.cards(), places, known(forms_of(near.chunks), places, false));
     } else {
-      o = known(std::move(forms), places);
+      o = known(std::move(forms), places, together);
     }
     for (Chunk& ch : chunks) ch.cuts = o.cuts;
     return o;
@@ -252,6 +253,9 @@ Read XMXCaesar::read(const Call& call) {
       for (const uint32_t request : std::exchange(in_place, {})) c.stored_wait(request);
       lists.prepare(Fiber::Exchange::events(x.shape(), wk.chunks), c.timeout_ns());
       s.pending = true;
+      // by chunk and unit, how many chunks' rows it takes
+      std::vector<std::vector<uint32_t>> takes(s.taken[w].takes.empty() ? 0 : wk.chunks);
+      for (size_t i = 0; i < s.taken[w].takes.size(); ++i) takes[s.taken[w].steps[i]].push_back(s.taken[w].takes[i]);
       std::function<void(uint32_t, uint32_t, At&)> tail;
       if (c.units(0).tails(p, w)) tail = [&](uint32_t card, uint32_t h, At& a) { c.units(card).tail(chunks[h], a); };
       const uint32_t ran = x.walk(
@@ -263,6 +267,7 @@ Read XMXCaesar::read(const Call& call) {
               if (s.inputs && card == 0)
                 s.inputs->chunk(s.plan.chunks[wk.chunk0 + h], wk.chunk0 + h, [&](uint32_t request) { return c.media(request); });
             }
+            if (!takes.empty() && takes[h][unit] != 1) c.units(card).together({chunks + h, takes[h][unit]});
             const bool more = c.units(card).unit(chunks[h], unit, a);
             if (!more && !tail) behind_units(card, chunks[h]);   // before the chunk's end: its saves read what they leave
             return more;
@@ -326,6 +331,7 @@ Read XMXCaesar::read(const Call& call) {
     for (uint32_t r = 0; r < cards; ++r) c.units(r).end(p, out.rows);
     if (!lists.ended()) c.fail("the prompt pass's last lists did not finish within the call's bound");
     s.pending = false;
+    c.crossed("the prompt pass");
   } catch (...) {   // the rows are written and no request stands at them
     s.let_go();
     lose();
@@ -350,6 +356,7 @@ uint32_t XMXCaesar::head(uint32_t request) {
     for (uint32_t r = 0; r < s.copy.cards(); ++r) s.copy.units(r).head(request);
     if (!s.copy.lists().ended()) s.copy.fail("a prompt's head did not finish within the call's bound");
     s.pending = false;
+    s.copy.crossed("a prompt's head");
     return s.copy.joined_head(request);
   } catch (...) {   // its prompt is read and its first id never comes: it is read again
     s.let_go();

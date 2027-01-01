@@ -6,6 +6,7 @@
 #include "mqb/blocks/gpu_state.h"
 #include "mqb/blocks/list_rows.h"
 #include "mqb/mnemosyne/kv_form.h"
+#include "mqb/mnemosyne/pool_rows.h"
 
 // The byte size of every allocation of Qwen3.8 that the model and a max_len decide, as
 // device-free arithmetic. There is ONE
@@ -28,50 +29,21 @@ enum class EngineSnap : uint32_t {
 };
 using EngSnap = gs::Snapshot<EngineSnap>;
 using mqb::mnemosyne::KvCache;
+using mqb::mnemosyne::PoolRows;
+using mqb::mnemosyne::RowOf;
 using mqb::mnemosyne::default_kv_cache;
 
-// One FA layer's cache, either form: the K and V rows, and at int8 their scales (null at
-// bf16). Pointers only - device-free.
-struct KvLayer {
-  void* k = nullptr;
-  void* v = nullptr;
-  void* ks = nullptr;   // int8: fp16 bits [max_len][kv-heads]
-  void* vs = nullptr;
-  bool int8() const { return ks != nullptr; }
-};
-
-// The layout of ONE K (or V) allocation of `layers` FA layers - the main cache
-// (PersistentBuffers::kv_k, fa_layers) or the MTP head's (MtpBuffers::kv_k, 1):
+// What a position leaves in `layers` FA layers of `desc`: K and V, bf16 or int8 rows with a fp16 scale a kv head. `head`: the
+// drafting head's one layer, which lies whole on every card and needs the id behind its position.
+mqb::mnemosyne::PoolLayers kv_layers(const model::ModelDesc& desc, uint32_t layers, KvCache kv, bool head = false);
+// Their rows on `max_len` positions, group after group one allocation of K and one of V:
 //
 //   rows    [layers][max_len][kv_heads][256]   bf16 (2 B) or int8 (1 B)
 //   scales  [layers][max_len][kv_heads]        fp16, int8 only, after EVERY layer's rows
 //
-// At bf16 the scale region is empty. At int8 a position of one layer is
-// kv_heads x (256 + 2) B: 1032 B on the dense hybrid against 2048.
-struct KvLayout {
-  KvCache form = KvCache::Bf16;
-  uint32_t max_len = 0, kv_heads = 0, head_dim = 0, layers = 0;
-
-  size_t row_bytes() const {   // one position of one layer's K (or V) rows
-    return size_t(kv_heads) * head_dim * (form == KvCache::Int8 ? 1 : 2);
-  }
-  size_t scale_row_bytes() const { return form == KvCache::Int8 ? size_t(kv_heads) * 2 : 0; }
-  size_t pos_bytes() const { return row_bytes() + scale_row_bytes(); }
-  size_t layer_rows() const { return size_t(max_len) * row_bytes(); }
-  size_t layer_scales() const { return size_t(max_len) * scale_row_bytes(); }
-  size_t rows_offset(uint32_t layer) const { return size_t(layer) * layer_rows(); }
-  size_t scales_offset(uint32_t layer) const {
-    return size_t(layers) * layer_rows() + size_t(layer) * layer_scales();
-  }
-  size_t bytes() const { return size_t(layers) * (layer_rows() + layer_scales()); }
-  // Layer `layer`'s pointers inside the K and V allocations at `k_base` / `v_base`.
-  KvLayer layer(void* k_base, void* v_base, uint32_t layer) const;
-  // a layer's pointers moved to position `base` - the rows by base rows, the scales by base scale rows - so
-  // a kernel that indexes positions from the pointers it is given reads and writes [base, base + n) (a sequence
-  // slot's KV range). base 0 is `l` itself.
-  KvLayer at_base(KvLayer l, uint32_t base) const;
-};
-KvLayout kv_layout(uint32_t max_len, const model::ModelDesc& desc, uint32_t layers, KvCache kv);
+// At int8 a position of one layer is kv_heads x (256 + 2) B: 1032 B on the dense hybrid against 2048. A chat's image holds K's
+// rows of every group, their scales, then V's the same way.
+mqb::mnemosyne::PoolRows kv_rows(uint32_t max_len, std::vector<mqb::mnemosyne::PoolLayers> groups);
 
 // --- PersistentBuffers ---------------------------------------------------------------
 
@@ -90,7 +62,7 @@ static_assert(gs::sizes_problem<PersistentSizes, EngineSnap>().empty(), gs::size
 
 struct PersistentDims {
   static constexpr uint32_t kConvRing = 32;   // ring depth >= M + 3 (the 16-row verify)
-  // kv_k / kv_v are kv_layout(max_len, desc, fa_layers, kv).bytes() each.
+  // kv_k / kv_v are kv_rows(max_len, {kv_layers(desc, fa_layers, kv)}).bytes(0) each.
   static PersistentSizes sizes(uint32_t max_len, const model::ModelDesc& desc,
                                KvCache kv = default_kv_cache());
 };
@@ -118,7 +90,7 @@ static_assert(gs::sizes_problem<DecodeScratchSizes, EngineSnap>().empty(),
 
 // kWideM: the one-card wide verify list's rows, the row dimension the decode scratch and one sequence's hh rows are
 // sized for; every other list (rows, TP, taps, drafts) stays at kM. kDeepM: the one-card deep verify lists' (32 and 64
-// rows): what one sequence's hh rows are sized for, and the decode scratch where those lists are built (Lists::scratch_rows).
+// rows): what one sequence's hh rows are sized for, and the decode scratch where those lists are built (lists.h, scratch_rows).
 // kWideRowsM: the row lists across sequences (16 and 32 rows beside 2..8) with a proposer: the scratch of such an
 // engine, its row tables, the rows' hh and tap rows.
 struct DecodeScratchDims : mqb::blocks::ListRows {

@@ -62,7 +62,8 @@ class Tower {
   // rows of each point a test compares (the launches then copy them out too).
   struct Stage {
     std::string name;
-    std::vector<uint16_t> rows;
+    std::vector<uint16_t> rows{};
+    std::vector<float> wide{};   // in place of them, a tower's running sum where it is fp32
   };
   virtual void record(std::span<const Input* const> inputs, std::span<uint16_t* const> out, l0::CmdList& list,
                       std::vector<Stage>* stages = nullptr) = 0;

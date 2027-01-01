@@ -5,6 +5,7 @@
 #include "kernels/experts/kernels.h"
 #include "kernels/shapes.h"
 #include "mqb/blocks/expert_layer.h"
+#include "mqb/experts/facts.h"
 
 namespace model::qwen4 {
 
@@ -12,7 +13,14 @@ class Int4Experts : public mqb::blocks::ExpertFormat {
  public:
   explicit constexpr Int4Experts(const kernels::ShapeSet& sh) : sh_(sh) {}
   Bytes bytes(const mqb::blocks::ExpertWidths& w) const override;
+  mqb::blocks::ExpertRows::Order order(uint32_t rows, bool several, const mqb::blocks::ExpertWeights& w) const override;
   mqb::blocks::Binding bind(mqb::blocks::ExpertPart part, const mqb::blocks::ExpertStep& s) const override;
+  mqb::fiber::tp::Wait wait() const override { return mqb::fiber::tp::Wait::Pair; }
+  mqb::blocks::Binding route(const mqb::blocks::ExpertWidths& w, uint32_t rows) const override;
+  static mqb::blocks::ExpertShape shape_of(const mqb::blocks::ExpertWidths& w);
+  mqb::blocks::ExpertShape shape(const mqb::blocks::ExpertWidths& w) const override { return shape_of(w); }
+  mqb::blocks::ExpertSort sort(const mqb::blocks::ExpertWidths& w) const override;
+  bool int8_rows(const mqb::blocks::ExpertWeights&) const override { return true; }
   void rows(const mqb::blocks::ExpertChunk& c, mqb::blocks::Recorder& to) const override;
   bool products(const mqb::blocks::ExpertChunk& c, mqb::blocks::Recorder& to) const override;
   const mqb::experts::cpu::Expert* on_cpu(const mqb::blocks::ExpertWidths& w) const override;
@@ -63,7 +71,7 @@ const mqb::blocks::ExpertFormat& expert_format(const Qwen4ExpDesc& d, uint32_t l
 // The first product of an int4 or int8 layer's chunk reads its routed rows gathered (ExpertChunk::gathered), not in place.
 bool first_gathers(const mqb::blocks::ExpertChunk& c);
 const mqb::blocks::ExpertFormat& bf16_expert();
-// `card`: the descriptor of what the card holds; `split`: that is its part of every expert.
-mqb::blocks::ExpertWidths expert_widths(const Qwen4ExpDesc& card, bool split);
+// What a model says of its experts on `cards` cards; of a dense one: that it has none.
+mqb::experts::Facts routed_of(const Qwen4ExpDesc& one, uint32_t cards);
 
 }  // namespace model::qwen4

@@ -1,6 +1,6 @@
 #pragma once
 // Made-up models (tests/server/mock.h), a place each, as a copy that server::Server and mqb::scheduler::MQBScheduler serve: the
-// rounds are Berghain's own over fake cards, a fake drafter and a fake prompt pass. Every call comes from the
+// rounds are MQBAndermatt's own over fake cards, a fake drafter and a fake prompt pass. Every call comes from the
 // scheduler's thread.
 #include <algorithm>
 #include <atomic>
@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "mock.h"
-#include "mqb/berghain/round.h"
+#include "mqb/andermatt/round.h"
 #include "mqb/prefill/prefill_chunks.h"
 #include "mqb/serve/served_copy.h"
 #include "never_full_pool.h"
@@ -45,7 +45,7 @@ class MockCopy final : public mqb::serve::ServedCopy {
     make();
   }
 
-  mqb::berghain::Round& rounds() override { return *round_; }
+  mqb::andermatt::Round& rounds() override { return *round_; }
   uint32_t max_len() override {
     uint32_t n = 0;
     for (MockModel* m : models_) n = std::max(n, m->max_len());
@@ -150,43 +150,43 @@ class MockCopy final : public mqb::serve::ServedCopy {
   uint64_t waited_ = 0;           // so many of them save_wait() has ended
   std::mutex mu_;
   std::vector<Expected> expected_;
-  static mqb::berghain::Timed timed(uint32_t rows, double ms) { return {.rows = rows, .ms = ms}; }
+  static mqb::andermatt::Timed timed(uint32_t rows, double ms) { return {.rows = rows, .ms = ms}; }
   MockModel& on(uint32_t s) { return *models_.at(s); }
   void row_of(uint32_t s, uint32_t after, uint32_t id, std::span<float> logits) {
     std::ranges::fill(logits, 0.f);
     on(s).offer(after, id, logits);
   }
 
-  struct Cards final : mqb::berghain::Cards {
+  struct Cards final : mqb::andermatt::Cards {
     explicit Cards(MockCopy& copy) : c(copy) {
       const uint32_t n = c.slots();
       f.requests = n;
       f.vocab = kVocab;
-      mqb::berghain::ListFacts one, all;
+      mqb::andermatt::ListFacts one, all;
       one.rows = one.most = 1;
       one.ms = {timed(one.rows, 1.0)};
       all.rows = kRows * n, all.most = n, all.run = kRows;
       all.ms = {timed(all.rows, 1.1)};
       f.lists = {one, all};
     }
-    const mqb::berghain::CardFacts& facts() const override { return f; }
-    uint32_t pos(mqb::berghain::Request r) const override { return c.on(r).pos(); }
-    uint32_t pending(mqb::berghain::Request r) const override { return c.pending_[r]; }
-    uint32_t room(mqb::berghain::Request r) const override {
+    const mqb::andermatt::CardFacts& facts() const override { return f; }
+    uint32_t pos(mqb::andermatt::Request r) const override { return c.on(r).pos(); }
+    uint32_t pending(mqb::andermatt::Request r) const override { return c.pending_[r]; }
+    uint32_t room(mqb::andermatt::Request r) const override {
       const uint32_t at = c.on(r).pos(), held = c.pool_.held(r) * c.block(), most = c.on(r).max_len();
       return std::min(most, held > at ? held : at + 1) - std::min(most, at);
     }
-    bool in_order(mqb::berghain::Request) const override { return true; }
-    std::span<const uint32_t> verify(uint32_t, std::span<const mqb::berghain::Run> runs,
-                                     std::span<const mqb::berghain::Request>) override {
+    bool in_order(mqb::andermatt::Request) const override { return true; }
+    std::span<const uint32_t> verify(uint32_t, std::span<const mqb::andermatt::Run> runs,
+                                     std::span<const mqb::andermatt::Request>) override {
       c.most_rows = std::max(c.most_rows, runs.size());
       wrote.clear();
       row_request.clear();
       read.clear();
       filled = UINT32_MAX;
       run.clear();
-      for (const mqb::berghain::Run& r : runs) c.on(r.request).step_begins();
-      for (const mqb::berghain::Run& r : runs) {
+      for (const mqb::andermatt::Run& r : runs) c.on(r.request).step_begins();
+      for (const mqb::andermatt::Run& r : runs) {
         const std::vector<uint32_t> next = c.on(r.request).after(r.ids);
         wrote.insert(wrote.end(), next.begin(), next.end());
         row_request.insert(row_request.end(), next.size(), r.request);
@@ -196,7 +196,7 @@ class MockCopy final : public mqb::serve::ServedCopy {
       return wrote;
     }
     // Its kBest best ids; a sampler they do not decide reads the whole row.
-    mqb::berghain::Row row(uint32_t index) override {
+    mqb::andermatt::Row row(uint32_t index) override {
       const std::vector<float>& all = whole(index);
       const auto above = [&](uint32_t a, uint32_t b) { return all[a] > all[b] || (all[a] == all[b] && a < b); };
       best.resize(kVocab);
@@ -215,43 +215,43 @@ class MockCopy final : public mqb::serve::ServedCopy {
       }
       return logits_;
     }
-    void commit(std::span<const mqb::berghain::Keep> keeps) override {
-      for (const mqb::berghain::Keep& k : keeps) {
-        const auto r = std::ranges::find(run, k.request, &std::pair<mqb::berghain::Request, std::vector<uint32_t>>::first);
+    void commit(std::span<const mqb::andermatt::Keep> keeps) override {
+      for (const mqb::andermatt::Keep& k : keeps) {
+        const auto r = std::ranges::find(run, k.request, &std::pair<mqb::andermatt::Request, std::vector<uint32_t>>::first);
         c.on(k.request).eat(std::span<const uint32_t>(r->second).first(k.rows + 1));
         c.pending_[k.request] = k.next;
         c.on(k.request).step_ends(k.rows + 1);
       }
     }
-    uint32_t head(mqb::berghain::Request r) override { return c.pending_[r]; }
-    void read_head(mqb::berghain::Request r, std::span<float> logits) override {
+    uint32_t head(mqb::andermatt::Request r) override { return c.pending_[r]; }
+    void read_head(mqb::andermatt::Request r, std::span<float> logits) override {
       c.on(r).sampled();
       c.row_of(r, 0, c.on(r).next(), logits);
     }
-    void set_pending(mqb::berghain::Request r, uint32_t id) override { c.pending_[r] = id; }
-    bool lost(mqb::berghain::Request r) const override { return c.on(r).state_lost(); }
+    void set_pending(mqb::andermatt::Request r, uint32_t id) override { c.pending_[r] = id; }
+    bool lost(mqb::andermatt::Request r) const override { return c.on(r).state_lost(); }
 
     MockCopy& c;
-    mqb::berghain::CardFacts f;
+    mqb::andermatt::CardFacts f;
     std::vector<uint32_t> wrote, read, row_request;   // a row's next id, the id it reads, its request
     std::vector<uint32_t> best;
     std::vector<float> best_logits, logits_;
     uint32_t filled = UINT32_MAX;                     // the row logits_ holds
-    std::vector<std::pair<mqb::berghain::Request, std::vector<uint32_t>>> run;
+    std::vector<std::pair<mqb::andermatt::Request, std::vector<uint32_t>>> run;
   };
 
-  struct Prompts final : mqb::berghain::Prompts {
+  struct Prompts final : mqb::andermatt::Prompts {
     explicit Prompts(MockCopy& copy) : c(copy) {
       f.call_ms = {timed(1, 1.0), timed(2048, 2.0)};
       f.most_rows = 2048;
       f.least_rows = 1;
       f.requests = c.slots();
     }
-    const mqb::berghain::PromptFacts& facts() const override { return f; }
-    std::span<const uint32_t> read(std::span<const mqb::berghain::PromptRun> runs, const std::function<bool()>& stop) override {
+    const mqb::andermatt::PromptFacts& facts() const override { return f; }
+    std::span<const uint32_t> read(std::span<const mqb::andermatt::PromptRun> runs, const std::function<bool()>& stop) override {
       rows.clear();
       bool stopped = false;
-      for (const mqb::berghain::PromptRun& r : runs) {
+      for (const mqb::andermatt::PromptRun& r : runs) {
         MockModel& m = c.on(r.request);
         uint32_t done = 0;
         const uint32_t from = m.pos(), end = from + uint32_t(r.ids.size());
@@ -274,12 +274,12 @@ class MockCopy final : public mqb::serve::ServedCopy {
       return rows;
     }
     MockCopy& c;
-    mqb::berghain::PromptFacts f;
+    mqb::andermatt::PromptFacts f;
     std::vector<uint32_t> rows;
   };
 
   // Drafts the model's own next ids, as many of them right as the model's `bursts` says.
-  struct Drafters final : mqb::berghain::Drafters {
+  struct Drafters final : mqb::andermatt::Drafters {
     explicit Drafters(MockCopy& copy) : c(copy) {
       ids.resize(c.slots());
       odds.assign(kRows, 0.9);
@@ -288,21 +288,21 @@ class MockCopy final : public mqb::serve::ServedCopy {
     void load(uint32_t most) {
       f.clear();
       if (most == 0) return;
-      mqb::berghain::SourceFacts s{.name = "mock"};
+      mqb::andermatt::SourceFacts s{.name = "mock"};
       s.most = std::min(most, kRows - 1);
       s.whole_block = s.samples = true;
       for (uint32_t n = 1; n <= c.slots(); ++n) s.pass_ms.push_back(timed(n * kRows, 0.1));
       f.push_back(std::move(s));
     }
-    std::span<const mqb::berghain::SourceFacts> sources() const override { return f; }
-    std::span<const double> expect(uint32_t s, mqb::berghain::Request) override { return std::span(odds).first(f[s].most); }
-    std::span<const mqb::berghain::PassRows> passes(uint32_t, std::span<const mqb::berghain::DraftAsk> asks) override {
+    std::span<const mqb::andermatt::SourceFacts> sources() const override { return f; }
+    std::span<const double> expect(uint32_t s, mqb::andermatt::Request) override { return std::span(odds).first(f[s].most); }
+    std::span<const mqb::andermatt::PassRows> passes(uint32_t, std::span<const mqb::andermatt::DraftAsk> asks) override {
       pass.rows = uint32_t(asks.size()) * kRows;
       pass.requests = uint32_t(asks.size());
       return {&pass, 1};
     }
-    void draft(uint32_t, std::span<const mqb::berghain::DraftAsk> asks) override {
-      for (const mqb::berghain::DraftAsk& a : asks) {
+    void draft(uint32_t, std::span<const mqb::andermatt::DraftAsk> asks) override {
+      for (const mqb::andermatt::DraftAsk& a : asks) {
         MockModel& m = c.on(a.request);
         const uint32_t right = m.bursts[m.drafts++ % m.bursts.size()] - 1;
         m.widest = std::max(m.widest, a.depth);
@@ -311,27 +311,27 @@ class MockCopy final : public mqb::serve::ServedCopy {
         ids[a.request].assign(run.begin() + 1, run.end());
       }
     }
-    bool draft_behind(uint32_t, std::span<const mqb::berghain::DraftAsk>) override { return false; }
-    void go(std::span<const mqb::berghain::DraftAsk>) override {}
+    bool draft_behind(uint32_t, std::span<const mqb::andermatt::DraftAsk>) override { return false; }
+    void go(std::span<const mqb::andermatt::DraftAsk>) override {}
     void drop() override {}
-    mqb::draft_tree::DraftTree offer(uint32_t, mqb::berghain::Request r, uint32_t) override {
+    mqb::draft_tree::DraftTree offer(uint32_t, mqb::andermatt::Request r, uint32_t) override {
       return mqb::draft_tree::chain(ids[r], std::span<const double>(odds).first(ids[r].size()));
     }
-    void checked(uint32_t, mqb::berghain::Request, std::span<const uint8_t>, std::span<const uint8_t>) override {}
+    void checked(uint32_t, mqb::andermatt::Request, std::span<const uint8_t>, std::span<const uint8_t>) override {}
     MockCopy& c;
-    std::vector<mqb::berghain::SourceFacts> f;
+    std::vector<mqb::andermatt::SourceFacts> f;
     std::vector<std::vector<uint32_t>> ids;
     std::vector<double> odds;
-    mqb::berghain::PassRows pass;
+    mqb::andermatt::PassRows pass;
   };
 
-  struct Clock final : mqb::berghain::Clock {
+  struct Clock final : mqb::andermatt::Clock {
     double ms() override { return t += 1.0; }
     double t = 0;
   };
   void make() {
-    round_ = std::make_unique<mqb::berghain::Round>(cards_, drafters_, prompts_, clock_,
-                                                    mqb::berghain::Round::Rules{.copies = copies_, .plain_share = 0.65});
+    round_ = std::make_unique<mqb::andermatt::Round>(cards_, drafters_, prompts_, clock_,
+                                                    mqb::andermatt::Round::Rules{.copies = copies_, .plain_share = 0.65});
   }
 
   std::vector<MockModel*> models_;
@@ -344,7 +344,7 @@ class MockCopy final : public mqb::serve::ServedCopy {
   Prompts prompts_;
   Drafters drafters_;
   Clock clock_;
-  std::unique_ptr<mqb::berghain::Round> round_;
+  std::unique_ptr<mqb::andermatt::Round> round_;
 };
 
 // One copy of a place a model, or a copy a list: what a test hands the server. EngineSlots{{&a, &b}}: one copy that runs

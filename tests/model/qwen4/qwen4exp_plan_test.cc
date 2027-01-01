@@ -2,7 +2,8 @@
 // with it (model/qwen4/plan.h). Host only: descriptors in place of checkpoints, so every start here is planned without one.
 //   1. the persistent sizes, the K/V pool of 1 to 16 requests, the decode's and the prompt pass's scratch, the rows and
 //      the reach a list is recorded for;
-//   2. the expert tier: what fills it, the placements a test asks for, a plan by bytes with it, its refusal;
+//   2. the expert tier: what fills it, the placements a test asks for, a plan by bytes with it, its refusal; every step list
+//      of one request can hand int4 experts to the CPU, the planned ones too;
 //   3. a tensor-parallel card's half of a layer; the crossings' landings by rows and requests; the partial sums as int8;
 //   4. a split chunk: a||b's rows inside the peer's, the selected rows once each, an int3 layer's block in two parts;
 //   5. the prompt pass's widths a set of binaries takes;
@@ -26,6 +27,7 @@
 #include "check.h"
 #include "common/json.h"
 #include "fp32_operands_env.h"
+#include "kernel_manifest.h"
 #include "kernels/cards/kernels.h"
 #include "kernels/embedding/kernels.h"
 #include "kernels/linear/kernels.h"
@@ -33,6 +35,7 @@
 #include "kernels/shapes.h"
 #include "kernels/sparse_attention/kernels.h"
 #include "model/qwen4/card.h"
+#include "model/qwen4/expert_forms.h"
 #include "model/qwen4/layout.h"
 #include "model/qwen4/plan.h"
 #include "model/qwen4/qwen4exp.h"
@@ -40,6 +43,7 @@
 #include "model/qwen_vision/tower.h"
 #include "model/settings.h"
 #include "mqb/blocks/control.h"
+#include "mqb/experts/start.h"
 #include "mqb/fiber/tp_protocol.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/prefill/gemm_l0.h"
@@ -51,6 +55,7 @@ namespace q4 = model::qwen4;
 using model::Q4Placement;
 using model::Qwen4ExpDesc;
 using Bytes = std::array<size_t, model::kQ4TpCards>;
+using Memory = model::FamilyCard::Memory;
 
 constexpr size_t kCard = 32530000000ull;   // an Arc Pro B70's memory as its driver names it
 constexpr size_t kLeft = kCard - size_t(mqb::serve::kDefaultReserveGb * 1e9);   // ... less what a start leaves free
@@ -281,55 +286,85 @@ q4::Model model_of(Qwen4ExpDesc d, const Ask& a, uint32_t max_len) {
   m.head = !a.drafter, m.taps = a.drafter, m.trees = a.drafter && !d.dense();
   if (m.taps) m.tap_layers = {5, 15, 25, 35, 39}, m.tap_window = 2048;
   const auto yes = [](const auto&) { return true; };
-  m.lists = q4::lists_of(d, {.cards = a.cards, .requests = a.requests, .head = m.head, .draft_most = a.drafter ? 7u : 3u,
-                             .trees = m.trees, .best = yes, .built = yes});
+  using mqb::andermatt::Drafter;
+  m.lists = q4::lists_of(d, {.cards = a.cards, .requests = a.requests, .drafter = a.drafter ? Drafter::Block : Drafter::Head,
+                             .draft_most = a.drafter ? 7u : 3u, .trees = m.trees, .built = yes}, yes);
   d.draft_trees = m.trees;
   m.desc = d;
   return m;
 }
-Bytes with_tier(const q4::Model& m, std::vector<q4::DevicePlan>& p, const q4::Settled& s) {
-  Bytes host{};
+// What a card's share takes with its tier: the experts that lie on no card out of its weights, the read ahead's memory beside.
+void with_tier(const q4::Model& m, std::vector<Memory>& p, const q4::Settled& s) {
+  const mqb::experts::Facts of = q4::routed_of(m.desc, m.cards);
   for (uint32_t r = 0; r < s.tier.size(); ++r) {
-    std::vector<q4::DevicePlan> one{p[r]};
-    q4::apply_tier(one, m.cards > 1 ? model::q4_tp_card(m.desc, r) : m.desc, s.tier[r]);
-    p[r] = one[0];
-    host[r] = p[r].host_experts;
+    p[r].weights -= mqb::experts::host_bytes(of, r, m.cards, s.tier[r]);
+    p[r].scratch += mqb::experts::ahead_bytes(s.tier[r], mqb::experts::largest(of, r, m.cards));
   }
-  return host;
+}
+// What the shares leave the experts on `bytes` a card.
+mqb::experts::Budget budget(const q4::Model& m, const std::vector<Memory>& plan, const Bytes& bytes) {
+  std::vector<size_t> plans;
+  for (const Memory& p : plan) plans.push_back(p.on_card());
+  const mqb::experts::Facts of = q4::routed_of(m.desc, m.cards);
+  const Qwen4ExpDesc c = m.part(0);
+  return mqb::experts::budget(of, m.cards, bytes, plans, q4::q4_device_weight_bytes(c, Q4Placement::one(c), 0, true, false) +
+                                                             q4::q4_expert_weights(m.desc, 0, m.cards) - mqb::experts::held_bytes(of, 0, m.cards));
 }
 
 // --- 2. the expert tier ---------------------------------------------------------------------------------------------
+
+// The rows a step of one request has, on one card and two: whatever order the form takes them in, the build has the launches
+// that leave experts to the CPU, so that a hand-off depends on nothing but whether the layer has experts in host memory.
+void hands_off(const Qwen4ExpDesc& ours) {
+  using mqb::blocks::ExpertPart, mqb::blocks::ExpertRows;
+  for (const uint32_t cards : {1u, 2u}) {
+    const mqb::experts::Facts of = q4::routed_of(ours, cards);
+    mqb::blocks::ExpertStep s;
+    s.widths = mqb::experts::widths(of, 0, cards);
+    s.weights.format = &of.form(0);
+    CHECK(of.form(0).on_cpu(s.widths) != nullptr);
+    for (const uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+      s.rows = {.rows = rows, .order = of.form(0).order(rows, false, s.weights), .table = true, .cpu = true};
+      const bool planned = s.rows.order == ExpertRows::Order::Planned;
+      CHECK_EQ(planned, rows > q4::kVerifyRows);
+      for (const ExpertPart part : {ExpertPart::Route, ExpertPart::Plan, ExpertPart::Up, ExpertPart::Down}) {
+        if (part == ExpertPart::Plan && !planned) continue;
+        const std::string name(of.form(0).bind(part, s).binary);
+        if (!kernel_declared(name)) std::fprintf(stderr, "%u cards, %u rows: %s\n", cards, rows, name.c_str());
+        CHECK(kernel_declared(name) && name.ends_with(part == ExpertPart::Route ? "_HO" : "_CPU"));
+      }
+    }
+  }
+}
 
 void tiers(const Qwen4ExpDesc& ours) {
   const size_t eb = q4::q4_expert_bytes(ours, 0);
   CHECK_EQ(eb, size_t(1740800) + 870400);
   const q4::Model m = model_of(ours, {}, 32768);
-  std::vector<q4::DevicePlan> plan = q4::shares(m, q4::kPfC);
+  const std::vector<Memory> plan = q4::shares(m, q4::kPfC);
   const Bytes card{kLeft, kLeft};
-  throws_naming(std::to_string(kLeft) + " B", [&] { q4::require_fits(plan, card); });   // every expert on one card
-  const mqb::experts::Budget b = q4::expert_budget(ours, m.placement, plan, card);
+  CHECK(plan[0].on_card() > kLeft);   // every expert on one card
+  const mqb::experts::Facts experts = q4::routed_of(ours, 1);
+  const mqb::experts::Budget b = budget(m, plan, card);
   // the budget is the plan less its routed experts, the read ahead's memory out of what is left
   const size_t routed = size_t(ours.layers) * ours.experts * eb;
   const mqb::experts::Budget::Card& x = b.cards.at(0);
   CHECK(b.cards.size() == 1 && b.layers() == ours.layers && b.experts == ours.experts);
   CHECK(x.room.each == ours.layers * eb && x.room.whole == 0 && x.room.largest == eb);
-  CHECK_EQ(x.other + routed, plan[0].total());
+  CHECK_EQ(x.other + routed, plan[0].on_card());
   CHECK_EQ(x.room.bytes, kLeft - x.other - x.ahead);
-  size_t reads = 0;
-  for (uint32_t l = 0; l < ours.layers; ++l) reads += q4::q4_layer_read_per_token(ours, l);
-  CHECK_EQ(b.read_routed, size_t(48) * 10 * eb);
-  CHECK_EQ(b.read_other + b.read_routed, reads + q4::q4_final_mixer_bytes(ours) + q4::q4_lm_head_bytes(ours, true));
+  size_t others = q4::q4_final_mixer_bytes(ours) + q4::q4_lm_head_bytes(ours, true);
+  for (uint32_t l = 0; l < ours.layers; ++l) others += q4::q4_layer_bytes(ours, l).total() - q4::q4_layer_bytes(ours, l).experts();
+  CHECK_EQ(b.cards[0].read_routed, size_t(48) * 10 * eb);
+  CHECK_EQ(b.cards[0].read_other, others);
 
   // the plan with the fill holds what the budget left
   const mqb::experts::Tier t = mqb::experts::fill(b, 0, nullptr);
-  const size_t all = plan[0].weights;
-  q4::apply_tier(plan, ours, t);
-  q4::require_fits(plan, card);
-  CHECK(!t.all() && plan[0].host_experts == q4::host_bytes(t, ours) && all - plan[0].weights == plan[0].host_experts);
-  CHECK_EQ(plan[0].host_experts, size_t(plan[0].routed_experts - plan[0].vram_experts) * eb);
-  std::vector<q4::DevicePlan> none = q4::shares(m, q4::kPfC);
-  q4::apply_tier(none, ours, mqb::experts::fill(b, 0, nullptr, "none"));
-  throws_naming("routed experts in pinned host memory", [&] { q4::require_fits(none, {size_t(4e9), size_t(4e9)}); });
+  const size_t in_host = mqb::experts::host_bytes(experts, 0, 1, t);
+  uint32_t resident = 0;
+  for (uint32_t l = 0; l < t.layers; ++l) resident += t.n_vram(l);
+  CHECK(!t.all() && plan[0].on_card() - in_host + mqb::experts::ahead_bytes(t, mqb::experts::largest(experts, 0, 1)) <= kLeft);
+  CHECK_EQ(in_host, size_t(t.layers * t.experts - resident) * eb);
 }
 
 // --- 3. two cards ---------------------------------------------------------------------------------------------------
@@ -355,9 +390,9 @@ void halves(const Qwen4ExpDesc& ours) {
   }
   const Bytes cards{kLeft, kLeft};
   const q4::Model two = model_of(ours, {.cards = 2}, 65536), one = model_of(ours, {}, 65536);
-  const mqb::experts::Budget b2 = q4::expert_budget(ours, two.placement, q4::shares(two, q4::kPfC), cards);
-  const mqb::experts::Budget b1 = q4::expert_budget(ours, one.placement, q4::shares(one, q4::kPfC), cards);
-  CHECK_EQ(2 * b2.read_routed, b1.read_routed);
+  const mqb::experts::Budget b2 = budget(two, q4::shares(two, q4::kPfC), cards);
+  const mqb::experts::Budget b1 = budget(one, q4::shares(one, q4::kPfC), cards);
+  CHECK_EQ(2 * b2.cards[0].read_routed, b1.cards[0].read_routed);
   CHECK(b2.cards.size() == 2 && 2 * b2.cards[0].room.each == b1.cards[0].room.each);
 }
 
@@ -397,6 +432,16 @@ void head_rows(const Qwen4ExpDesc& d) {
 // --- 4. a split chunk -----------------------------------------------------------------------------------------------
 
 void split_chunks(const Qwen4ExpDesc& ours) {
+  // the kinds the int8 pass has in int8 are the settings' for the cards the model runs on; the other pass has none
+  for (const uint32_t cards : {1u, 2u})
+    for (const bool pf_int8 : {false, true}) {
+      Qwen4ExpDesc d = ours;
+      d.pf_int8 = pf_int8, d.cards = cards;
+      CHECK(d.int8_kinds() == model::q4_settings(d).prompt.int8_kinds(pf_int8, cards));
+      CHECK((q4::pf_int8_bytes(d, q4::kPfC) != 0) == (d.int8(model::ProductKind::Mixers) || d.int8(model::ProductKind::Residuals)));
+      CHECK((q4::hc_up_i8_bytes(d, 0, d.layers) != 0) == d.int8(model::ProductKind::Residuals));
+      if (cards == 2) CHECK_EQ(model::q4_tp_card(ours, 1).cards, cards);
+    }
   // l0-int8's split chunks: where a card's a||b rows land in the chunk's x rows (tp_ab_at: [C][kPfAbPitch] fp32, the GEMM's
   // rows padded to 256) is inside the peer's rows of the fin's fp32 x, at every chunk length of every width (with the
   // mixer's operands from bf16 - B70_FP32_OPS - x itself crosses)
@@ -515,7 +560,7 @@ void no_ple(const Qwen4ExpDesc& q) {
 void int8_experts(const Qwen4ExpDesc& m8) {
   CHECK(m8.linear(model::Q4LinearId::GdnQkvz).shape.layout == 4);
   CHECK(model::q4_tp_card(m8, 1).linear(model::Q4LinearId::QsaO).shape.layout == 4);
-  CHECK(q4::q4_device_weight_bytes(m8, Q4Placement::one(m8), 0, true, false) > kCard);
+  CHECK(q4::q4_device_weight_bytes(m8, Q4Placement::one(m8), 0, true, false) + q4::q4_expert_weights(m8, 0, 1) > kCard);
   const std::vector<std::string> dec = kernels::tp_decode_variants(m8, 0, false, 1, false),
                                  ver = kernels::tp_decode_variants(m8, 1, false, 4, true),
                                  wide = kernels::tp_wide_variants(model::q4_tp_card(m8, 0), 0, false, kernels::kWideRows, kernels::kQwen4Moe),
@@ -558,25 +603,27 @@ bool start(const std::string& what, const std::string& dir, const q4::Model& m, 
   for (uint32_t r = 0; r < m.cards; ++r)
     if (total(q4::least(m, r)) > bytes[r]) return false;
   try {
-    const q4::Settled s = q4::settle(m, dir, bytes, size_t(1) << 40);
-    std::vector<q4::DevicePlan> p = q4::shares(m, s.prompt_rows);
+    std::vector<size_t> spare;
+    for (uint32_t r = 0; r < m.cards; ++r) spare.push_back(bytes[r] - total(q4::least(m, r)));
+    const q4::Settled s = q4::settle(m, dir, spare, size_t(1) << 40);
+    std::vector<Memory> p = q4::shares(m, s.prompt_rows);
     with_tier(m, p, s);
     const mqb::experts::Segment seg = q4::pool_seg(m.desc, m.cards > 1, m.head);
     for (uint32_t r = 0; r < m.cards; ++r) {
       const Qwen4ExpDesc c = m.cards > 1 ? model::q4_tp_card(m.desc, r) : m.desc;
-      const q4::PoolSizes pool = q4::pool_sizes(c, Q4Placement::one(c), m.max_len, p[r].mtp ? &m.desc : nullptr);
-      CHECK(p[r].kv >= pool.kv + pool.idx_keys + (p[r].mtp ? pool.mtp_kv : 0));   // a request's K/V at the cap
+      const q4::PoolSizes pool = q4::pool_sizes(c, Q4Placement::one(c), m.max_len, m.head_on(r) ? &m.desc : nullptr);
+      CHECK(p[r].kv >= pool.kv + pool.idx_keys + (m.head_on(r) ? pool.mtp_kv : 0));   // a request's K/V at the cap
       const size_t mixers = q4::mixer_slab_bytes(c, 0, c.layers), residuals = q4::hc_slab_bytes(c, 0, c.layers);
-      CHECK(s.mixer_slabs[r] == 0 || s.mixer_slabs[r] == mixers);
-      CHECK(s.residual_slabs[r] == 0 || s.residual_slabs[r] == residuals);
+      CHECK(s.mixer_slabs(r) == 0 || s.mixer_slabs(r) == mixers);
+      CHECK(s.residual_slabs(r) == 0 || s.residual_slabs(r) == residuals);
       // the int8 pass's up linears are in the plan of every start, whatever is left for the slabs
-      if (m.desc.pf_int8) CHECK(p[r].prefill_scratch >= q4::prefill_sizes(c, m.max_len, s.prompt_rows).total() + q4::hc_up_i8_bytes(c, 0, c.layers));
-      CHECK(p[r].total() + s.pool.borrow * seg.bytes[r] + s.mixer_slabs[r] + s.residual_slabs[r] <= bytes[r]);
+      if (m.desc.pf_int8) CHECK(p[r].scratch >= q4::prefill_sizes(c, m.max_len, s.prompt_rows).total() + q4::hc_up_i8_bytes(c, 0, c.layers));
+      CHECK(p[r].on_card() + s.pool.borrow * seg.bytes[r] + s.mixer_slabs(r) + s.residual_slabs(r) <= bytes[r]);
       if (!s.tier.empty() && !s.tier[r].all()) {   // the read ahead's buffers hold every miss of a layer
         const mqb::experts::Tier& t = s.tier[r];
         uint32_t n = c.experts;
         for (uint32_t l = 0; l < c.layers; ++l) n = std::min(n, t.n_vram(l));
-        CHECK_EQ(p[r].prefill_scratch, q4::shares(m, s.prompt_rows)[r].prefill_scratch + 2 * mqb::experts::ahead_buffer(c.experts, n, q4::q4_expert_bytes_max(c)));
+        CHECK_EQ(p[r].scratch, q4::shares(m, s.prompt_rows)[r].scratch + 2 * mqb::experts::ahead_buffer(c.experts, n, mqb::experts::largest(q4::routed_of(m.desc, m.cards), r, m.cards)));
         // an idle request's own buffers hold experts for the tier: at least one whole expert at the card's widths
         const q4::PersistentSizes own = q4::persistent_sizes(c, Q4Placement::one(c), m.max_len);
         const q4::ScratchSizes sc = q4::scratch_sizes(c, m.max_len, m.request_rows());
@@ -585,7 +632,7 @@ bool start(const std::string& what, const std::string& dir, const q4::Model& m, 
     }
     for (const uint32_t rows : {q4::kPfC, q4::kPfCWide, q4::kPfCLong, q4::kPfCMax}) {   // every width of the prompt scratch
       (void)q4::shares(m, rows);
-      (void)q4::at_width(m, dir, bytes, size_t(1) << 40, rows);
+      (void)q4::at_width(m, dir, spare, size_t(1) << 40, rows);
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "refused (%s): %s\n", what.c_str(), e.what());
@@ -605,7 +652,7 @@ void mixed_layers(const std::string& dir) {
       size_t least = 0, whole = 0;
       for (uint32_t r = 0; r < cards; ++r) {
         least = std::max(least, total(q4::least(m, r)));
-        whole = std::max(whole, q4::shares(m, q4::kPfC)[r].total());
+        whole = std::max(whole, q4::shares(m, q4::kPfC)[r].on_card());
       }
       for (size_t card = least; card < whole; card += (whole - least) / 200)
         CHECK(start(std::format("an int4 layer in {}, {} card(s) of {} B", each, cards, card), dir, m, {card, card}));
@@ -623,7 +670,7 @@ void starts(const std::string& dir) {
   const Case cases[] = {{"Flash-Next", ours, 2}, {"Flash-Next, int3 experts", int3(ours), 2}, {"Qwen4-35B-A3B", moe_35b(), 1},
                         {"Qwen4-35B-A3B, int8 experts", moe_35b(8), 2}, {"Qwen4's dense widths", dense_27b(), 2}};
   const model::qwen_vision::TowerDesc td{.tower = *model::kFlashNext.media.image, .out = ours.hidden};
-  const mqb::media_tower::Tower::Memory tower = model::qwen_vision::tower_memory(td, 4194304 / (td.tower.patch * td.tower.patch));
+  const mqb::media_tower::Tower::Memory tower = model::qwen_vision::tower_plan(td, 4194304 / (td.tower.patch * td.tower.patch)).memory;
   const size_t kTower = tower.weights + tower.scratch, kDrafter = 1500000000;   // a block drafter's part of a card
   for (const Case& c : cases) {
     size_t planned = 0, too_large = 0;
@@ -671,6 +718,7 @@ int main() {
   lists_reach();
   scratches(ours);
   tiers(ours);
+  hands_off(ours);
   halves(ours);
   for (const Qwen4ExpDesc& d : {moe, ours}) landings(d), head_rows(d);
   for (const Qwen4ExpDesc& d : {moe, ours}) landing_case(d), check_i8_sums(d);

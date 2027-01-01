@@ -19,6 +19,7 @@ BatchCards::BatchCards(Conductor& conductor, const Prices& prices, uint32_t max_
 
 void BatchCards::lists() {
   facts_.lists.clear();
+  facts_.ids_alone = false;
   table_.clear();
   ids_only_.clear();
   both_.clear();
@@ -53,7 +54,7 @@ void BatchCards::lists() {
       if (!table[j].logits) ids_only = j;
       if (table[j].both) both = j;
     }
-    berghain::ListFacts f;
+    andermatt::ListFacts f;
     f.rows = t.rows;
     f.trees = t.role == model::ListRole::Tree;
     f.least = t.most == 0 ? 1 : t.least;   // a request's own list
@@ -69,11 +70,12 @@ void BatchCards::lists() {
     facts_.lists.push_back(std::move(f));
     table_.push_back(i);
     ids_only_.push_back(ids_only);
+    facts_.ids_alone = facts_.ids_alone || !table[ids_only].logits;
     both_.push_back(both);
   }
 }
 
-uint32_t BatchCards::room(berghain::Request r) const {
+uint32_t BatchCards::room(andermatt::Request r) const {
   // the pages it holds, which nobody else can take before its step; behind them, for one that holds no page for its
   // next row, the free ones
   const uint32_t at = c_.pos(r);
@@ -83,16 +85,17 @@ uint32_t BatchCards::room(berghain::Request r) const {
   return most > at ? uint32_t(most - at) : 0;
 }
 
-std::span<const uint32_t> BatchCards::verify(uint32_t list, std::span<const berghain::Run> runs,
-                                             std::span<const berghain::Request> rows_of) {
+std::span<const uint32_t> BatchCards::verify(uint32_t list, std::span<const andermatt::Run> runs,
+                                             std::span<const andermatt::Request> rows_of) {
   if (list >= table_.size()) throw std::logic_error("mqb: the copy has no list " + std::to_string(list));
   runs_.clear();
-  for (const berghain::Run& r : runs) runs_.push_back({r.request, r.ids, r.parent});
+  for (const andermatt::Run& r : runs) runs_.push_back({r.request, r.ids, r.parent});
   if (facts_.lists[list].deal.empty())   // the runs before that point come first (ListRow::far)
     std::ranges::stable_partition(runs_, [&](const Run& r) { return c_.pos(r.request) < far_; });
   best_ = {};
   // where no request reads its rows, the form that leaves ids alone; where only some do, the one that has both
   const uint32_t row = rows_of.empty() ? ids_only_[list] : rows_of.size() < runs.size() ? both_[list] : table_[list];
+  rows_kept_ = c_.card(0).table()[row].logits;
   const std::span<const uint32_t> ids = c_.step(row, runs_, !rows_of.empty());
   if (!rows_of.empty()) best_ = c_.best();
   // the runs' own rows: a run that takes a whole share of its list has further ones behind them
@@ -112,19 +115,19 @@ std::span<const uint32_t> BatchCards::verify(uint32_t list, std::span<const berg
   return ids_;
 }
 
-berghain::Row BatchCards::row(uint32_t index) {
+andermatt::Row BatchCards::row(uint32_t index) {
   if (index >= at_.size() || at_[index] >= best_.rows)
     throw std::logic_error("mqb: the last step read no best ids of row " + std::to_string(index));
   const size_t at = size_t(at_[index]) * best_.width;
   return {{best_.ids + at, best_.width}, {best_.values + at, best_.values ? best_.width : 0}};
 }
 
-void BatchCards::commit(std::span<const berghain::Keep> keeps) {
+void BatchCards::commit(std::span<const andermatt::Keep> keeps) {
   keeps_.clear();
   paths_.resize(keeps.size());
   // a request keeps its pending id's row, the first of its run, and `rows` rows behind it
   for (size_t i = 0; i < keeps.size(); ++i) {
-    const berghain::Keep& k = keeps[i];
+    const andermatt::Keep& k = keeps[i];
     paths_[i].clear();
     if (!k.path.empty()) {
       paths_[i].push_back(0);

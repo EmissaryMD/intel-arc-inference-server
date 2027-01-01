@@ -40,13 +40,16 @@ void holds(l0::SyncEventPool& ev, uint32_t last) {
 }
 }  // namespace
 
-Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> parts, const cpu::Expert& expert,
+Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> parts, std::span<const cpu::Expert* const> experts,
            HostMode mode, const Host* pool_of)
-    : mode_(mode), shape_(parts[0]->shape), expert_(expert), ids_(most()), in_host_(most()),
+    : mode_(mode), shape_(parts[0]->shape), ids_(most()), in_host_(most()),
       pool_(pool_of ? pool_of->pool_ : nullptr),
       pool_mu_(pool_of ? pool_of->pool_mu_ : std::make_shared<std::mutex>()), share_(uint32_t(parts.size())) {
-  if (expert.hidden != shape_.hidden || expert.inter != shape_.inter)
-    throw std::logic_error("the CPU's loops are not of these experts' widths");
+  for (const cpu::Expert* const e : experts) experts_.push_back(*e);
+  for (const Part* const p : parts)
+    for (uint32_t l = 0; l < p->layers.size(); ++l)
+      if (p->layers[l].host.base && (experts_.at(l).hidden != shape_.hidden || experts_[l].inter != p->layers[l].inter))
+        throw std::logic_error("the CPU's loops are not of these experts' widths");
   const uint32_t E = shape_.experts;
   for (uint32_t i = 0; i < parts.size(); ++i) {
     const Part& p = *parts[i];
@@ -64,8 +67,6 @@ Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> p
       c.host_layers.push_back(li);
       c.mlo[li] = reinterpret_cast<uint64_t>(m.base);
       c.msz[li] = m.bytes;
-      gate_up_ = p.layers[li].gate_up;
-      down_ = p.layers[li].down;
     }
     if (p.table) {
       c.rows.resize(size_t(c.n) * 2 * E);
@@ -79,6 +80,11 @@ Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> p
     std::memset(c.route->ptr(), 0, c.route->size());
     cards_.push_back(std::move(c));
   }
+  uint32_t measured_on = 0;
+  const Card& costs = cards_[first(measured_on)];
+  inter_ = experts_[measured_on].inter;
+  gate_up_ = costs.part.layers[measured_on].gate_up;
+  down_ = costs.part.layers[measured_on].down;
   find_missing();
   dec_ = std::make_unique<l0::Mem>(*ctxs[0], l0::MemKind::Host, size_t(kRows + 1) * (most() + 1) * 4);
   std::memset(dec_->ptr(), 0, dec_->size());
@@ -98,10 +104,8 @@ Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> p
                        // timing beside the others' work
         cpu_us_ = pool_of->startup_cpu_us_;
       } else {
-        const Card* c = nullptr;
-        for (const Card& k : cards_)
-          if (!k.host_layers.empty()) c = &k;
-        const uint32_t li = c->host_layers[0];
+        uint32_t li = 0;
+        const Card* const c = &cards_[first(li)];
         const uint64_t* row = c->rows.data() + size_t(li) * 2 * shape_.experts;
         std::vector<uint32_t> ex;   // host-RAM experts of that layer, a different one each rep (cold in RAM)
         for (uint32_t e = 0; e < shape_.experts && ex.size() < 16; ++e)
@@ -126,7 +130,7 @@ Host::Host(const std::vector<l0::Context*>& ctxs, std::span<const Part* const> p
             }
             const std::lock_guard one(*pool_mu_);
             const auto t0 = Clock::now();
-            expert_.run(jobs.data(), share_, pool_.get(), isa_);
+            experts_[li].run(jobs.data(), share_, pool_.get(), isa_);
             if (rep > 0) t.push_back(us_since(t0) / share_);
           }
           return median(t);
@@ -172,15 +176,21 @@ Host::~Host() {
   if (th_.joinable()) th_.join();
 }
 
+uint32_t Host::first(uint32_t& li) const {
+  uint32_t card = 0;
+  while (cards_.at(card).host_layers.empty()) ++card;
+  li = cards_[card].host_layers[0];
+  return card;
+}
+
 // The link and the hand-off, on the first card with a host-RAM layer: one expert's two blocks copied from its mirror
 // into a scratch on the card (the card reads a host expert at the link's rate either way), and a list of 1 against 8
 // hand-offs on that layer's events, this thread answering each at once. Every event it used is reset behind each run.
 void Host::measure(const std::vector<l0::Context*>& ctxs) {
-  uint32_t ci = 0;
-  while (cards_[ci].host_layers.empty()) ++ci;
+  uint32_t li = 0;
+  const uint32_t ci = first(li);
   Card& c = cards_[ci];
   l0::Context& ctx = *ctxs[ci];
-  const uint32_t li = c.host_layers[0];
   const uint64_t* row = c.rows.data() + size_t(li) * 2 * shape_.experts;
   uint32_t e = 0;
   while (row[e] - c.mlo[li] >= c.msz[li]) ++e;
@@ -456,6 +466,7 @@ void Host::loop() {
   auto last = Clock::now();
   std::vector<cpu::Job> jobs;
   std::vector<uint32_t> batch;   // the cards served together
+  const auto layer = [this](uint32_t card, uint32_t M) { return cards_[card].host_layers[cards_[card].cursor[M]]; };
   while (!quit_.load(std::memory_order_acquire)) {
     const uint32_t M = poll_m_.load(std::memory_order_acquire);
     batch.clear();
@@ -467,7 +478,7 @@ void Host::loop() {
     if (!batch.empty() && share_ > 1) {
       // several cards: the others hand off the same layer microseconds later - wait for them (bounded: a card that never
       // comes is served alone) so all their parts run in one pool run a phase
-      const uint32_t li = cards_[batch[0]].host_layers[cards_[batch[0]].cursor[M]];
+      const uint32_t li = layer(batch[0], M);
       const auto w0 = Clock::now();
       for (uint32_t i = 0; i < cards_.size(); ++i) {
         const Card& c = cards_[i];
@@ -480,19 +491,25 @@ void Host::loop() {
       }
     }
     if (!batch.empty()) {
-      jobs.clear();
       for (uint32_t i : batch) {
         const Card& c = cards_[i];
         c.ev->host_reset(ev_index(c, M, c.host_layers[c.cursor[M]], 0));
       }
       std::atomic_thread_fence(std::memory_order_acquire);
-      for (uint32_t i : batch) collect(cards_[i], M, cards_[i].host_layers[cards_[i].cursor[M]], jobs);
-      std::unique_lock one(*pool_mu_);
-      const auto t0 = Clock::now();
-      expert_.run(jobs.data(), uint32_t(jobs.size()), pool_.get(), isa_);
-      one.unlock();
-      if (!jobs.empty()) {
-        const double us = us_since(t0) / double(jobs.size());
+      // The parts of one layer in one run of the pool. Cards that have layers of their own may stand at different ones.
+      double took = 0, work = 0;   // in us, in experts of the width the costs are of
+      for (size_t b = 0; b < batch.size();) {
+        const uint32_t li = layer(batch[b], M);
+        jobs.clear();
+        for (; b < batch.size() && layer(batch[b], M) == li; ++b) collect(cards_[batch[b]], M, li, jobs);
+        const std::lock_guard one(*pool_mu_);
+        const auto t0 = Clock::now();
+        experts_[li].run(jobs.data(), uint32_t(jobs.size()), pool_.get(), isa_);
+        took += us_since(t0);
+        work += double(jobs.size()) * experts_[li].inter / inter_;
+      }
+      if (work > 0) {
+        const double us = took / work;
         obs_cpu_[M] = obs_cpu_[M] > 0.0 ? 0.9 * obs_cpu_[M] + 0.1 * us : us;
       }
       // The resets of `ready` and the sums are written before a card can go on. The step may end with the last signal; the next one

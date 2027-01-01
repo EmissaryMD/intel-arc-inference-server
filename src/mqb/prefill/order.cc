@@ -58,7 +58,7 @@ struct Walk {
   uint32_t next = 0;            // the chunk behind them
   size_t turn = 0;              // whose turn it is of `open`; past the last: the first's
   PerCard now{}, link{}, idle{};
-  std::vector<uint32_t> steps{};
+  std::vector<uint32_t> steps{}, takes{};   // takes: Order's
 
   double us() const { return *std::ranges::max_element(now); }
   double waited() const { return std::accumulate(idle.begin(), idle.end(), 0.0); }   // the cards' together
@@ -102,7 +102,8 @@ struct Walk {
     }
     return true;
   }
-  void record(size_t at) {
+  void record(size_t at) { record(at, work_us(chunks[open[at].chunk][open[at].unit])); }
+  void record(size_t at, double work) {
     Lane& l = open[at];
     const Unit& u = chunks[l.chunk][l.unit++];
     const auto computes = [&](uint32_t card) { return clocks == 1 || u.alone == Unit::kEvery || u.alone == card; };
@@ -111,7 +112,7 @@ struct Walk {
       if (!computes(c)) continue;
       const double from = u.waits ? waited_for[c] : 0;
       idle[c] += std::max(0.0, from - now[c]);
-      now[c] = std::max(now[c], from) + work_us(u);
+      now[c] = std::max(now[c], from) + work;
       if (u.waits) l.ready[c] = now[c];
     }
     for (uint32_t from = 0; u.sends && from < clocks; ++from) {
@@ -267,6 +268,60 @@ Walk apart(std::span<const std::vector<Step>> chunks, uint32_t lanes, uint32_t c
   return best;
 }
 
+// The chunks take turns and meet in front of each call that may take all their rows. None: they do not have the same such calls, or
+// a unit in front of one waits for what stands behind it.
+std::optional<Walk> together(std::span<const std::vector<Step>> chunks, uint32_t lanes, uint32_t clocks) {
+  const size_t n = chunks.size();
+  const auto calls = [](const std::vector<Step>& units) {
+    std::vector<uint32_t> of;
+    for (const Step& u : units)
+      if (u.together != 0) of.push_back(u.together);
+    return of;
+  };
+  const std::vector<uint32_t> of = calls(chunks.front());
+  if (n < 2 || n > lanes || of.empty()) return {};
+  for (const std::vector<Step>& units : chunks)
+    if (calls(units) != of) return {};
+  Walk w{.chunks = chunks, .lanes = lanes, .clocks = clocks};
+  const auto next = [&](const Walk::Lane& l) -> const Unit& { return chunks[l.chunk][l.unit]; };
+  // One turn: a chunk's own unit, or a call with the rows of all. False: every chunk waits.
+  const auto take = [&] {
+    for (size_t passed = 0; passed < w.open.size(); ++passed) {
+      const size_t at = w.turn < w.open.size() ? w.turn : 0;
+      w.turn = at + 1;
+      const uint32_t call = next(w.open[at]).together;
+      if (call == 0) {
+        if (!w.may_record(at)) continue;
+        w.pass(at);
+        w.takes.push_back(1);
+        return true;
+      }
+      if (w.open.size() < n || !std::ranges::all_of(w.open, [&](const Walk::Lane& l) { return next(l).together == call; })) continue;
+      // the first one's launches wait for every chunk's rows
+      double work = 0;
+      for (const Walk::Lane& l : w.open) {
+        const Unit& u = next(l);
+        work += work_us(u);
+        for (uint32_t c = 0; u.waits && c < clocks; ++c) w.open[0].ready[c] = std::max(w.open[0].ready[c], l.ready[c]);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (!w.may_record(i)) return false;
+        w.record(i, i == 0 ? work : 0);
+        w.takes.push_back(i == 0 ? uint32_t(n) : 0);
+      }
+      std::erase_if(w.open, [&](const Walk::Lane& l) { return w.ended(l); });
+      w.turn = 0;
+      return true;
+    }
+    return false;
+  };
+  while (w.next < n || !w.open.empty()) {
+    if (w.may_open()) w.begin(0);
+    else if (!take()) return {};
+  }
+  return w;
+}
+
 // The walk in the order `steps`; none where a unit may not be recorded there or the walk does not end with it.
 std::optional<Walk> replayed(std::span<const std::vector<Step>> chunks, uint32_t lanes, uint32_t clocks, std::span<const uint32_t> steps) {
   Walk w{.chunks = chunks, .lanes = lanes, .clocks = clocks};
@@ -312,7 +367,16 @@ struct Found {
   void surely(Walk w, Cuts at) {
     if (w.us() < (1 - kSure) * best.us()) best = std::move(w), cuts = at;
   }
-  Order order() && { return {cuts, std::move(best.steps), best.us(), *std::ranges::max_element(best.idle)}; }
+  // The order whose calls take the rows of several chunks, of those at each of the Cuts the shortest; false: none has such calls.
+  bool take_together(Forms forms, uint32_t lanes) {
+    std::optional<Walk> of;
+    for (uint32_t c = 0; c < kCuts; ++c)
+      if (c == 0 || forms[c] != forms[c - 1])
+        if (std::optional<Walk> w = together(steps[c], lanes, clocks); w && (!of || w->us() < of->us())) of = std::move(w), cuts = Cuts(c);
+    if (of) best = std::move(*of);
+    return of.has_value();
+  }
+  Order order() && { return {cuts, std::move(best.steps), std::move(best.takes), best.us(), *std::ranges::max_element(best.idle)}; }
 };
 // The first two orders. The walk points into `f.steps`.
 void first_two(Found& f, Forms forms, uint32_t lanes) {
@@ -333,11 +397,12 @@ std::vector<Unit> units_alike(uint32_t n, const Unit& one) {
   return units;
 }
 
-Order order(Forms forms, uint32_t lanes, uint32_t cards, uint32_t places) {
+Order order(Forms forms, uint32_t lanes, uint32_t cards, uint32_t places, bool together) {
   lanes = std::max(lanes, 1u);
   if (forms[0].empty()) return {};
   Found f{.steps = {}, .clocks = clocks_of(forms, lanes, cards, places)};
   for (uint32_t c = 0; c < kCuts; ++c) f.steps[c] = steps_of(forms[c], lanes, places);
+  if (together && f.take_together(forms, lanes)) return std::move(f).order();
   first_two(f, forms, lanes);
   if (f.clocks > 1 && lanes > 1 && forms[0].size() > 1)
     for (uint32_t c = 0; c < kCuts; ++c)
@@ -351,7 +416,8 @@ Order order_like(Forms forms, uint32_t lanes, uint32_t cards, uint32_t places, c
   Found f{.steps = {}, .clocks = clocks_of(forms, lanes, cards, places)};
   for (uint32_t c = 0; c < kCuts; ++c) f.steps[c] = steps_of(forms[c], lanes, places);
   first_two(f, forms, lanes);
-  if (std::optional<Walk> w = replayed(f.steps[size_t(like.cuts)], lanes, f.clocks, like.steps)) f.surely(std::move(*w), like.cuts);
+  if (like.takes.empty())
+    if (std::optional<Walk> w = replayed(f.steps[size_t(like.cuts)], lanes, f.clocks, like.steps)) f.surely(std::move(*w), like.cuts);
   return std::move(f).order();
 }
 

@@ -461,6 +461,9 @@ std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, 
   if (s.banned) banned = *s.banned;
   // a header that may go on with a few ids only: they need not be among the candidates
   if (s.header_rules && s.header_rules->row(*s.seen, tail, banned, only)) return std::nullopt;
+  // a banned id that is no candidate changes nothing here: the row goes on as one without the ban (a grammar's row asks for
+  // every id it allows, further down)
+  if (!mask) std::erase_if(banned, [&](uint32_t id) { return std::find(ids, ids + p.c, id) == ids + p.c; });
   const auto allows = [&](uint32_t id) { return std::ranges::find(banned, id) == banned.end() && (!mask || mask->allows(id)); };
   const uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
   if (!penalised && !mask && banned.empty() && s.top_k != 0) return filter_values(ids, logits, p.c, vocab_used, s);

@@ -47,12 +47,19 @@ void Card::keep(std::span<const Keep> keeps) {
     kept.push_back({q.list, k.request, q.row0, q.had, k.rows, q.base, k.next, k.path});
   }
   told(kept);
+  std::vector<model::FamilyCard::NextIds> next;
+  for (const model::Kept& k : kept) next.push_back({.request = k.request, .pos = k.pos + k.rows, .ids = {&k.next, 1}});
+  comes(next);
   for (const Keep& k : keeps) {
     Request& q = reqs_[k.request];
     q.kept = true;
     q.pos = q.base + k.rows;
     q.pending = k.next;
   }
+}
+
+void Card::comes(std::span<const model::FamilyCard::NextIds> next) {
+  if (ask_.tells_next && seat_.rank == 0) share_.comes(next);
 }
 
 void Card::forget(std::span<const uint32_t> requests) {

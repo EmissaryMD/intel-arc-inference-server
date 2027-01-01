@@ -16,15 +16,19 @@ struct Blocks {
   const void *gate_up = nullptr, *down = nullptr;
   void* host = nullptr;
   size_t gate_up_bytes = 0, down_bytes = 0;   // one expert's
+  uint32_t inter = 0;                         // ... and its inner width
 };
 
 // Layer `l` behind the layers of `part`; its part of the table, u64 [2][experts], behind `rows`.
+// Without blocks the layer lies on another card: its addresses are 0 and none of its experts is in host memory here.
 inline void add_layer(Part& part, std::vector<uint64_t>& rows, const Tier& tier, uint32_t l, const Blocks& b) {
-  const size_t E = tier.experts, up = b.gate_up_bytes, down = b.down_bytes, away = E - tier.n_vram(l), first = rows.size();
+  const size_t E = tier.experts, up = b.gate_up_bytes, down = b.down_bytes, first = rows.size();
+  const size_t away = up + down == 0 ? 0 : E - tier.n_vram(l);
   part.ahead = tier.ahead;
   Layer& out = part.layers.emplace_back();
   out.gate_up = up;
   out.down = down;
+  out.inter = b.inter;
   if (away)
     out.host = {.base = static_cast<std::byte*>(b.host), .bytes = away * (up + down), .experts = uint32_t(away),
                 .parts = {{{0, up}, {away * up, down}}}};

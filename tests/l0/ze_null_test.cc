@@ -8,7 +8,8 @@
 //   - a list that waits for an event runs when the host signals it, with the memory as it is then
 //   - what is submitted to an engine runs behind what waits there, by whichever list it came; the other engine goes on
 //   - a call that waits behind an event its own thread would have to signal ends the program with one line that says
-//     so; one that another thread signals ends when it does
+//     so; one that another thread signals ends when it does, one with a bound at that bound: all of it also while other
+//     threads begin and end
 //   - silent, a submission and an immediate copy run without a line and without an allocation
 //   - each card has its own stream: what card 1 was asked is not in card 0's
 #include <sys/prctl.h>
@@ -16,6 +17,8 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +29,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "check.h"
 #include "l0/cmdlist.h"
@@ -79,6 +83,15 @@ std::string last_words(F&& f) {
   return said;
 }
 
+// The one line of a deadlock in `call`.
+[[gnu::noinline]] void stuck(const std::string& said, const std::string& call) {
+  if (said.starts_with("ze_null: deadlock on card 0's compute engine: c0.") && has(said, " waits there for the event P") &&
+      has(said, call) && count(said, "\n") == 1)
+    return;
+  std::fprintf(stderr, "said \"%s\", not a deadlock in %s\n", said.c_str(), call.c_str());
+  std::exit(1);
+}
+
 // Work behind a submission that waits for the host.
 void order(l0::Context& c) {
   l0::Mem mem(c, l0::MemKind::Device, 64);
@@ -101,12 +114,6 @@ void order(l0::Context& c) {
   CHECK_EQ(back, one);
 
   // the thread that opens the gate asks for something behind it
-  const std::string why = "ze_null: deadlock on card 0's compute engine: c0.L";
-  const auto stuck = [&](const std::string& said, const std::string& call) {
-    if (said.starts_with(why) && has(said, " waits there for the event P") && has(said, call) && count(said, "\n") == 1) return;
-    std::fprintf(stderr, "said \"%s\", not a deadlock in %s\n", said.c_str(), call.c_str());
-    std::exit(1);
-  };
   stuck(last_words([&] { now.copy(&back, mem.ptr(), 4); }), ": copy host <- c0.dev");
   stuck(last_words([&] { later.host_synchronize(); }), "zeCommandListHostSynchronize of c0.I");
   stuck(last_words([&] { q.synchronize(); }), "zeCommandQueueSynchronize of c0.Q");
@@ -135,6 +142,67 @@ void order(l0::Context& c) {
   CHECK_EQ(back, two);
   f.wait();
   other.join();
+}
+
+// Waits while other threads begin and end.
+void others_end(l0::Context& c) {
+  l0::SyncEvent theirs(c, {&c});
+  l0::CmdList later = l0::CmdList::immediate_async(c), now = l0::CmdList::immediate(c);
+  l0::Mem mem(c, l0::MemKind::Device, 64);
+  uint32_t back = 0;
+  // another thread signals the event, and the ones begun before it end one after the other: the kernel lists the threads up
+  // to one that ends alone
+  using Clock = std::chrono::steady_clock;
+  for (uint32_t i = 0; i < 4'000; ++i) {
+    theirs.host_reset();
+    later.wait_event(theirs.handle());
+    std::atomic<bool> stands{false};
+    std::vector<std::jthread> others;
+    for (uint32_t k = 0; k < 10; ++k)
+      others.emplace_back([&, us = 20 * k + i % 20] {
+        while (!stands) std::this_thread::yield();
+        for (const auto end = Clock::now() + std::chrono::microseconds(us); Clock::now() < end;) {}
+      });
+    others.emplace_back([&] {
+      stands = true;
+      usleep(400);
+      theirs.host_signal();
+    });
+    now.copy(&back, mem.ptr(), 4);   // behind the wait on the same engine: looks until it has run
+  }
+
+  // Threads that begin and end all the while. A list that never runs would signal the event: only a thread that works with
+  // the cards could submit it, and there is none but the one that waits
+  const auto come_and_go = [](std::vector<std::jthread>& all, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i)
+      all.emplace_back([](std::stop_token stop) {
+        while (!stop.stop_requested()) std::thread([] {}).join();
+      });
+  };
+  theirs.host_reset();
+  l0::CmdList never = l0::CmdList::regular(c);
+  never.barrier_signal(theirs.handle());
+  never.close();
+  for (uint32_t i = 0; i < 20; ++i)
+    stuck(last_words([&] {
+            std::vector<std::jthread> others;
+            come_and_go(others, 2);
+            later.wait_event(theirs.handle());
+            now.copy(&back, mem.ptr(), 4);
+          }),
+          ": copy host <- c0.dev");
+  // a wait with a bound ends at it, however many come and go
+  {
+    std::vector<std::jthread> others;
+    come_and_go(others, 16);
+    l0::SyncEvent nobodys(c, {&c});
+    later.wait_event(nobodys.handle());
+    const auto t0 = Clock::now();
+    CHECK(!later.host_synchronize(1'500'000'000));
+    CHECK(Clock::now() - t0 < std::chrono::seconds(10));
+    nobodys.host_signal();
+    later.host_synchronize();
+  }
 }
 }  // namespace
 
@@ -274,6 +342,7 @@ int main() {
   CHECK(has(s0, "copy c0.shared0+4 <- host 4 #"));
   CHECK(has(ze_null::record(), "== card 1\n"));
   order(c0);
+  others_end(c0);
   std::printf("ze_null_test: OK\n");
   return 0;
 }

@@ -18,7 +18,7 @@ namespace gs = mqb::blocks::gpu_state;
 
 PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
                                      mqb::mnemosyne::KvCache kv, l0::MemKind control_kind)
-    : max_len(max_len), kv_lay(kv_layout(max_len, desc, desc.fa_layers, kv)) {
+    : max_len(max_len), kv_lay(kv_rows(max_len, {kv_layers(desc, desc.fa_layers, kv)})) {
   gs::allocate<l0::Mem>(ctx, *this, sizes(max_len, desc, kv),
                         [&](std::string_view name) { return name == "control" ? control_kind : l0::MemKind::Device; });
   // A run starts from an empty GDN state, an empty conv ring, an empty KV
@@ -30,25 +30,23 @@ PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len, const m
 }
 
 namespace {
-// one K or V allocation of layout L at positions [0, end) of every layer, and at int8 their scales; the whole
-// allocation, as before, once end reaches max_len.
-void zero_kv(l0::CmdList& imm, l0::Mem& m, const KvLayout& L, uint32_t end) {
-  if (end >= L.max_len) {
+// The allocation `m` of K, or of V, at positions [0, end) of every layer, and at int8 their scales; the whole allocation once
+// end reaches max_len.
+void zero_kv(l0::CmdList& imm, l0::Mem& m, const PoolRows& L, const std::array<void*, 2>& at, uint32_t end) {
+  if (end >= L.positions()) {
     imm.fill(m.ptr(), 0u, m.size());
     return;
   }
   if (end == 0) return;
-  uint8_t* b = m.as<uint8_t>();
-  for (uint32_t l = 0; l < L.layers; ++l) {
-    imm.fill(b + L.rows_offset(l), 0u, size_t(end) * L.row_bytes());
-    if (L.scale_row_bytes()) imm.fill(b + L.scales_offset(l), 0u, size_t(end) * L.scale_row_bytes());
-  }
+  for (uint32_t l = 0; l < L.layers(0).layers; ++l)
+    for (const RowOf is : m.ptr() == at[0] ? std::array{RowOf::K, RowOf::KScales} : std::array{RowOf::V, RowOf::VScales})
+      if (const size_t row = L.row_bytes(0, is)) imm.fill(L.layer(at, 0, l)[is], 0u, size_t(end) * row);
 }
 // The buffers of `b` that a reset zeroes, K and V at positions [0, kv_end).
 template <class Sizes, class B>
 void zero_all(B& b, l0::CmdList& imm, uint32_t kv_end) {
   gs::zero<l0::Mem, Sizes>(b, [&](l0::Mem& m) {
-    if (&m == &b.kv_k || &m == &b.kv_v) zero_kv(imm, m, b.kv_lay, kv_end);
+    if (&m == &b.kv_k || &m == &b.kv_v) zero_kv(imm, m, b.kv_lay, b.kv_at(), kv_end);
     else imm.fill(m.ptr(), 0u, m.size());
   });
 }
@@ -116,18 +114,6 @@ l0::Mem& PrefillScratch::gemm_slab(const void* w, size_t bytes, bool& fresh) {
   if (it->second.size() != bytes) throw std::logic_error("model::q38::PrefillScratch::gemm_slab: one weight, two sizes");
   return it->second;
 }
-const l0::Mem* PrefillScratch::resident_slabs(const void* w) const {
-  const auto it = resident_.find(w);
-  return it == resident_.end() ? nullptr : &it->second;
-}
-l0::Mem& PrefillScratch::make_resident_slabs(const void* w, size_t bytes) {
-  return resident_.try_emplace(w, *ctx_, l0::MemKind::Device, bytes).first->second;
-}
-size_t PrefillScratch::resident_bytes() const {
-  size_t b = 0;
-  for (const auto& [w, m] : resident_) b += m.size();
-  return b;
-}
 size_t PrefillScratch::lazy_bytes() const {
   size_t g = 0;
   for (const auto& [w, m] : gemm_slabs_) g += m.size();
@@ -137,13 +123,13 @@ size_t PrefillScratch::lazy_bytes() const {
 // --- MtpBuffers -----------------------------------------------------
 
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, mqb::mnemosyne::KvCache kv, uint32_t seqs, uint32_t shared)
-    : MtpBuffers(ctx, max_len, sizes(max_len, desc, kv, seqs, shared), kv_layout(max_len, desc, 1, kv)) {}
+    : MtpBuffers(ctx, max_len, sizes(max_len, desc, kv, seqs, shared), kv_rows(max_len, {kv_layers(desc, 1, kv, true)})) {}
 
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& card,
                        const model::ModelDesc& head, mqb::mnemosyne::KvCache kv, uint32_t seqs, uint32_t shared)
-    : MtpBuffers(ctx, max_len, tp_sizes(max_len, card, head, kv, seqs, shared), kv_layout(max_len, head, 1, kv)) {}
+    : MtpBuffers(ctx, max_len, tp_sizes(max_len, card, head, kv, seqs, shared), kv_rows(max_len, {kv_layers(head, 1, kv, true)})) {}
 
-MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const MtpSizes& s, const KvLayout& kv)
+MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const MtpSizes& s, const PoolRows& kv)
     : max_len(max_len), kv_lay(kv) {
   gs::allocate<l0::Mem>(ctx, *this, s,
                         [](std::string_view name) { return name == "hctl" ? l0::MemKind::Shared : l0::MemKind::Device; });

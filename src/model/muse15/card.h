@@ -35,15 +35,12 @@ namespace model::muse {
 inline constexpr uint32_t kBest = 64;
 inline std::string best_kernels(const Dims& s) { return "drafter_candidate_K" + std::to_string(kBest) + s.shared(); }
 
-// What the build holds for these widths.
-Built built(const Dims& dims);
-
 class Card final : public FamilyCard, private mqb::speculation::Taps {
  public:
   // Buffers alone: the weights are still to be filled (to_load). `checkpoint` null: they never are. `spare`: what every card of the copy has left for
   // the bf16 copies of weights, a part of it in segments the pool may take.
   Card(l0::Context& ctx, const Dims& dims, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, uint32_t pool_pages,
-       const Built& built, const CardSeat& seat, size_t spare);
+       std::vector<ListRow> table, const CardSeat& seat, size_t spare);
   ~Card() override;
 
   mqb::loader::Table& to_load() { return *to_load_; }

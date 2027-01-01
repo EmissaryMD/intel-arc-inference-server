@@ -3,18 +3,22 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+
+#include "mqb/mnemosyne/kv_form.h"
 
 namespace mqb::prefill {
 namespace {
 
 uint32_t up(uint32_t v, uint32_t m) { return m <= 1 ? v : (v + m - 1) / m * m; }
 
-// A chunk's most rows for a prompt that had `to_read` rows to read.
-uint32_t chunk_rows(const Cut& cut, uint32_t to_read, uint32_t scratch) {
-  uint32_t rows = scratch;
+// The entry of the cut's rows for a prompt that had `to_read` rows to read, no chunk wider than the scratch.
+Cut::Rows rows_for(const Cut& cut, uint32_t to_read, uint32_t scratch) {
+  Cut::Rows of;
   for (const Cut::Rows& r : cut.rows)
-    if (r.from <= to_read) rows = r.rows;
-  return std::min(rows, scratch);
+    if (r.from <= to_read) of = r;
+  of.rows = std::min(of.rows, scratch);
+  return of;
 }
 
 // One run while the plan is made.
@@ -53,13 +57,15 @@ Cut cut_of(const model::Settings& settings, uint32_t cards, Pass pass, bool dete
   Cut out;
   const bool wide = pass == Pass::L0Int8 && c.wide_l0_int8;   // the pass's own table, whatever its rounding
   const auto& rows = wide ? c.wide_l0_int8->rows : c.rows;
-  for (size_t i = 0; i < rows.size(); ++i) out.rows.push_back({rows[i].from, rows[i].rows});
+  for (const model::CutRows& r : rows)
+    out.rows.push_back({.from = r.from, .rows = r.rows != 0 ? r.rows : UINT32_MAX, .even = r.even, .even_over = r.even_over, .even_least = r.even_least,
+                        .together = pass == Pass::L0Int8 ? r.together_l0_int8 : r.together});
   out.slack = c.slack;
   out.lanes = lanes_of(settings, cards);
   out.joined = c.joined;
-  out.even = c.even, out.even_from = c.even_from;
   out.multiple = own.multiple, out.by_position = c.by_position, out.whole = own.whole;
   out.runs = c.runs;
+  if (settings.prompt.state_images) out.images = settings.prompt.state_images->images, out.image_a_request = settings.prompt.state_images->a_request;
   if (own.image_back != 0) out.image_back = own.image_back;
   out.least = own.least;
   out.block = c.block, out.grid = c.grid, out.stride = c.stride, out.tail = own.tail, out.margin = own.margin;
@@ -114,6 +120,14 @@ std::string refused(const PlanAsk& ask, const Cut& cut) {
   return {};
 }
 
+Room room_for(const Cut& cut, uint32_t rows, uint32_t requests) {
+  Room r{.rows = rows, .requests = requests, .image = true};
+  if (cut.images == 0) return r;   // the state stands: any number of points waits
+  r.images = cut.image_a_request ? std::min(requests + cut.images, mnemosyne::kMaxPassRuns) : cut.images;
+  if (cut.joined) r.images = std::max(r.images, cut.lanes);
+  return r;
+}
+
 Waiting waiting(const Cut& cut, const Room& room) {
   constexpr uint32_t kAny = std::numeric_limits<uint32_t>::max();
   const uint32_t behind = !room.image ? 0 : cut.joined ? room.image_tail : cut.image_back, lanes = std::max(cut.lanes, 1u);
@@ -122,7 +136,8 @@ Waiting waiting(const Cut& cut, const Room& room) {
                           : cut.joined ? std::max(room.images / lanes, 1u) : room.images;
   // and no more than the rows of the chunk, or of the walk
   uint32_t chunk = room.rows;
-  for (const auto& r : cut.rows) chunk = std::max(chunk, r.rows);
+  for (const auto& r : cut.rows)
+    if (r.rows != kAny) chunk = std::max(chunk, r.rows);
   const uint64_t walk = uint64_t(chunk) * (cut.joined ? 1 : lanes);
   const uint64_t all = uint64_t(cut.joined ? points : 1) * behind;   // a point's, or the walk's together
   return {points, uint32_t(std::min({all, walk, uint64_t(kAny)}))};
@@ -148,6 +163,7 @@ Plan plan(const PlanAsk& ask, const Cut& cut,
 
   struct Slot {   // a chunk while it is filled: [part0, part0 + parts) of p.parts
     uint32_t walk, index, part0, parts, rows;
+    uint32_t together;   // its walk's
   };
   std::vector<Slot> slots;
   const auto rows_left = [&] {
@@ -187,18 +203,20 @@ Plan plan(const PlanAsk& ask, const Cut& cut,
       rows += lim[k];
       to_read = std::max(to_read, l.to_read);
     }
-    uint32_t cap = chunk_rows(cut, to_read, ask.room.rows);
+    const Cut::Rows how = rows_for(cut, to_read, ask.room.rows);
+    uint32_t cap = how.rows;
     if (ask.call_rows != 0)
       cap = std::min(cap, std::max<uint32_t>(std::max<uint32_t>(cut.multiple, 1), ask.call_rows / lanes));
     if (!cut.joined) rows = std::min<uint64_t>(rows, uint64_t(lanes) * cap);
-    // a chunk's rows: the lanes' even share, or the cap
-    const bool evenly = cut.even != 0 && rows >= cut.even_from && rows <= uint64_t(lanes) * cap;
-    const uint32_t share = evenly ? std::min(cap, up(uint32_t((rows + lanes - 1) / lanes), cut.even)) : cap;
+    // a chunk's rows: an even share, or the cap
+    const uint32_t over = how.even_over != 0 ? std::min(how.even_over, lanes) : lanes;
+    const bool evenly = how.even != 0 && rows >= how.even_least && rows <= uint64_t(over) * cap;
+    const uint32_t share = evenly ? std::min(cap, up(uint32_t((rows + over - 1) / over), how.even)) : cap;
     uint64_t budget = rows;
     for (uint32_t index = 0; budget != 0 && (cut.joined || index < lanes); ++index) {
-      Slot c{w, index, uint32_t(p.parts.size()), 0, 0};
+      Slot c{w, index, uint32_t(p.parts.size()), 0, 0, how.together};
       // An even walk's last chunk takes what is left. A prompt's last chunk may be the slack wider.
-      uint32_t room = evenly && index + 1 == lanes ? cap : share;
+      uint32_t room = evenly && index + 1 == over ? cap : share;
       if (!evenly && budget <= uint64_t(cap) + cut.slack && budget <= ask.room.rows) room = uint32_t(budget);
       room = uint32_t(std::min<uint64_t>(room, budget));
       uint32_t requests = 0, images = 0;
@@ -297,13 +315,31 @@ Plan plan(const PlanAsk& ask, const Cut& cut,
     if (c.index == 0) p.walks.push_back({uint32_t(i), 0});
     ++p.walks.back().chunks;
   }
+  // the rows of each walk that a launch may take together
+  std::vector<uint32_t> together(p.walks.size());
+  for (size_t w = 0; w < p.walks.size(); ++w) {
+    const Walk& of = p.walks[w];
+    bool one = of.chunks > 1 && of.chunks <= lanes;
+    std::vector<uint8_t> in_walk(K);
+    uint32_t row = 0;
+    for (const Slot& c : std::span(slots).subspan(of.chunk0, of.chunks)) {
+      const uint32_t whole = (c.rows + ask.room.together_tile - 1) / ask.room.together_tile * ask.room.together_tile;
+      one = one && row % ask.room.together_from == 0 && row + whole <= ask.room.together;
+      for (const Part& t : std::span(p.parts).subspan(c.part0, c.parts))   // where each run begins in the walk
+        one = one && (std::exchange(in_walk[t.run], uint8_t(1)) != 0 || t.pos < c.together);
+      row += c.rows;
+    }
+    together[w] = one ? row : 0;
+  }
+  const uint32_t widest = std::max(std::ranges::max(slots, {}, &Slot::rows).rows, std::ranges::max(together));
   for (const Slot& c : slots) {
     Chunk ch;
     ch.walk = c.walk, ch.index = c.index, ch.of = p.walks[c.walk].chunks, ch.rows = c.rows;
     ch.lane = c.index % p.lanes;
     ch.parts = std::span<const Part>(p.parts).subspan(c.part0, c.parts);
     ch.split = split(c.rows, ch.of);
-    ch.widest = std::ranges::max(slots, {}, &Slot::rows).rows;
+    ch.together = together[c.walk];
+    ch.widest = widest;
     for (const Part& t : ch.parts) {
       ch.heads = ch.heads || t.last;
       ch.lands = ch.lands || t.snap;
@@ -348,7 +384,7 @@ Typical typical(std::span<const Chunk> walk, uint32_t rows,
     while (2 * depth < seen / c.rows) depth *= kDeeper;
     const uint32_t n = std::max(uint32_t(rows * share / kShares), 1u);
     t.parts.push_back({.pos = uint32_t(depth) - std::min(uint32_t(depth), n / 2), .rows = n});
-    t.chunks.push_back({.walk = c.walk, .index = c.index, .lane = c.lane, .of = c.of, .rows = n, .split = split(n, c.of), .widest = rows});
+    t.chunks.push_back({.walk = c.walk, .index = c.index, .lane = c.lane, .of = c.of, .rows = n, .split = split(n, c.of), .together = c.together, .widest = rows});
   }
   for (size_t i = 0; i < t.chunks.size(); ++i) t.chunks[i].parts = {&t.parts[i], 1};
   return t;

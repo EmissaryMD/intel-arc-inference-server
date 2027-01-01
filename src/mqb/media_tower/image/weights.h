@@ -99,10 +99,10 @@ consteval Line<G> frequencies_line(Slot G::* to) {
               inv[i] = 1.0f / std::pow(float(d.tower.theta), float(2 * i) / float(d.head() / 2));
           }};
 }
-// bf16 zeros: the bias of the products that have none.
-template <class G>
+// bf16 zeros: the bias of the products that have none. `widths`: 3 where the queries', keys' and values' is one of them.
+template <class G, uint32_t widths = 1>
 consteval Line<G> zeros_line(Slot G::* to) {
-  return {.to = to, .bytes_of = [](const Desc& d) { return size_t(std::max({d.tower.width, d.tower.projector, d.out})) * 2; },
+  return {.to = to, .bytes_of = [](const Desc& d) { return size_t(std::max({widths * d.tower.width, d.tower.projector, d.out})) * 2; },
           .made = [](const Desc&, const loader::Named&, std::span<std::byte> to) { std::memset(to.data(), 0, to.size()); }};
 }
 

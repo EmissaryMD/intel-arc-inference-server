@@ -107,14 +107,16 @@ Rows embedding(Run& t, std::span<const uint32_t> ids, std::optional<float> unit)
     if (w.bits == 16) {
       const auto v = fetch(w.data, id * K, K, e.host, uint16_t{});
       std::ranges::transform(v, row.begin(), common::bf16_to_f32);
-    } else {   // two codes a byte, the low half first, a scale and an offset (f16) for each group of a row
+    } else {   // two codes a byte, the low half first, a scale and an offset (f16) for each group of a row; the model takes
+               // the unpacked row in bf16, before it norms it
       const uint32_t groups = K / w.group;
       const auto codes = fetch(w.data, id * (K / 2), K / 2, e.host, uint8_t{});
       const auto scales = fetch(w.scales, id * groups, groups, e.host, uint16_t{});
       const auto offsets = fetch(w.offsets, id * groups, groups, e.host, uint16_t{});
       for (uint32_t i = 0; i < K; ++i)
-        row[i] = (float(i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15) + common::f16_to_f32(offsets[i / w.group])) *
-                 common::f16_to_f32(scales[i / w.group]);
+        row[i] = common::bf16_to_f32(common::f32_to_bf16(
+            (float(i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15) + common::f16_to_f32(offsets[i / w.group])) *
+            common::f16_to_f32(scales[i / w.group])));
     }
     return row;
   };

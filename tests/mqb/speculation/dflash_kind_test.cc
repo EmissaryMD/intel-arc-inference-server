@@ -515,8 +515,8 @@ struct World {
     const model::CopyAsk ask{.max_len = 80, .requests = 4, .pool_pages = 40, .kv = model::KvForm::Bf16,
                              .draft_trees = true, .taps = {.row_bytes = whole ? 2 * 4 * sizeof(Tap) : 0}};
     mqb::engine::Copy::Prompt prompt;
-    prompt.cut.rows = {{0, small::kPromptRows}};
-    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3, prompt.cut.even = 8;
+    prompt.cut.rows = {{0, small::kPromptRows, 8}};
+    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3;
     prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
     prompt.split = [c = n](uint32_t rows, uint32_t) { return mqb::fiber::UbersMeerFiber::whole(c, rows); };
     prompt.waits = model::Wait::Word;
@@ -535,9 +535,9 @@ struct World {
     return {request, {id}};
   }
   uint32_t list_of(uint32_t rows, uint32_t requests, uint32_t pos, bool trees = false) {
-    const std::vector<mqb::berghain::ListFacts>& lists = copy->batch().facts().lists;
+    const std::vector<mqb::andermatt::ListFacts>& lists = copy->batch().facts().lists;
     for (uint32_t i = 0; i < lists.size(); ++i)
-      if (const mqb::berghain::ListFacts& l = lists[i]; l.rows == rows && l.trees == trees && requests >= l.least &&
+      if (const mqb::andermatt::ListFacts& l = lists[i]; l.rows == rows && l.trees == trees && requests >= l.least &&
                                                    requests <= l.most && pos >= l.from && pos < l.until)
         return i;
     CHECK(false);
@@ -546,7 +546,7 @@ struct World {
   // `chats` step together, `rows` rows each, of which the drafts up to `right` are the model's own.
   void step(std::span<Chat* const> chats, uint32_t list, uint32_t rows, uint32_t right) {
     std::vector<std::vector<uint32_t>> ids;
-    std::vector<mqb::berghain::Run> runs;
+    std::vector<mqb::andermatt::Run> runs;
     ids.reserve(chats.size());
     for (Chat* c : chats) {
       const std::vector<uint32_t> ahead = model.write(c->text, rows);
@@ -556,7 +556,7 @@ struct World {
     }
     const std::span<const uint32_t> best =
         copy->batch().verify(list_of(list, uint32_t(chats.size()), chats[0]->pos()), runs, {});
-    std::vector<mqb::berghain::Keep> keeps;
+    std::vector<mqb::andermatt::Keep> keeps;
     for (size_t i = 0; i < chats.size(); ++i) {
       const std::span<const uint32_t> b = best.subspan(i * rows, rows);
       uint32_t kept = 1;
@@ -584,10 +584,10 @@ struct World {
       ids[2 * j + 1] = (ids[2 * j + 2] + 1) % small::kVocab;
     }
     ids[7] = 1;
-    const mqb::berghain::Run run{c.request, ids, parent};
+    const mqb::andermatt::Run run{c.request, ids, parent};
     const std::span<const uint32_t> best = copy->batch().verify(list_of(8, 1, c.pos(), true), {&run, 1}, {});
     CHECK(best[0] == ids[2] && best[2] == ids[4] && best[4] == ids[6]);
-    const mqb::berghain::Keep keep{c.request, 3, best[6], path};
+    const mqb::andermatt::Keep keep{c.request, 3, best[6], path};
     c.text.insert(c.text.end(), {ids[2], ids[4], ids[6], best[6]});
     copy->batch().commit({&keep, 1});
   }

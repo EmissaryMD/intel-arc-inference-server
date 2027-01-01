@@ -1,5 +1,6 @@
 #pragma once
 // The kernels a part of a model binds on one card, by binary and entry: each loaded at its first use and kept.
+#include <concepts>
 #include <filesystem>
 #include <format>
 #include <map>
@@ -17,9 +18,11 @@ namespace mqb::blocks {
 
 class KernelSet {
  public:
-  // `of_several`: the card is one of several that share the model, which may have binaries of their own with the same
-  // entries and bytes (kernels::variant_for).
-  KernelSet(l0::Context& ctx, bool of_several) : ctx(ctx), of_several_(of_several) {}
+  // `cards`: how many share the model (1 too where the names given say it already); where they are several there may be
+  // binaries of their own with the same entries and bytes (kernels::variant_for).
+  KernelSet(l0::Context& ctx, uint32_t cards) : ctx(ctx), of_several_(cards > 1) {}
+  template <std::same_as<bool> B>
+  KernelSet(l0::Context& ctx, B) = delete;   // true would be one card
 
   static bool built(const std::string& bin) { return std::filesystem::exists(kernels::path(bin)); }
   // A kernel a start cannot do without: throws where this build has none, naming it and what asked for it.

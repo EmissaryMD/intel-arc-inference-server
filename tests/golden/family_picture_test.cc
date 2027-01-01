@@ -9,23 +9,36 @@
 //   2  behind the prompt, and behind each of the judge's ids as long as the three runs agree: over the ids all three
 //      have among their five best, a logit lies from the judge's at most kTimes the bf16 run's from the fp32 run's
 //   3  the greedy text is the judge's or the bf16 run's, up to the first id those two bars could turn
+//
+//   family_picture_test <snapshot> <folder> <case>... --rows N and family_run.h's options
+// The answer behind the rows of a picture made elsewhere, for the question whether a tower's rounding turns it: no tower is
+// loaded and nothing is judged. <folder>/<case> is a case of the model's vision reference (case.json, out.f32, out.bf16,
+// out.sum32 where it was asked for, and out.card where its card test has written it) with prompt.ids beside it: the whole prompt with the picture's tokens in
+// it, as a server wrote it, and the ids the answer opens with. For each form of the rows there: N greedy ids and how far
+// each one's logit lies above the second best. --stepped K: once with each count of
+// the last ids up to K as steps behind the prompt, as those are that a server writes for the model, and how far the ten
+// best logits lie from those behind the whole prompt.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "check.h"
+#include "common/bf16.h"
 #include "common/json.h"
 #include "golden/family_run.h"
+#include "kernels/media/kernels.h"
 #include "mqb/media_tower/start.h"
 
 namespace {
@@ -150,17 +163,109 @@ bool judged(Run& t, const std::shared_ptr<const mqb::media_tower::Placed>& p, co
   if (!right) std::printf("  FAIL: neither run's text\n");
   return ok && right;
 }
+// The prompt as the chat format writes it: one pad a picture, none of the ids that stand around its rows and between its lines.
+Ids one_pad(const Ids& ids, const mqb::media_tower::Layout& layout) {
+  Ids one;
+  size_t pads = 0;
+  for (const uint32_t id : ids) {
+    const bool around = id != 0 && (id == layout.wrap.first || id == layout.wrap.second || id == layout.line);
+    if (!around && !(id == layout.pad && pads++ != 0)) one.push_back(id);
+  }
+  CHECK(pads != 0);
+  return one;
+}
+
+int answers(Args& args, const fs::path& folder, uint32_t most, uint32_t stepped) {
+  const std::string dir = snapshot_of(args);
+  const cli::Checkpoint checkpoint(dir);
+  const auto units = family_of(args, checkpoint).media({.dir = dir, .served = dir});
+  CHECK(units != nullptr);
+  const mqb::media_tower::Layouts layouts{units->info().layout};
+  struct Case {
+    std::string name;
+    Ids ids;
+    mqb::media_tower::Grid grid;
+  };
+  std::vector<Case> cases;
+  size_t longest = 0;
+  for (size_t i = 2; i < args.files.size(); ++i) {
+    const fs::path at = folder / args.files[i];
+    const common::json::Value v = mqb::loader::read_json((at / "case.json").string());
+    const auto side = [&](size_t a) { return uint32_t(v.at("grid").arr().at(a).num()) / kernels::media::kMerge; };
+    cases.push_back({args.files[i], read_ids((at / "prompt.ids").string()), {.t = 1, .h = side(1), .w = side(2)}});
+    longest = std::max(longest, cases.back().ids.size());
+  }
+  if (args.requests == 0) args.requests = 1;
+  Run t(args, uint32_t(longest) + most + 16, 1, /*media=*/true);
+  for (const Case& c : cases)
+    for (const char* const form : {"fp32", "bf16", "sum32", "card"}) {
+      const fs::path file = folder / c.name / (std::string("out.") + (form == std::string("fp32") ? "f32" : form));
+      if (!fs::exists(file)) continue;
+      std::ifstream in(file, std::ios::binary);
+      const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      auto values = std::make_shared<std::vector<uint16_t>>(size_t(c.grid.rows()) * units->info().width);
+      const bool wide = file.extension() == ".f32";
+      CHECK_EQ(bytes.size(), values->size() * (wide ? 4 : 2));
+      if (!wide) std::memcpy(values->data(), bytes.data(), bytes.size());
+      for (size_t k = 0; wide && k < values->size(); ++k) {
+        float f;
+        std::memcpy(&f, &bytes[k * 4], 4);
+        (*values)[k] = common::f32_to_bf16(f);
+      }
+      const mqb::media_tower::Rows rows{.grid = c.grid, .bf16 = values};
+      const auto placed = std::make_shared<const mqb::media_tower::Placed>(
+          mqb::media_tower::place(one_pad(c.ids, layouts[0]), {&rows, 1}, layouts));
+      CHECK(placed->ids == c.ids);
+      std::vector<float> whole;   // the row behind the prompt without a step
+      for (uint32_t steps = 0; steps <= stepped; ++steps) {
+        t.reset(0);
+        t.media(0, placed);
+        const std::span<const uint32_t> ids = placed->ids;
+        const size_t read = ids.size() - steps;
+        const mqb::prefill::Run run{.request = 0, .ids = ids.first(read), .last = true};
+        t.read({&run, 1});
+        uint32_t id = t.head(0);
+        std::vector<float> row(t.cards().facts().vocab);
+        t.conductor().read_head(0, row.data(), row.size());
+        if (steps != 0) t.conductor().set_pending(0, ids[read]);
+        for (size_t k = read; k < ids.size(); ++k) id = t.one(0, ids[k], &row, k + 1 < ids.size() ? &ids[k + 1] : nullptr);
+        if (steps == 0) whole = row;
+        std::vector<uint32_t> top(row.size());
+        std::iota(top.begin(), top.end(), 0u);
+        std::ranges::partial_sort(top, top.begin() + 10, std::greater{}, [&](uint32_t i) { return whole[i]; });
+        double far = 0, mean = 0;   // of the ten best behind the whole prompt, what their logits share left out
+        for (int k = 0; k < 10; ++k) mean += (row[top[k]] - whole[top[k]]) / 10;
+        for (int k = 0; k < 10; ++k) far = std::max(far, std::abs(row[top[k]] - whole[top[k]] - mean));
+        std::printf("%s, rows of %s, %u steps, %.2f from the whole prompt:", c.name.c_str(), form, steps, far);
+        for (uint32_t n = 0; n < most; ++n) {
+          const float best = row[id];
+          row[id] = -INFINITY;
+          const uint32_t second = uint32_t(std::ranges::max_element(row) - row.begin());
+          std::printf(" %u(%.2f over %u)", id, best - row[second], second);
+          if (n + 1 < most) id = t.one(0, id, &row);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+      }
+    }
+  std::printf("family_picture_test ok\n");
+  return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string judge = "fp32";
+  uint32_t rows = 0, stepped = 0;
   Args args(argc, argv, [&](int& i) {
-    if (std::string(argv[i]) != "--judge" || i + 1 >= argc) return false;
-    judge = argv[++i];
+    const std::string a = argv[i];
+    if ((a != "--judge" && a != "--rows" && a != "--stepped") || i + 1 >= argc) return false;
+    if (a == "--judge") judge = argv[++i];
+    else (a == "--rows" ? rows : stepped) = uint32_t(std::stoul(argv[++i]));
     return true;
   });
   CHECK(args.files.size() >= 3);
   const fs::path folder = args.files[1];
+  if (rows != 0) return answers(args, folder, rows, stepped);
   struct Case {
     std::string name;
     Reference bf16, fp32, judge;

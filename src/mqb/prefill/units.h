@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "mqb/fiber/ubers_meer_fiber.h"
@@ -40,14 +41,18 @@ class PromptUnits {
   // allocates or records for the call.
   virtual void begin(const Plan& plan, std::span<const Run> runs) = 0;
 
+  // The kinds of products the calls from now on multiply in int8, in place of the settings' choice (prompt.int8_products). Told
+  // between two calls of an int8 pass; only kinds change that the plug-in has both ways (Plug::both_ways).
+  virtual void int8_kinds(model::Forms<model::ProductKind> kinds) { (void)kinds; }
+
   // The rows of a prompt that the host brings while the cards read it (host_rows.h); null: the model reads none. Asked once,
   // of the first card. A part then says where its rows will lie (Part::brought), and the unit that reads them waits for them
   // (arrive).
   virtual HostSource* host_rows() { return nullptr; }
 
   // What is true of the chunk's units, the same on every card (order.h): asked before begin(), once a value of
-  // Chunk::cuts. From them XMXCaesar finds the order of the chunks in flight, and how far they are cut. One card: a chunk
-  // is one unit. Where a card computes one alone, asked too for chunks of no call (cut.h, typical()), which have rows, a split
+  // Chunk::cuts. From them XMXCaesar finds the order of the chunks in flight, and how far they are cut. One card
+  // may have a chunk as one unit, where its launches take what a crossing would part. Where a card computes one alone, asked too for chunks of no call (cut.h, typical()), which have rows, a split
   // and parts of a position and rows, and nothing else.
   virtual std::vector<Unit> units(const Chunk& chunk) const {
     (void)chunk;
@@ -69,6 +74,15 @@ class PromptUnits {
   // of files over the embedding (files_over), a snapshot image behind the layer whose state a later part or chunk rewrites (Part::snap),
   // the taps of Part::tap0 on into the staging, the hidden rows a head reads.
   virtual bool unit(const Chunk& chunk, uint32_t unit, At& at) = 0;
+
+  // Told in front of unit(), of a unit that states Unit::together and in a walk whose order has such calls (Order::takes): the
+  // chunks whose rows its launches take, all of the walk, whose units before this one are recorded; what crossed of the
+  // others is waited for through At::of. None: a unit before took the chunk's rows, and only what stands behind
+  // the launches is recorded, such as its crossing.
+  virtual void together(std::span<const Chunk> chunks) {
+    (void)chunks;
+    throw std::logic_error("prompt units: a call of several chunks' rows, and the model has none");
+  }
 
   // Whether the chunks of walk `walk` have tails (every card the same).
   virtual bool tails(const Plan& plan, uint32_t walk) const {

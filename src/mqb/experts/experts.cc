@@ -50,10 +50,11 @@ void Experts::lend(const Tier& tier, Walks walks, const std::vector<Region>& scr
     lend_->lend_request(requests_.back().group);
   }
   moved();
-  Held h{.card = ctx_.index(), .source = tier.source, .all = size_t(tier.layers) * tier.experts,
+  Held h{.card = ctx_.index(), .source = tier.source,
          .segments = lend_->segs_.size(), .lent = lend_->copies.size() / 2, .narrow = walks.narrow,
          .requests = requests_.size()};
-  for (uint32_t l = 0; l < tier.layers; ++l) h.resident += tier.n_vram(l);
+  for (uint32_t l = 0; l < tier.layers; ++l)
+    if (tier.away.empty() || !tier.away[l]) h.all += tier.experts, h.resident += tier.n_vram(l);
   for (const auto& g : lend_->segs_) h.in_segments += g.copies.size() / 2;
   for (const auto& g : lend_->reqs_) h.in_requests += g.copies.size() / 2;
   // a copy's class says which prompts leave it where it lies: two blocks an expert
@@ -107,9 +108,7 @@ void Experts::left(uint32_t request) {
 
 namespace {
 uint32_t widest(const prefill::Plan& plan) {
-  uint32_t rows = 0;
-  for (const prefill::Chunk& c : plan.chunks) rows = std::max(rows, c.rows);
-  return rows;
+  return plan.chunks.empty() ? 0 : plan.chunks.front().widest;
 }
 }  // namespace
 

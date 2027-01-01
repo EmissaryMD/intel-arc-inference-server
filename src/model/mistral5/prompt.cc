@@ -11,6 +11,7 @@
 #include "mqb/blocks/launch_list.h"
 #include "mqb/blocks/linear.h"
 #include "mqb/blocks/slot_matrix.h"
+#include "mqb/blocks/step_product.h"
 #include "mqb/prefill/cut.h"
 #include "mqb/prefill/inputs.h"
 
@@ -44,7 +45,7 @@ size_t slab_bytes(const Dims& s) {
 uint32_t turn_most(const Dims& s) { return kMistral5.prompt.choice_rows->at(s.at.cards).rows; }
 
 // The most runs' parts of a chunk, and the blocks its rows go through a delta net's state in (0: one by one).
-size_t parts_most(const Dims& s) { return s.requests + kImages; }
+size_t parts_most(const Dims& s) { return Prompt::room_of(s).parts(); }
 size_t blocks_most(const Dims& s, uint32_t rows) {
   const auto& tokens = kMistral5.prompt.delta_blocks;
   return tokens ? mqb::blocks::blocks_most(rows, parts_most(s), *tokens) : 0;
@@ -61,7 +62,7 @@ struct MixerRoom {
     in = c(R * d.hidden * kBf16);
     fp8 = c(sparse ? R * d.hidden * kBf16 : 0);
     turned = c(s.hadamard != 0 ? R * d.hidden * kBf16 : 0);
-    // the first block's holds the rows too (Walk::start): bf16, less than its outputs in fp32 on every split
+    // the first block's holds the rows too (Walk::first_rows): bf16, less than its outputs in fp32 on every split
     y = c(R * std::max(g.outputs(), sparse ? TokenAttention::kProducts : 0) * kF32);
     gates = c(R * std::max(g.gates(), sparse ? TokenAttention::kKeyProducts : 0) * kF32);
     slab = c(slab_bytes(s));
@@ -87,15 +88,13 @@ struct MixerRoom {
   }
 };
 
-ExpertShape expert_shape(const Dims& s) { return {.experts = s.d.experts.count, .per_row = s.d.experts.top}; }
-
 struct ExpertsRoom {
   void *router, *in, *routes, *inner, *out, *slab;
   ExpertTable table;
   ExpertsRoom(Carve& c, const Dims& s, uint32_t rows) {
     const Mistral5Desc& d = s.d;
     const size_t R = whole_tiles(rows), E = d.experts.count;
-    const ExpertShape shape = expert_shape(s);
+    const ExpertShape shape = s.routed.form(0).shape(mqb::experts::widths(s.routed, 0, s.at.cards));
     const size_t sorted = size_t(shape.tiles(rows)) * shape.tile;
     router = c(R * s.router_n() * kF32);
     in = c(R * d.experts.hidden * kBf16);
@@ -107,7 +106,7 @@ struct ExpertsRoom {
     table.pairs = c(R * d.experts.top * kU32);
     table.items = c(size_t(shape.items(rows)) * 16);
     slab = c(slab_bytes(s));
-    inner = c(sorted * s.experts().inter * kBf16);
+    inner = c(sorted * mqb::experts::widest(s.routed, s.at.cards) * kBf16);
     out = c(sorted * d.experts.hidden * kF32);
   }
 };
@@ -164,10 +163,10 @@ size_t tables_bytes(const Dims& s, uint32_t rows) {
 }
 
 LaneSizes lane_sizes(const Dims& s) {
-  const size_t R = whole_tiles(s.prompt_rows), H = s.d.hidden, L = s.d.experts.hidden, peers = s.at.cards > 1 ? 2 : 0;
+  const size_t R = whole_tiles(s.prompt_rows), H = s.d.hidden, L = s.d.experts.hidden, others = s.at.cards - 1;
   return {.ids = R * kU32, .words = R * sizeof(RowWords), .tables = tables_bytes(s, s.prompt_rows),
           .streams = R * s.d.streams * H * kBf16, .experts_in = R * H * kBf16, .update = R * H * kBf16,
-          .update_peer = peers * R * H * kBf16, .latent = R * L * kBf16, .latent_peer = peers / 2 * R * L * kBf16};
+          .update_peer = 2 * others * R * H * kBf16, .latent = R * L * kBf16, .latent_peer = others * R * L * kBf16};
 }
 
 void* offset(void* p, size_t bytes) { return p ? static_cast<std::byte*>(p) + bytes : nullptr; }
@@ -177,7 +176,7 @@ void* offset(void* p, size_t bytes) { return p ? static_cast<std::byte*>(p) + by
 Prompt::Prompt(Share& c, mqb::prefill::StateImages::Memory& images, mqb::experts::Experts* experts, l0::CmdList& list, void* best,
                void* best_host)
     : c_(c), experts_(experts), list_(list), best_(best), best_host_(best_host), units_(chunk_units(c.s.d)),
-      state_(c.state_rows()), images_(c.ctx, state_images(c.state_bytes()), images),
+      state_(c.state_rows()), images_(c.ctx, state_images(c.state_bytes(), room_of(c.s).images), images),
       lanes_(mqb::prefill::lanes_of(kMistral5, c.s.at.cards)) {
   const auto card = [](std::string_view) { return l0::MemKind::Device; };
   for (Lane& l : lanes_) gs::allocate<l0::Mem>(c.ctx, l.b, lane_sizes(c.s), card);
@@ -195,7 +194,9 @@ size_t Prompt::bytes(const Dims& s) {
 }
 
 mqb::prefill::Room Prompt::room_of(const Dims& s) {
-  return {.rows = s.prompt_rows, .requests = s.requests, .image = true, .images = kImages};
+  mqb::prefill::Room r = mqb::prefill::room_for(s.cut, s.prompt_rows, s.requests);
+  r.together = s.prompt_rows, r.together_from = 64, r.together_tile = DenseProduct::kTile;
+  return r;
 }
 
 mqb::speculation::TappedPrompts::Facts Prompt::taps_of(const Dims& s) {
@@ -349,6 +350,7 @@ struct Prompt::Walk {
   Lane& lane;
   At& cross;
   const uint32_t u;
+  const std::span<const mqb::prefill::Chunk> call;   // the chunks whose rows the experts' launches take; none: another's did
   Share& c = p.c_;
   const Dims& s = c.s;
   const Mistral5Desc& d = s.d;
@@ -364,36 +366,43 @@ struct Prompt::Walk {
   const void* table(size_t at_bytes) const { return at(lane.b.tables, at_bytes); }
   const void* words(uint32_t row0 = 0) const { return at(lane.b.words, row0 * sizeof(RowWords)); }
 
-  PromptLinear unpacked(const Slot& m, void* slab, Sums out = Sums::F32, uint32_t pitch = 0) const {
-    return {.w = matrix(m), .product = {.out = out, .in_pitch = pitch}, .direct_most = mqb::prefill::direct_rows(kMistral5, s.at.cards), .slab = slab};
+  // A chunk's product with `m` over the bf16 rows at `x`, `pitch` values from a row to the next (0: the matrix's inputs). `slab`: the
+  // unit's room to unpack its columns. `n`: the rows, the chunk's.
+  PromptProduct product(const Slot& m, const void* x, void* slab, Sums out = Sums::F32, uint32_t pitch = 0) const {
+    return product(m, x, slab, out, pitch, rows);
   }
-  auto unpack(const Matrix& m) const {
-    return [this, packed = RowsLinear{m}](void* to, uint32_t n0, uint32_t n) { packed.unpack(c.kernels, launch, to, n0, n); };
+  PromptProduct product(const Slot& m, const void* x, void* slab, Sums out, uint32_t pitch, uint32_t n) const {
+    PromptProduct of = PromptProduct::of(s.forms, {}, matrix(m), n, {.bf16 = const_cast<void*>(x)},
+                                         {.dense = {.out = out, .in_pitch = pitch}, .any_form = true});
+    of.slabs.slab = slab;
+    return of;
   }
-  // A product over the chunk's rows. A matrix that is no whole tiles of columns is read as it lies, one in int4 by a short
-  // chunk too (the settings' prompt.direct_rows), any other unpacked.
-  void linear(const Slot& m, const void* x, void* y, void* slab, Sums out = Sums::F32, uint32_t pitch = 0) const {
-    const RowsLinear packed{matrix(m)};
-    if (m.N % DenseProduct::kTile != 0) return packed.record(c.kernels, launch, rows, x, y, pitch);
-    unpacked(m, slab, out, pitch).record(c.kernels, launch, unpack(packed.w), rows, whole_tiles(rows), x, y, m.N);
+  void linear(const Slot& m, const void* x, void* y, void* slab, Sums out = Sums::F32) const {
+    product(m, x, slab, out).record(c.kernels, launch, rows, whole_tiles(rows), y);
   }
 
   // --- between the cards ---
-  // Which card has a part of the update of unit `n`: every one, but of a sparse attention the one that holds it.
-  bool sends(uint32_t n, uint32_t card) const {
+  // The one card that has a part of what unit `n` computes, of a sparse attention or of experts that lie whole on it; nothing:
+  // every card has one.
+  std::optional<uint32_t> only(uint32_t n) const {
     const ChunkUnit& x = p.units_[n];
-    if (x.kind != ChunkUnit::Kind::Mixer || d.blocks[x.block].mixer != Mixer::Sparse) return true;
-    return Fiber::layer_card(d.blocks[x.block].mixer_at, s.at.cards) == card;
+    const Block& of = d.blocks[x.block];
+    if (x.kind == ChunkUnit::Kind::Experts) return c.experts.sums_of(of.feed_at);
+    if (x.kind != ChunkUnit::Kind::Mixer || of.mixer != Mixer::Sparse) return std::nullopt;
+    return Fiber::layer_card(of.mixer_at, s.at.cards);
+  }
+  bool sends(uint32_t n, uint32_t card) const { return only(n).value_or(card) == card; }
+  bool another_sends(uint32_t n) const {
+    for (uint32_t r = 0; r < s.at.cards; ++r)
+      if (r != s.at.rank && sends(n, r)) return true;
+    return false;
   }
   Fiber::Crossing crossing(uint32_t n) const {
     const ChunkUnit& x = p.units_[n];
     const bool latent = x.kind == ChunkUnit::Kind::Experts;
-    std::vector<Fiber::Copy> all = chunk.split.to_others({0, rows});
-    std::erase_if(all, [&](const Fiber::Copy& e) { return !sends(n, e.from); });
-    // Two landings in turn: a card sends into one again only behind the arrival of the update between, which the other card
-    // sent when it had read this one.
+    std::vector<Fiber::Copy> all = Fiber::sent_by(only(n), chunk.split.to_others({0, rows}));
     const size_t row = size_t(latent ? d.experts.hidden : d.hidden) * kBf16;
-    const size_t landing = latent ? 0 : size_t(x.update % 2) * whole_tiles(s.prompt_rows) * row;
+    const size_t landing = latent ? 0 : size_t(Fiber::landing_of(x.update)) * whole_tiles(s.prompt_rows) * row;
     return {n, 0, std::move(all), {{latent ? kLatent : kUpdate, latent ? kLatentPeer : kUpdatePeer, 0, landing, row}}, Fiber::Dst::Free};
   }
   // The update that unit `n` computed, for the launch that writes it.
@@ -405,8 +414,8 @@ struct Prompt::Walk {
     const auto* const mix = static_cast<const float*>(of.mix.ptr());
     Streams::Write a{.gain = mix + size_t(gain) * 4, .keep = mix + (size_t(gain) + 1) * 4};
     if (sends(n, s.at.rank)) a.own = at(lane.b.update);
-    if (s.at.cards > 1 && sends(n, Fiber::other(s.at.rank, s.at.cards)))
-      a.peer = at(lane.b.update_peer, size_t(x.update % 2) * whole_tiles(s.prompt_rows) * d.hidden * kBf16);
+    if (another_sends(n))
+      a.peer = at(lane.b.update_peer, size_t(Fiber::landing_of(x.update)) * whole_tiles(s.prompt_rows) * d.hidden * kBf16);
     if (!a.own) std::swap(a.own, a.peer);
     return a;
   }
@@ -437,16 +446,14 @@ struct Prompt::Walk {
     const uint32_t slot = s.tap_slot(l);
     if (slot == UINT32_MAX) return;
     const size_t row = size_t(d.hidden) * kBf16;
-    for (const mqb::prefill::Part& part : chunk.parts)
-      if (uint8_t* const to = p.taps_.at(chunk, part))
-        record_tap(c, part.rows - part.tap0, static_cast<const std::byte*>(from) + (part.row0 + part.tap0) * row,
-                   to + s.tap_rows().at(0, slot), list);
+    for (const mqb::speculation::TappedPrompts::Tap& t : p.taps_.of(chunk))
+      record_tap(c, t.rows.count, static_cast<const std::byte*>(from) + t.rows.first * row, t.to + s.tap_rows().at(0, slot), list);
   }
 
   // --- the units ---
   // What the rows start from: the embedding by their ids; where files' rows stand among them, the chunk's rows laid out in
   // `to`, bf16 [rows][hidden], theirs over their ids' own.
-  Streams::Start start(void* to) const {
+  Streams::Start first_rows(void* to) const {
     const Streams::Start ids{c.embed, at(lane.b.ids)};
     if (chunk.files.empty()) return ids;
     streams.plain(c.kernels, launch, rows, {.start = ids, .sum = to});
@@ -460,10 +467,9 @@ struct Prompt::Walk {
     lane.ahead.reset();
     const std::optional<mqb::experts::View> reads = p.experts_ ? p.experts_->reads(chunk) : std::nullopt;
     if (!reads) return;
-    lane.ahead.emplace(*reads, 0, d.expert_blocks(), d.experts.count,
-                       [&l = lane](const std::function<void(ze_command_list_handle_t)>& f) {
-                         l.at->beside([&](void* to) { f(static_cast<ze_command_list_handle_t>(to)); });
-                       });
+    lane.ahead.emplace(c.experts.reader(*reads, [&l = lane](const std::function<void(ze_command_list_handle_t)>& f) {
+      l.at->beside([&](void* to) { f(static_cast<ze_command_list_handle_t>(to)); });
+    }));
     lane.ahead->begin();
   }
 
@@ -472,7 +478,7 @@ struct Prompt::Walk {
     const NormsAt n = NormsAt::of(d);
     const Block& b = block();
     const bool moe = b.feed == Feed::Experts, here = s.sparse_here(b);
-    streams.step(c.kernels, launch, rows, at(lane.b.streams), u == 0 ? start(r.y) : Streams::Start{},
+    streams.step(c.kernels, launch, rows, at(lane.b.streams), u == 0 ? first_rows(r.y) : Streams::Start{},
                  u == 0 ? Streams::Write{} : write(u - 1), read(Mix::ReadMixer, n.mixer, r.in, here ? r.fp8 : nullptr),
                  moe ? read(Mix::ReadExperts, n.experts, at(lane.b.experts_in), nullptr) : Streams::Read{});
     tap(unit().block, r.in);
@@ -482,31 +488,20 @@ struct Prompt::Walk {
     cross.send(crossing(u));
   }
   void delta(const MixerRoom& r, uint32_t delta_at) {
-    const DeltaProduct g = s.delta();
-    const auto memory = c.delta_memory(delta_at);
-    const DeltaProduct::Rows kept{r.raw, r.mixed, r.decay};
-    const void* const small = w().delta_small.ptr();
     const auto turned = [&](const Slot& m, const void* x) { return HadamardRows::record(c.kernels, launch, rows, matrix(m), x, r.turned); };
     const void* const x = turned(w().delta_in, r.in);   // the gates read the same rows
     linear(w().delta_in, x, r.y, r.slab);
     linear(w().delta_gates, x, r.gates, r.slab);
-    g.rows(c.kernels, launch, rows, words(), r.y, r.gates, small, memory, kept);
-    const DeltaProduct::Blocks blocks{kMistral5.prompt.delta_blocks.value_or(0), staged.blocks_n, table(staged.blocks), r.made};
-    if (blocks.n != 0) g.prepare(c.kernels, launch, blocks, kept);
-    for (uint32_t i = 0; i < staged.waves.size(); ++i) {
-      const Laid::Wave& wave = staged.waves[i];
-      if (blocks.n != 0) g.walk_blocks(c.kernels, launch, wave.n, table(wave.runs), table(wave.spans), blocks, memory, kept, r.walked);
-      else g.walk(c.kernels, launch, wave.n, words(), table(wave.runs), nullptr, memory, kept, r.walked);
-      g.keep(c.kernels, launch, wave.n, words(), table(wave.runs), nullptr, memory, kept);
-      keep(2 * delta_at, i);
-      keep(2 * delta_at + 1, i);
-    }
-    g.gate(c.kernels, launch, rows, r.walked, r.y, small, r.out);
+    std::vector<DeltaProduct::Turn> turns;
+    for (const Laid::Wave& wave : staged.waves) turns.push_back({wave.n, table(wave.runs), table(wave.runs), table(wave.spans)});
+    s.delta().pass(c.kernels, launch, rows, words(), r.y, r.gates, w().delta_small.ptr(), c.delta_memory(delta_at), {r.raw, r.mixed, r.decay},
+                   turns, {kMistral5.prompt.delta_blocks.value_or(0), staged.blocks_n, table(staged.blocks), r.made}, r.walked, r.out,
+                   [&](uint32_t turn) { keep(2 * delta_at, turn), keep(2 * delta_at + 1, turn); });
     linear(w().delta_out, turned(w().delta_out, r.out), at(lane.b.update), r.slab, Sums::Bf16);
   }
   void sparse(const MixerRoom& r, uint32_t sparse_at) {
     const TokenAttention& a = Dims::kLayer;
-    const TokenAttention::Cache cache = c.pool[sparse_at].cache();
+    const TokenAttention::Cache cache = c.pool[sparse_at];
     const auto* const small = static_cast<const std::byte*>(w().index_small.ptr());
     linear(w().sparse_in, r.fp8, r.y, r.slab);
     linear(w().index_kw, r.in, r.gates, r.slab);
@@ -527,31 +522,33 @@ struct Prompt::Walk {
 
   void experts() {
     const ExpertsRoom r(room, s, s.prompt_rows);
-    const ExpertWidths widths = s.experts();
-    const LatentExperts form;
+    const uint32_t layer = block().feed_at;
+    uint32_t all = 0;
+    for (const mqb::prefill::Chunk& k : call) all += k.rows;
+    if (all == 0) return cross.send(crossing(u));
+    ExpertChunk e = c.experts.chunk(layer, all);
     ListRecorder to(list, c.kernels);
-    linear(w().router, at(lane.b.experts_in), r.router, r.slab);
-    LatentExperts::enter(to, widths, rows, r.router, r.in);
-    const ExpertRouter router = LatentExperts::router(widths, rows, r.router, w().bias.ptr(), false);
-    to.run(router.bind, args(router.logits, router.bias, r.routes));
-    ExpertChunk e;
-    e.rows = rows;
-    if (const auto& laid = kMistral5.prompt.laid_rows) e.laid_from = laid->at(s.at.cards).rows;
-    e.widths = widths;
-    e.weights = {.table = w().expert_row, .format = &form};
-    e.shape = expert_shape(s);
-    e.sort = {.binary = "experts_prompt_sort_E" + std::to_string(widths.experts) + "_T" + std::to_string(widths.chosen),
-              .lanes = std::min(widths.experts, 256u)};
+    // each chunk's rows behind the ones before
+    const auto each = [&](auto&& f) {
+      uint32_t row = 0;
+      for (const mqb::prefill::Chunk& k : call) f(p.lane_of(k).b, row, k.rows), row += k.rows;
+    };
+    if (!e.away)
+      each([&](const LaneBuffers& b, uint32_t row, uint32_t n) {
+        void* const logits = offset(r.router, size_t(row) * s.router_n() * kF32);
+        product(w().router, at(b.experts_in), r.slab, Sums::F32, 0, n).record(c.kernels, launch, n, whole_tiles(n), logits);
+        LatentExperts::enter(to, e.widths, n, logits, offset(r.in, size_t(row) * d.experts.hidden * kBf16));
+        c.experts.route(layer, n, logits, offset(r.routes, size_t(row) * ExpertStep::kRouteWords * kU32), to);
+      });
     e.table = r.table;
-    e.listed = e.items();
     e.in = r.in;
     e.routes = r.routes;
     e.inner = r.inner;
     e.out = r.out;
     e.ahead = lane.ahead ? &*lane.ahead : nullptr;
-    e.layer = block().feed_at;
+    if (e.ahead) e.ahead->takes(call.size() > 1);
     ExpertLayer::chunk(e, to);
-    LatentExperts::sum(to, e, at(lane.b.latent));
+    if (!e.away) each([&](const LaneBuffers& b, uint32_t row, uint32_t n) { LatentExperts::sum(to, e, row, n, at(b.latent)); });
     cross.send(crossing(u));
   }
 
@@ -561,16 +558,17 @@ struct Prompt::Walk {
     const bool moe = block().feed == Feed::Experts;
     streams.step(c.kernels, launch, rows, at(lane.b.streams), {}, write(moe ? u - 2 : u - 1), read(Mix::ReadFeed, n.feed, nullptr, r.in), {});
     const Slot &up = moe ? w().shared_up : w().dense_up, &down = moe ? w().shared_down : w().dense_down;
-    streams.product(c.kernels, launch, unpack(matrix(up)), unpacked(up, r.slab), DenseProduct::End::SquaredRelu,
-                    kMistral5.prompt.activation_in_product.at(s.at.cards), false, rows, whole_tiles(rows), r.in, r.inner, r.inner_in);
+    streams.product(c.kernels, launch, s.forms, product(up, r.in, r.slab), DenseProduct::End::SquaredRelu, rows, whole_tiles(rows), r.inner, r.inner_in);
     linear(down, r.inner_in, moe ? r.part : at(lane.b.update), r.slab, moe ? Sums::F32 : Sums::Bf16);
     if (moe) {
       ListRecorder to(list, c.kernels);
       cross.arrive(crossing(u - 1));
-      LatentExperts::norm(to, s.experts(), rows, at(lane.b.latent), at(lane.b.latent_peer), static_cast<const std::byte*>(w().norms.ptr()) + n.latent, r.latent);
-      streams.product(c.kernels, launch, unpack(matrix(w().latent_up)), unpacked(w().latent_up, r.slab, Sums::F32, d.experts.hidden),
-                      DenseProduct::End::Added, kMistral5.prompt.sum_in_product->at(s.at.cards), false, rows, whole_tiles(rows),
-                      offset(r.latent, s.at.first(d.experts.hidden) * kBf16), r.more, at(lane.b.update), r.part);
+      const void *own = sends(u - 1, s.at.rank) ? at(lane.b.latent) : nullptr,
+                 *peer = another_sends(u - 1) ? at(lane.b.latent_peer) : nullptr;
+      if (!own) std::swap(own, peer);
+      LatentExperts::norm(to, c.experts.widths(block().feed_at), rows, own, peer, static_cast<const std::byte*>(w().norms.ptr()) + n.latent, r.latent);
+      const PromptProduct more = product(w().latent_up, offset(r.latent, s.at.first(d.experts.hidden) * kBf16), r.slab, Sums::F32, d.experts.hidden);
+      streams.product(c.kernels, launch, s.forms, more, DenseProduct::End::Added, rows, whole_tiles(rows), r.more, at(lane.b.update), r.part);
     }
     cross.send(crossing(u));
   }
@@ -591,7 +589,7 @@ struct Prompt::Walk {
     const NormsAt n = NormsAt::of(d);
     const uint32_t pitch = 2 * d.hidden;
     streams.copy(c.kernels, launch, staged.start_n, at(c.state.hidden), r.hidden, table(staged.start));
-    streams.plain(c.kernels, launch, rows, {.start = start(r.part), .a = {.norm = norms, .fp8 = r.pair}, .pitch = pitch});
+    streams.plain(c.kernels, launch, rows, {.start = first_rows(r.part), .a = {.norm = norms, .fp8 = r.pair}, .pitch = pitch});
     streams.plain(c.kernels, launch, rows,
                   {.start = {r.hidden, table(staged.hidden)}, .a = {.norm = norms + d.hidden, .fp8 = offset(r.pair, row)}, .pitch = pitch});
     linear(w.fuse, r.pair, r.part, r.slab);
@@ -600,7 +598,7 @@ struct Prompt::Walk {
     linear(w.block.sparse_in, r.fp8, r.y, r.slab);
     linear(w.block.index_kw, r.in, r.gates, r.slab);
     Dims::kDraftLayer.store(c.kernels, launch, rows, table(staged.behind), c.pages->ptr(), r.y, r.gates, nullptr,
-                            static_cast<const std::byte*>(w.block.index_small.ptr()) + IndexSmall::of(d).k_weight, c.pool.back().cache(), {});
+                            static_cast<const std::byte*>(w.block.index_small.ptr()) + IndexSmall::of(d).k_weight, c.pool.back(), {});
     // a request's hidden row at each of its points, then at its last row
     size_t to = 0;
     std::vector<mqb::mnemosyne::CopyPiece> none;
@@ -616,14 +614,18 @@ struct Prompt::Walk {
 std::vector<mqb::prefill::Unit> Prompt::units(const mqb::prefill::Chunk& chunk) const {
   uint64_t seen = 0;
   for (const mqb::prefill::Part& p : chunk.parts) seen += p.rows * (uint64_t(p.pos) + p.rows / 2);
-  return unit_facts(c_.s.d, units_, {.rows = chunk.rows, .cards = c_.s.at.cards, .cache = Dims::kLayer.touched(chunk.rows, seen)});
+  return unit_facts(c_.s.d, units_, {.rows = chunk.rows, .cards = c_.s.at.cards,
+                                       .experts_on = [&](uint32_t layer) { return c_.experts.sums_of(layer); },
+                                       .cache = Dims::kLayer.touched(chunk.rows, seen)});
 }
 uint32_t Prompt::copies_ahead(const mqb::prefill::Plan& plan, uint32_t walk) const { return experts_ ? experts_->copies_ahead(plan, walk) : 0; }
 
 bool Prompt::unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) {
   Lane& lane = lane_of(chunk);
   lane.at = &at;
-  Walk t{.p = *this, .chunk = chunk, .staged = staged_.at(index(chunk)), .lane = lane, .cross = at, .u = unit};
+  Walk t{.p = *this, .chunk = chunk, .staged = staged_.at(index(chunk)), .lane = lane, .cross = at, .u = unit,
+         .call = together_.value_or(std::span(&chunk, 1))};
+  together_.reset();
   if (unit == 0) t.open();
   switch (units_.at(unit).kind) {
     case ChunkUnit::Kind::Mixer: t.mixer(); break;
@@ -638,7 +640,7 @@ bool Prompt::unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) {
 void Prompt::head(uint32_t request) {
   const Dims& s = c_.s;
   const mqb::blocks::Launch launch{list_};
-  RowsLinear{matrix(c_.w.head)}.record(c_.kernels, launch, 1, last_rows_->as<std::byte>() + size_t(request) * s.d.hidden * kBf16, at(c_.step.logits));
+  StepProduct{.w = matrix(c_.w.head), .facts = {.any_rows = true}}.record(c_.kernels, launch, last_rows_->as<std::byte>() + size_t(request) * s.d.hidden * kBf16, at(c_.step.logits));
   const std::string v = "head_rows_best_V" + std::to_string(s.vocab());
   run(c_.kernels, launch, {v, "head_rows_best_parts", 256, s.vocab() / 1024, 1}, at(c_.step.logits), at(c_.step.best_parts), 0u);
   run(c_.kernels, launch, {v, "head_rows_best_rows", 256, 1, 1}, at(c_.step.best_parts), best_, s.at.rank * s.vocab());

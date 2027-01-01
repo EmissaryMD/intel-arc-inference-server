@@ -10,6 +10,7 @@
 #include "model/model_family.h"
 #include "mqb/engine/conductor.h"
 #include "mqb/engine/copy_seats.h"
+#include "mqb/engine/host_plan.h"
 #include "mqb/engine/sides/batch_cards.h"
 #include "mqb/engine/sides/draft_cards.h"
 #include "mqb/engine/sides/prompt_copy.h"
@@ -48,10 +49,15 @@ class Copy {
   BatchCards& batch() { return *batch_; }
   // One prompt call, and each run's request left where its rows ended.
   mqb::prefill::Read read(const mqb::prefill::Call& call);
+  // For tests that measure one kind of product after the other in one load: what the prompt calls from now on multiply in
+  // int8, in place of the settings' choice. Refused where a kind would change that the plug-in has one way (Plug::both_ways).
+  void int8_kinds(model::Forms<model::ProductKind> kinds);
 
  private:
   uint32_t max_len_ = 0;
+  model::Forms<model::ProductKind> int8_kinds_{}, both_ways_{};   // the settings' choice; the kinds that can change
   CopySeats seats_;
+  std::shared_ptr<const HostPlan> host_plan_;   // for the copies made while this one lives
   std::vector<std::unique_ptr<model::FamilyCard>> shares_;
   std::unique_ptr<Conductor> conductor_;
   std::unique_ptr<DraftCards> draft_cards_;

@@ -8,9 +8,8 @@
 // Each unit but the last ends in a product whose partial sums cross between the cards (crossings.h). One card has the
 // whole products and nothing crosses: its chunk is one unit, the same launches in a row.
 //
-// The products by the pass and the chunk's rows: `l0` straight from the packed weights up to direct_rows(), else from
-// bf16 copies, which a linear without a place for one gets unpacked again for every chunk; `l0-int8` from the packed
-// weights over int8 activations.
+// Which form a product takes is mqb::blocks::PromptProduct's to say. Over unpacked weights it reads bf16 copies, which a linear
+// without a place for one gets unpacked again for every chunk.
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -63,9 +62,7 @@ class Prompt final : public mqb::prefill::PromptUnits {
     uint32_t request = 0, pos = 0, rows = 0, row0 = 0;
     bool one_walk = false;   // l0-int8: rows of a wide cut, whose attention reads the keys in one walk
   };
-  struct Tap {
-    uint32_t row0 = 0, rows = 0, at = 0;   // the chunk's rows, their first row in the lane's staging
-  };
+  using Tap = mqb::speculation::TappedPrompts::Tap;
   struct LastRow {
     uint32_t request = 0, row = 0;
   };

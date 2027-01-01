@@ -35,7 +35,7 @@ inline std::string qsa_variant(unsigned M, bool bf16 = false, const ShapeSet& s 
 // The deep select (sparse_attention/select.cl's sparse_attention_select_cand + sparse_attention_select_from_cand, decode and verify rows, and prompt-pass chunks of at
 // most kPfSelDeepRows rows): SEL_G slices a row, each slice's top kTopBlocks + 1 kept; a row's candidates kSelCandRow
 // u32 words (keys, then blocks) after the score rows; rows that see fewer than kSelDeep blocks keep the plain select.
-// Past kPfSelDeepRows rows the plain select is faster.
+// kPfSelDeepRows: the rows whose candidates a chunk has room for.
 inline constexpr unsigned kSelG = 16, kSelCandRow = 2 * kSelG * (kTopBlocks + 1), kSelDeep = 2 * kSelG * (kTopBlocks + 1);
 inline constexpr unsigned kPfSelDeepRows = 64;
 

@@ -516,7 +516,7 @@ void run(const model::CheckpointFacts& facts, std::span<l0::Context* const> all,
         CHECK(heads[r]->grouped());
         l0::CmdList& l = lists.emplace_back(l0::CmdList::regular_grouped(*ctx[r]));
         for (const model::ListWords& w : heads[r]->words(list)) l.copy(w.card, w.host, w.bytes);
-        holds.push_back(mqb::speculation::record_step(*heads[r], list, l));
+        holds.push_back(mqb::speculation::record_step(*heads[r], list, t.cards, l));
         for (const model::ListWords& w : heads[r]->words(list)) l.copy(w.host, w.card, w.bytes);
         l.close();
       }

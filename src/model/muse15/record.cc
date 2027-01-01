@@ -18,9 +18,11 @@
 #include "model/muse15/card.h"
 #include "mqb/blocks/args.h"
 #include "mqb/blocks/attention.h"
+#include "mqb/blocks/attention_reads.h"
 #include "mqb/blocks/best_ids.h"
 #include "mqb/blocks/embedding.h"
-#include "mqb/blocks/linear.h"
+#include "mqb/blocks/step_product.h"
+#include "mqb/engine/step_walk.h"
 #include "mqb/fiber/tp_protocol.h"
 #include "mqb/speculation/kinds/dflash/dflash.h"
 
@@ -28,31 +30,6 @@ namespace model::muse {
 
 namespace tp = mqb::fiber::tp;
 using mqb::blocks::Control;
-
-namespace {
-// What a tree list's kernels add to the name of the chain list's.
-constexpr const char* kTreeForm = "_TREE";
-
-struct Names {
-  std::string prep_ring, prep_pages, attn_ring, attn_pages;
-};
-Names names(const Dims& s, uint32_t rows) {
-  const std::string m = std::to_string(rows);
-  return {"residual_step_fp32_M" + m + "_W2048_R8192" + s.shared(), kernels::kv_paged("residual_step_fp32_M" + m + "_W0" + s.shared()),
-          "attention_step_fp32_M" + m + "_T34" + s.heads() + "_W2048_R8192",
-          kernels::kv_paged("attention_step_fp32_M" + m + "_T" + std::to_string(kFullTgt) + s.heads() + "_F")};
-}
-}  // namespace
-
-Built built(const Dims& s) {
-  const auto trees = [&](uint32_t rows) {
-    const Names n = names(s, rows);
-    return s.trees && mqb::blocks::RowMover::built() &&
-           std::ranges::all_of(std::array{n.prep_ring, n.prep_pages, n.attn_ring, n.attn_pages},
-                               [](const std::string& b) { return Device::built(b + kTreeForm); });
-  };
-  return {.rows32 = mqb::blocks::StepLinear::packed4_most(kRowsForm) == 32, .tree8 = trees(8), .tree16 = trees(16), .most = s.step_rows};
-}
 
 void embed_rows(Device& dev, const Launch& launch, const Weights& w, const std::string& binary, const void* ids, void* h,
                 uint32_t rows) {
@@ -69,12 +46,7 @@ void head_rows(Device& dev, const Launch& launch, const Dims& s, const void* par
                void* ctrl, uint32_t rows) {
   mqb::blocks::run(dev, launch, {names(s, rows).prep_ring, "residual_step_fp32_head", 256, (s.vocab() + 255) / 256, rows}, part, 1u,
                    logits);
-  // a share of the head gives whole-vocabulary ids: its binaries are built with the share's first column
-  const bool share = s.at.cards > 1, wide = rows > 8;
-  const std::string first = std::to_string(s.at.rank * s.vocab());
-  const std::string one = share ? (wide ? "cards_step_argmax_N101024_W16_B" : "cards_step_argmax_N101024_B") + first : "head_argmax_stage1_V202048_M1";
-  const std::string two = share ? one : wide ? "head_argmax_stage2_V202048_W16" : "head_argmax_stage2_V202048";
-  const mqb::blocks::BestId best{.first = one, .second = two, .columns = s.vocab(), .share = share};
+  const auto best = mqb::blocks::BestId::every_id(rows, s.vocab(), s.at.cards, s.at.rank);
   best.parts(dev, launch, logits, argmax_part, rows);
   best.pick(dev, launch, ctrl, argmax_part);
 }
@@ -115,8 +87,11 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
   const auto beside = [&](uint32_t part_n, uint32_t xq_k, auto&& launches) {
     launch.list.group([&] { each(part_n, xq_k, launches); });
   };
-  const auto linear = [&](const Slot& w) { mqb::blocks::StepLinear{.w = packed4(w)}.record(dev_, launch, rows, b_.x, b_.part); };
-  const auto table = [&](uint32_t h) { return static_cast<mqb::draft_tree::TreeRow*>(b_.tree) + size_t(h) * M; };
+  const auto linear = [&](const Slot& w) { mqb::blocks::StepProduct{.w = packed4(w), .list = {.rows = rows}}.record(dev_, launch, b_.x, b_.part); };
+  const auto behind = [&](uint32_t h, bool ring) {
+    return mqb::blocks::StepBehind{.pages = ring ? nullptr : pages_->ptr(),
+                                   .trees = tree ? static_cast<mqb::draft_tree::TreeRow*>(b_.tree) + size_t(h) * M : nullptr}.args();
+  };
 
   // The post-add and the next norm: one launch, a work-group a row, where the build holds it, else its three phases
   // over the row's 256-column groups; the same words. Among several cards the first phase adds the cards' parts.
@@ -157,43 +132,40 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
     else each(d.hidden, d.hidden, half);
   };
 
-  beside(d.hidden, d.hidden, [&](const Scratch& b, Control* ctrl, uint32_t) {
-    embed_rows(dev_, launch, w_, n.prep_ring, M > 8 ? ctrl->wide_cur : ctrl->cur_token, b.h, M);
-  });
-  beside(d.hidden, d.hidden, [&](const Scratch& b, Control*, uint32_t) {
-    mqb::blocks::ArgList a;
-    a.ptr(b.h).ptr(w_.norm(d, 0, 0));
-    b.x.out(a);
-    mqb::blocks::run_list(dev_, launch, {n.prep_ring, "residual_step_fp32_norm_quant", 512, 1, M}, a.all());
-  });
-
-  for (uint32_t l = 0; l < d.layers; ++l) {
-    launch.list.layer(l);
+  const auto embed = [&] {
+    beside(d.hidden, d.hidden, [&](const Scratch& b, Control* ctrl, uint32_t) {
+      embed_rows(dev_, launch, w_, n.prep_ring, M > 8 ? ctrl->wide_cur : ctrl->cur_token, b.h, M);
+    });
+    beside(d.hidden, d.hidden, [&](const Scratch& b, Control*, uint32_t) {
+      mqb::blocks::ArgList a;
+      a.ptr(b.h).ptr(w_.norm(d, 0, 0));
+      b.x.out(a);
+      mqb::blocks::run_list(dev_, launch, {n.prep_ring, "residual_step_fp32_norm_quant", 512, 1, M}, a.all());
+    });
+  };
+  const auto layer = [&](uint32_t l) {
     const Layer& ly = w_.layers[l];
     const bool ring = d.is_sliding(l);
     linear(ly.qkvg);
     // every row's K and V are written before a row reads them
     beside(s_.qkvg_n(), s_.q_n(), [&](const Scratch& b, Control* ctrl, uint32_t h) {
-      mqb::blocks::ArgList more;
-      if (!ring) more.ptr(pages_->ptr());
-      if (tree) more.ptr(table(h));
+      const mqb::blocks::ArgList more = behind(h, ring);
       writer(s_, (ring ? n.prep_ring : n.prep_pages) + form)
-          .record(dev_, launch, ctrl, b.part, nullptr, ring ? w_.rope.ptr() : ly.kv_so->ptr(), b.qv, b.g,
-                  {ly.k->ptr(), ly.v->ptr()}, nullptr, more.all(), M);
+          .record(dev_, launch, ctrl, b.part, nullptr, ring ? w_.rope.ptr() : ly.pool.k_scales, b.qv, b.g,
+                  {ly.rows().k, ly.rows().v}, nullptr, more.all(), M);
     });
     // A half's partials are read before the other half writes them: one after the other.
     each(s_.qkvg_n(), s_.q_n(), [&](const Scratch& b, Control* ctrl, uint32_t h) {
       const bool once = !ring && shared;   // a global layer's keys unpacked once a work-group for all the rows
-      const uint32_t blocks = ring ? kSlidingTgt : M <= 2 ? kFullGroups / s_.kv_heads() : kFullTgt;
+      const uint32_t blocks = ring ? kSlidingTgt : kFullTgt * mqb::blocks::read_groups(model::kMuse15, s_.at.cards, M);
       const mqb::blocks::StepParts parts{b.attn_acc, b.attn_ms};
-      mqb::blocks::ArgList more, rest;
-      if (!ring) more.ptr(pages_->ptr());
-      if (tree) more.ptr(table(h));
+      const mqb::blocks::ArgList more = behind(h, ring);
+      mqb::blocks::ArgList rest;
       // a packed cache's scales and offsets lie in one buffer behind the values
       mqb::blocks::StepWalk{{(ring ? n.attn_ring : n.attn_pages) + form, once ? "attention_step_fp32_shared" : "attention_step_fp32",
                              once ? 32u * M : 32u, s_.kv_heads(), blocks, once ? 1u : M},
                             /*scales_behind=*/true}
-          .record(dev_, launch, ctrl, b.qv, {ly.k->ptr(), ly.v->ptr(), ring ? nullptr : ly.kv_so->ptr()}, parts,
+          .record(dev_, launch, ctrl, b.qv, ly.rows(), parts,
                   more.all());
       if (ring) {
         rest.ptr(b.g);
@@ -221,16 +193,18 @@ void Card::record_rows(const ListRow& list, bool shared, const Launch& launch) {
     linear(ly.down);
     post_add(w_.norm(d, l, 3), w_.norm_in(d, l + 1));
     const auto tap = std::ranges::find(kTaps, l);
-    if (!s_.taps || tap == kTaps.end()) continue;
+    if (!s_.taps || tap == kTaps.end()) return;
     beside(d.hidden, d.hidden, [&](const Scratch& b, Control*, uint32_t h) {
       tap_rows(dev_, launch, s_, b.h, taps_.at(), uint32_t(tap - kTaps.begin()), h * M, M);
     });
-  }
-  launch.list.layer(l0::Launches::kNone);
-  linear(w_.head);
-  each(s_.vocab(), d.hidden, [&](const Scratch& b, Control* ctrl, uint32_t) {
-    head_rows(dev_, launch, s_, b.part, b.logits, b.argmax_part, ctrl, M);
-  });
+  };
+  const auto head = [&] {
+    linear(w_.head);
+    each(s_.vocab(), d.hidden, [&](const Scratch& b, Control* ctrl, uint32_t) {
+      head_rows(dev_, launch, s_, b.part, b.logits, b.argmax_part, ctrl, M);
+    });
+  };
+  mqb::engine::walk_step(launch.list, d.layers, embed, layer, head);
 }
 
 void tap_rows(Device& dev, const Launch& launch, const Dims& s, const void* h, void* taps, uint32_t slot,

@@ -122,6 +122,16 @@ __kernel void media_tower_gather(__global const ushort* restrict src, __global c
   __global ushort* drow = dst + (size_t)r * VIS_H;
   for (uint c = lid; c < VIS_H; c += 256) drow[c] = srow[c];
 }
+// The same into fp32 rows, the running sum of the layers.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void media_tower_gather_fp32(__global const ushort* restrict src, __global const uint* restrict idx,
+                                   __global float* restrict dst) {
+  const uint lid = get_local_id(0);
+  const uint r = get_group_id(0);
+  __global const ushort* srow = src + (size_t)idx[r] * VIS_H;
+  __global float* drow = dst + (size_t)r * VIS_H;
+  for (uint c = lid; c < VIS_H; c += 256) drow[c] = bf16f(srow[c]);
+}
 
 // QKV epilogue: add bias, apply half-split 2D axial RoPE to Q and K (pos_wh holds {w+1, h+1} in window order;
 // d in 0..23 uses w+1, d in 24..47 uses h+1), write head-major qkv bf16 [3][16][rows_total][96].

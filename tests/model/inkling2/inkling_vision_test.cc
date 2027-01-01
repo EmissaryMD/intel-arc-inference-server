@@ -170,9 +170,9 @@ int main(int argc, char** argv) {
   uint32_t max_patches = 0;
   for (const Case& c : cases) max_patches = std::max(max_patches, c.patches());
   l0::Context ctx(0);
-  const mqb::media_tower::Tower::Memory plan = tower_of::tower_memory(d, max_patches);
+  const mqb::media_tower::Tower::Memory plan = tower_of::tower_plan(d, max_patches).memory;
   std::printf("vision tower: weights %zu B, scratch %zu B for %u patches\n", plan.weights, plan.scratch, max_patches);
-  const auto tower = tower_of::make_tower(ctx, snap, d, max_patches);
+  const auto tower = tower_of::tower_plan(d, max_patches).make(ctx, snap);
   CHECK(tower->memory().weights == plan.weights && tower->memory().scratch == plan.scratch);
   TowerRun encode(ctx, *tower, d.patch_dim(), d.out);
   CHECK(encode.refuses(2, 2, 2));             // more than one frame

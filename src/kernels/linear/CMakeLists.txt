@@ -1851,7 +1851,7 @@ if(B70_TP)
     list(GET f 1 N)
     list(GET f 2 L)
     b70_variant(linear SET tp NAME linear_unpack_int4_1024_K${K}_N${N}_L${L} SOURCE ${PF_SLAB_CL} DEFINES K=${K} N=${N} LAYOUT=${L})
-    # the block-store form a sub-chunk wider than 2048 rows walks with (linear_l0).
+    # the block-store form a sub-chunk wider than 2048 rows walks with (mqb/prefill/int4_products.h).
     b70_variant(linear SET tp NAME linear_unpack_int4_1024_K${K}_N${N}_L${L}_BS SOURCE ${PF_SLAB_CL}
                 DEFINES K=${K} N=${N} LAYOUT=${L} BLOCK_STORE=1)
   endforeach()

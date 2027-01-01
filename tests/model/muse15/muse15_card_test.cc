@@ -132,7 +132,7 @@ class Unloaded final : public ModelFamily {
  public:
   const FamilyInfo& info() const override { return muse::kFamily.info(); }
   bool takes(const CheckpointFacts& c) const override { return muse::kFamily.takes(c); }
-  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const override { return muse::kFamily.crossings(ask, cards); }
+  CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const override { return muse::kFamily.crossings(ask, cards); }
   PoolGrowth pool_growth(const CopyAsk& ask, uint32_t cards) const override {
     return muse::kFamily.pool_growth(ask, cards);
   }

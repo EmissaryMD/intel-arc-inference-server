@@ -41,8 +41,8 @@ void run(int at) {
   {
     const model::CopyAsk ask{.max_len = 80, .requests = 4, .pool_pages = 40, .kv = model::KvForm::Bf16};
     mqb::engine::Copy::Prompt prompt;
-    prompt.cut.rows = {{0, small::kPromptRows}};
-    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3, prompt.cut.even = 8;
+    prompt.cut.rows = {{0, small::kPromptRows, 8}};
+    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3;
     prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
     prompt.split = [](uint32_t rows, uint32_t) { return mqb::fiber::UbersMeerFiber::whole(2, rows); };
     prompt.waits = model::Wait::Word;

@@ -49,8 +49,8 @@ class TapReader {
 };
 
 // The list of one row for a step of place 0 as it stands.
-inline uint32_t one_row_list(mqb::berghain::Cards& cards) {
-  const std::vector<mqb::berghain::ListFacts>& lists = cards.facts().lists;
+inline uint32_t one_row_list(mqb::andermatt::Cards& cards) {
+  const std::vector<mqb::andermatt::ListFacts>& lists = cards.facts().lists;
   const uint32_t pos = cards.pos(0);
   for (uint32_t i = 0; i < lists.size(); ++i)
     if (lists[i].rows == 1 && !lists[i].trees && lists[i].from <= pos && pos < lists[i].until) return i;
@@ -61,7 +61,7 @@ inline uint32_t one_row_list(mqb::berghain::Cards& cards) {
 template <class Read>
 TapDump dump_taps(mqb::engine::Copy& copy, TapReader& taps, std::span<const uint32_t> layers, uint32_t vocab_used,
                   std::span<const uint32_t> prompt, uint32_t n, Read&& read) {
-  mqb::berghain::Cards& cards = copy.batch();
+  mqb::andermatt::Cards& cards = copy.batch();
   const uint32_t np = uint32_t(prompt.size());
   TapDump dump(np, n, taps.hidden(), vocab_used, {layers.begin(), layers.end()});
   dump.ids.assign(prompt.begin(), prompt.end());
@@ -72,11 +72,11 @@ TapDump dump_taps(mqb::engine::Copy& copy, TapReader& taps, std::span<const uint
   for (uint32_t row = 0; row < dump.rows; ++row) {
     const uint32_t p = dump.tap_from + row;
     if (p >= np) dump.ids.push_back(int32_t(id));
-    const mqb::berghain::Run run{.request = 0, .ids = {&id, 1}};
+    const mqb::andermatt::Run run{.request = 0, .ids = {&id, 1}};
     const bool head = p + 1 >= np;   // its logits are read: a list may keep them only for a request that samples
-    const mqb::berghain::Request place = 0;
+    const mqb::andermatt::Request place = 0;
     const uint32_t greedy =
-        cards.verify(one_row_list(cards), {&run, 1}, head ? std::span(&place, 1) : std::span<const mqb::berghain::Request>{})[0];
+        cards.verify(one_row_list(cards), {&run, 1}, head ? std::span(&place, 1) : std::span<const mqb::andermatt::Request>{})[0];
     taps.read(dump, row);
     if (head) {
       cards.read_row(0, logits);
@@ -84,7 +84,7 @@ TapDump dump_taps(mqb::engine::Copy& copy, TapReader& taps, std::span<const uint
       dump.greedy[row] = int32_t(greedy);
     }
     const uint32_t next = p + 1 < np ? prompt[p + 1] : greedy;
-    const mqb::berghain::Keep keep{.request = 0, .rows = 0, .next = next};
+    const mqb::andermatt::Keep keep{.request = 0, .rows = 0, .next = next};
     cards.commit({&keep, 1});
     id = next;
   }

@@ -113,7 +113,7 @@ void host_kernels() {
 
 struct Card {
   Card(l0::Context& ctx, uint32_t cards)
-      : list(l0::CmdList::immediate_async(ctx)), kernels(ctx, false), own(memory(ctx, 4)), part(memory(ctx, 2)),
+      : list(l0::CmdList::immediate_async(ctx)), kernels(ctx, 1), own(memory(ctx, 4)), part(memory(ctx, 2)),
         sum(memory(ctx, 4)) {
     for (uint32_t c = 0; c < cards; ++c) landings.push_back(memory(ctx, 2));
   }

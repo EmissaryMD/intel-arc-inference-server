@@ -1,5 +1,5 @@
 #pragma once
-// A copy of the model as the scheduler serves it: the rounds of its requests (mqb::berghain::Round), their pages, and their
+// A copy of the model as the scheduler serves it: the rounds of its requests (mqb::andermatt::Round), their pages, and their
 // chats on the cards (PlaceEngine, its places numbered from 0). It names no model, no number of cards and no drafter.
 // A server has one or several copies; Places numbers the places of all of them through.
 //
@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-#include "mqb/berghain/round.h"
+#include "mqb/andermatt/round.h"
 #include "mqb/media_tower/media.h"
 #include "mqb/mnemosyne/mqb_mnemosyne.h"
 
@@ -21,7 +21,7 @@ namespace mqb::serve {
 
 class ServedCopy : public mnemosyne::PlaceEngine {
  public:
-  virtual berghain::Round& rounds() = 0;
+  virtual andermatt::Round& rounds() = 0;
   // What a request may reach (its prompt and its answer), and the rows a step writes for one request at most.
   virtual uint32_t max_len() = 0;
   virtual uint32_t step_rows() = 0;

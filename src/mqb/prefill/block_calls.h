@@ -54,6 +54,7 @@ struct BlockRecorder final : blocks::Recorder {
     blocks::run_list(block_kernels(kc), block_launches(cx), b, a.all());
   }
   void copy(void* dst, const void* src, size_t bytes) override { cx.copy(dst, src, bytes); }
+  void fill(void* dst, uint32_t word, size_t bytes) override { cx.fill(dst, word, bytes); }
   void signal(ze_event_handle_t e) override { cx.signal(e); }
   void wait(ze_event_handle_t e) override { cx.wait_event(e); }
   void stage(Stage s) override {

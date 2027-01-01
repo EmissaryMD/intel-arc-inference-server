@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -11,7 +13,7 @@
 #include "model/qwen38/prompt.h"
 #include "model/qwen_vision/media.h"
 #include "model/qwen38/tensors.h"
-#include "mqb/loader/load.h"
+#include "mqb/loader/cards.h"
 #include "mqb/loader/once.h"
 #include "mqb/speculation/planned_taps.h"
 #include "mqb/speculation/speculation_engine.h"
@@ -22,7 +24,6 @@ const Family kFamily;
 
 const FamilyInfo& Family::info() const {
   static constexpr std::array kPasses{mqb::prefill::Pass::L0, mqb::prefill::Pass::L0Int8};
-  static constexpr std::array kInt8Products{Int8Products{.products = kInt8Linears}};
   static constexpr std::array kKvForms{KvForm::Bf16, KvForm::Int8};
   static const FamilyInfo info{.name = kQwen38.name,
                                .settings = &kQwen38,
@@ -33,7 +34,6 @@ const FamilyInfo& Family::info() const {
                                .drafters = kDrafters,
                                .passes = kPasses,
                                .limits = &kLimits,
-                               .int8_products = kInt8Products,
                                .kv_forms = kKvForms,
                                .media = true};
   return info;
@@ -54,24 +54,19 @@ static std::pair<Shape, Lists> shape_of(const CopyAsk& ask, uint32_t rank, uint3
   s.kv = ask.kv == KvForm::Int8 ? mqb::mnemosyne::KvCache::Int8 : mqb::mnemosyne::KvCache::Bf16;
   s.pass = ask.pass;
   s.chunk_rows = model::q38::PrefillScratchDims::rows(ask.chunk_rows);
-  // on several cards every list rounds alike, asked or not: about 2 % of the decode speed, and a request's words do not
-  // depend on the requests beside it
-  s.one_form = ask.deterministic || cards > 1;
   s.prompt_alike = ask.deterministic;
   s.step_head = mqb::speculation::wants_head(ask.drafter);
   s.media = ask.media;
-  s.trees = ask.draft_trees;
   if (mqb::speculation::wants_taps(ask.drafter)) {
     s.taps.assign(ask.taps.layers.begin(), ask.taps.layers.end());
     s.window = ask.taps.window;
   }
   Lists lists = lists_for(s, ask, holds_coarse(s));
-  s.scratch_rows = lists.scratch_rows, s.shared_rows = lists.shared_rows();
+  s.scratch_rows = scratch_rows(lists, cards), s.shared_rows = lists.most(Form::Rows);
   return {std::move(s), std::move(lists)};
 }
 
-CrossingAsk Family::crossings(const CopyAsk& ask, uint32_t cards) const {
-  if (cards == 1) return {};
+CrossingAsk Family::crosses(const CopyAsk& ask, uint32_t cards) const {
   const auto [shape, lists] = shape_of(ask, 0, cards);
   return {.landings = landings_of(shape, lists)};
 }
@@ -107,7 +102,7 @@ std::shared_ptr<mqb::speculation::Taps> Family::beside(const CheckpointFacts&, c
   const auto* const some = &mqb::speculation::kNoMemory;
   return std::make_shared<mqb::speculation::PlannedTaps>(mqb::speculation::PlannedTaps::Facts{
       .rows = {.layers = ask.taps.layers, .slots = uint32_t(ask.taps.layers.size()), .hidden = hidden},
-      .step_rows = lists.step_rows,
+      .step_rows = most_rows(lists.rows),
       .embedding = {.table = {.data = some, .K = hidden, .N = Qwen35::kVocab}},
       .head = {.exact = {.data = some, .scales = some, .K = hidden, .N = rows, .bits = 8},
                .coarse = {.data = holds_coarse(s) ? some : nullptr, .K = hidden, .N = rows, .bits = 2, .group = 64},
@@ -120,24 +115,28 @@ std::vector<std::unique_ptr<FamilyCard>> Family::cards(std::span<l0::Context* co
                                                        std::span<const CardSeat> seats) const {
   const uint32_t n = uint32_t(seats.size());
   const auto files = files_of(checkpoint);
-  std::vector<std::pair<Shape, Lists>> shapes;
-  std::vector<Weights> weights(n);
-  std::vector<mqb::loader::Table> tables;
-  std::vector<mqb::loader::Table*> all;
-  tables.reserve(n);
-  for (uint32_t r = 0; r < n; ++r) {
-    const Shape& shape = shapes.emplace_back(shape_of(ask, r, n)).first;
-    Weights& w = weights[r];
-    all.push_back(&tables.emplace_back(table_of(w, shape, files)));
-    w.desc = shape.card;
-    w.max_len = shape.kv_rows();   // the rows its lists find in the pool; its table of positions ends with a request's
-    w.bytes = tables.back().bytes(mqb::loader::Place::Card);
-    w.mrope = shape.media;
-  }
-  mqb::loader::load(all, ctx, {.name = std::string(info().name), .cache = std::string(ask.weights_cache)});
+  struct Part {   // a card's weights, whose table has their places
+    Shape shape;
+    Lists lists;
+    Weights weights{};
+    std::optional<mqb::loader::Table> table{};
+    mqb::loader::Table& to_load() { return *table; }
+  };
+  const auto part = [&](uint32_t r) {
+    auto [shape, lists] = shape_of(ask, r, n);
+    auto p = std::make_unique<Part>(std::move(shape), std::move(lists));
+    Weights& w = p->weights;
+    p->table.emplace(table_of(w, p->shape, files));
+    w.desc = p->shape.card;
+    w.max_len = p->shape.kv_rows();   // the rows its lists find in the pool; its table of positions ends with a request's
+    w.bytes = p->table->bytes(mqb::loader::Place::Card);
+    w.mrope = p->shape.media;
+    return p;
+  };
+  auto made = mqb::loader::load_cards(ctx, {.name = std::string(info().name), .cache = std::string(ask.weights_cache)}, part);
   std::vector<std::unique_ptr<FamilyCard>> out;
   for (uint32_t r = 0; r < n; ++r)
-    out.push_back(std::make_unique<Card>(*ctx[r], shapes[r].first, std::move(shapes[r].second), std::move(weights[r]), seats[r]));
+    out.push_back(std::make_unique<Card>(*ctx[r], made[r]->shape, std::move(made[r]->lists), std::move(made[r]->weights), seats[r]));
   return out;
 }
 

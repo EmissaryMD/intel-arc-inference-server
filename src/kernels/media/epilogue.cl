@@ -13,7 +13,9 @@
 //   EPI 5  y = bf16(silu(h))                       the 1x1 convolutions of d1-Omni-2B's audio downsampler (lin_mid,
 //                                                  lin_end): bias, then SiLU, h / (1 + exp(-h)) in fp32 from the
 //                                                  bf16 h
-//   EPI 6  y = bf16(bf16(silu(g)) h)               Mistral 5's gated feed-forward: g, the gate, is columns [0, ncols)
+//   EPI 6  y = y + (C + bias)                      the residual add of a tower that keeps its running sum in fp32: y is
+//                                                  fp32 [rows][ldy], and nothing is rounded to bf16
+//   EPI 7  y = bf16(bf16(silu(g)) h)               Mistral 5's gated feed-forward: g, the gate, is columns [0, ncols)
 //                                                  of C and h columns [ncols, 2 ncols), each rounded to bf16; no bias
 //                                                  is read
 //
@@ -31,7 +33,7 @@
 #include "bf16.h"
 
 #ifndef EPI
-#error "media_epilogue: EPI must be defined (0 bias, 1 residual, 2 gelu tanh, 3 gelu erf, 4 scaled residual, 5 silu, 6 gate)"
+#error "media_epilogue: EPI must be defined (0 bias, 1 residual, 2 gelu tanh, 3 gelu erf, 4 scaled residual, 5 silu, 6 fp32 residual, 7 gate)"
 #endif
 #define WG 256
 #if EPI == 4
@@ -39,14 +41,21 @@
 #else
 #define GAMMA_ARG
 #endif
+#if EPI == 6
+#define OUT_T float
+#else
+#define OUT_T ushort
+#endif
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void media_epilogue(__global const float* restrict C, uint ldc, __global const ushort* restrict bias,
-                      __global ushort* restrict y, uint ldy, uint ncols GAMMA_ARG) {
+                      __global OUT_T* restrict y, uint ldy, uint ncols GAMMA_ARG) {
   const uint lid = get_local_id(0);
   const size_t r = get_group_id(0);
   for (uint c = lid; c < ncols; c += WG) {
 #if EPI == 6
+    y[r * ldy + c] += C[r * ldc + c] + bf16f(bias[c]);
+#elif EPI == 7
     const float g = bf16f(rne_bf16(C[r * ldc + c])), u = bf16f(rne_bf16(C[r * ldc + ncols + c]));
     y[r * ldy + c] = rne_bf16(bf16f(rne_bf16(g / (1.0f + exp(-g)))) * u);
 #else

@@ -8,8 +8,8 @@
 // What it has of what real models have:
 //   - an attention layer whose K/V rows are split by heads over the cards and lie in the pool's pages; its sum
 //     crosses between the cards through one landing, and the other cards start to read behind card 0's event
-//   - routed experts beside it, a part of each on every card, half of them in host memory; their sums cross with the
-//     attention's (small_experts.h); idle card memory holds those meanwhile. With Options::host_experts the CPU computes those of a request's own steps
+//   - layers of routed experts beside it, a part of each on every card or, with Options::whole_experts, some layers whole on
+//     one, half of them in host memory; their sums cross with the attention's (small_experts.h); idle card memory holds those meanwhile. With Options::host_experts the CPU computes those of a request's own steps
 //   - a recurrent layer: a state with a part whole on every card and a part split by heads; a step of several rows
 //     leaves a state a row, and what a request keeps chooses one
 //   - a head split over the cards: the best id with its value, further ones from a list that rides behind the step
@@ -77,10 +77,18 @@ struct Options {
   uint32_t images = kImages;
   FileOptions files{};
   bool pool_experts = false;  // memory the pool borrows holds experts between its loans; else a prompt chunk's buffers do
+  // A chunk's experts are a unit of their own, whose call may take the rows of every chunk of a walk; else its first unit has them.
+  bool experts_together = false;
+  bool whole_experts = false; // among several cards some layers of experts lie whole on one of them, the rest is cut
   bool host_experts = false;  // the CPU computes the experts in host memory for the lists of one request, while some are there
   IdRows* host_rows = nullptr;   // the ids of a prompt's rows come from here (it outlives the copy); null: with the words
   bool int8_by_room = false;  // its last card multiplies a product in int8 the model does not name: refused
+  // It has the int8 prompt pass, with two kinds of products: MixerIn, which that pass has in bf16 too, and Experts, in int8 alone.
+  // A row that pass reads with a kind in int8 is off by int8_part() (small_kernels.h).
+  bool int8_pass = false;
   uint32_t far = 0;           // from this position on its rows have another form, in every list (model::ListRow::far); 0: none
+  // Its rows cross as words that are each their own flag, in boxes that must be empty between two calls; else behind a round.
+  bool word_boxes = false;
   bool tree_kernels = true;   // false: a build without them, which has no Tree list whatever a copy asks for
 };
 
@@ -89,7 +97,7 @@ class SmallFamily final : public model::ModelFamily {
   explicit SmallFamily(Options options = {});   // also gives the stand-in driver its kernels
   const model::FamilyInfo& info() const override { return info_; }
   bool takes(const model::CheckpointFacts& checkpoint) const override { return checkpoint.model_type == info_.name; }
-  model::CrossingAsk crossings(const model::CopyAsk& ask, uint32_t cards) const override;
+  model::CrossingAsk crosses(const model::CopyAsk& ask, uint32_t cards) const override;
   model::FamilyCard::Memory plan(const model::CheckpointFacts& checkpoint, const model::CopyAsk& ask, uint32_t rank,
                                  uint32_t cards) const override;
   std::vector<std::unique_ptr<model::FamilyCard>> cards(std::span<l0::Context* const> ctx,
@@ -108,19 +116,33 @@ class SmallFamily final : public model::ModelFamily {
 // up to that one; 0: it is lost.
 void lose_send(uint32_t nth);
 uint32_t sends_to_lose();
+// The lists of `rows` rows compute other logits than the model's from now on; 0: none does.
+void wrong_list(uint32_t rows);
+// Old words lie in card `card`'s box of the copy made last, the one card 0 (or, for card 0, card 1) sends to:
+// Options::word_boxes, nothing running.
+void leave_words(uint32_t card);
+// The next `n` crossings card 0 sends as words stand for `ms` milliseconds each first. sends_to_slow(): those still to come.
+void slow_sends(uint32_t n, uint32_t ms);
+uint32_t sends_to_slow();
+// A reader on card `card` of the copy made last has given up, in lists that carry no report of it; nothing running.
+void gives_up(uint32_t card);
 // A prompt call that reads `id` fails from now on (kVocab: none does): refused before it touches a request, by an error
 // that names none, or `half_way` through its walk. spoiled(): the calls that did, by their runs.
 void spoil_prompts(uint32_t id, bool half_way);
 std::span<const uint32_t> spoiled();
 // The steps whose list hands experts off to the CPU, every copy's together.
 uint32_t steps_handed_off();
+// The experts' calls that took the rows of several chunks (Options::experts_together), every card's together.
+uint32_t experts_calls_together();
 // Whether a copy of it has pages to lend (at first it has).
 void lends_pages(bool on);
 
 // The model's words for a history, computed over the whole of it.
 class SmallText {
  public:
-  explicit SmallText(model::KvForm kv = model::KvForm::Bf16) : kv_(kv) {}
+  // `read`: the first rows of a history that an int8 prompt pass read, with `kinds` in int8.
+  explicit SmallText(model::KvForm kv = model::KvForm::Bf16, uint32_t read = 0, model::Forms<model::ProductKind> kinds = {})
+      : kv_(kv), read_(read), kinds_(kinds) {}
   // The `n` best ids after `history`, best first.
   std::vector<uint32_t> best(std::span<const uint32_t> history, uint32_t n = 1) const;
   // What the model's drafting layer proposes behind `history`: the model's own next id, but where draft_right() says
@@ -136,6 +158,8 @@ class SmallText {
 
  private:
   model::KvForm kv_;
+  uint32_t read_;
+  model::Forms<model::ProductKind> kinds_;
 };
 
 }  // namespace small

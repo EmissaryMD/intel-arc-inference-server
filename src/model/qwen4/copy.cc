@@ -6,51 +6,33 @@
 #include <utility>
 
 #include "model/flash_next/ngram/table.h"
-#include "model/qwen4/expert_forms.h"
 #include "model/qwen4/load.h"
 #include "model/qwen4/units.h"
 
 namespace model::qwen4 {
 
 namespace {
-// Whether two copies' host tables are the same bytes: of one checkpoint, on as many cards, the rows in one place.
+// Whether two copies' n-gram tables are the same bytes: of one checkpoint, on as many cards, the rows in one place.
 bool same_tables(const Copy& a, const Copy& b, const l0::Context& card) {
   return a.dir == b.dir && a.model.cards == b.model.cards && b.ctx[0]->handle() == card.handle() &&
          a.model.options.rows_on_drive == b.model.options.rows_on_drive;
 }
-// Whether `a` would settle as `b` did: the same plan with at least the room `b` had.
-bool same_plan(const Copy& a, const Copy& b) {
-  const Qwen4ExpDesc &x = a.model.desc, &y = b.model.desc;
-  for (uint32_t r = 0; r < a.model.cards; ++r)
-    if (a.room[r] < b.room[r]) return false;
-  return a.model.max_len == b.model.max_len && a.model.head == b.model.head &&
-         a.model.tap_rows() == b.model.tap_rows() && x.seqs == y.seqs && x.pool_pages == y.pool_pages &&
-         x.kv8 == y.kv8 && x.pf_int8 == y.pf_int8 && x.mrope == y.mrope &&
-         a.model.options.host_experts == b.model.options.host_experts &&
-         a.model.options.prompt_rows == b.model.options.prompt_rows;
-}
 }  // namespace
 
-Q4LoadedModel Copy::load(std::span<l0::Context* const> cards, std::span<const CardSeat> seats,
-                                 std::span<const std::shared_ptr<const Copy>> alive) {
+Q4LoadedModel Copy::load(std::span<l0::Context* const> cards, const CopyAsk& ask, std::span<const CardSeat> seats,
+                         std::span<const std::shared_ptr<const Copy>> alive) {
   Model& m = model;
-  for (uint32_t r = 0; r < m.cards; ++r) room[r] = least(m, r).on_card() + seats[r].spare_bytes;
-  const Copy* share = nullptr;
-  bool planned = false;
-  for (const auto& c : alive) {
-    if (planned || !same_tables(*this, *c, *cards[0])) continue;
-    share = c.get();
-    planned = same_plan(*this, *c);
-  }
-  settled = planned ? share->settled : settle(m, dir, room, mqb::experts::host_available(), share != nullptr);
+  std::vector<size_t> spare;
+  for (const CardSeat& s : seats) spare.push_back(s.spare_bytes);
+  const auto share = std::ranges::find_if(alive, [&](const auto& c) { return same_tables(*this, *c, *cards[0]); });
+  settled = settle(m, dir, spare, mqb::experts::host_free(ask.host_free), ask.host_tables);
   const Settled& s = settled;
-  LoadAsk ask{.desc = m.desc, .placement = m.placement, .max_len = first_len(m.desc, m.max_len), .head = m.head,
-              .prompt_rows = s.prompt_rows, .rows_on_drive = m.options.rows_on_drive, .weights_cache = m.options.weights_cache};
-  if (!s.tier.empty()) ask.tier = s.tier[0];
-  if (s.tier.size() > 1) ask.tier1 = s.tier[1];
-  Q4LoadedModel out = qwen4::load(cards, dir, ask, share ? &share->loaded : nullptr);
-  out.mixer_slab_bytes = s.mixer_slabs;
-  out.hc_slab_bytes = s.residual_slabs;
+  LoadAsk of{.desc = m.desc, .placement = m.placement, .max_len = first_len(m.desc, m.max_len), .head = m.head,
+             .prompt_rows = s.prompt_rows, .rows_on_drive = m.options.rows_on_drive, .weights_cache = m.options.weights_cache};
+  if (!s.tier.empty()) of.tier = s.tier[0];
+  if (s.tier.size() > 1) of.tier1 = s.tier[1];
+  Q4LoadedModel out = qwen4::load(cards, dir, of, share != alive.end() ? &(*share)->loaded : nullptr);
+  for (uint32_t r = 0; r < m.cards; ++r) out.mixer_slab_bytes[r] = s.mixer_slabs(r), out.hc_slab_bytes[r] = s.residual_slabs(r);
   m.desc.pool_seg = s.pool.segment;
   m.desc.pool_borrow = s.pool.borrow;
   out.desc = m.desc;
@@ -73,7 +55,7 @@ std::shared_ptr<Copy> Copy::on(std::span<l0::Context* const> cards, const Checkp
 
 Copy::Copy(std::span<l0::Context* const> cards, const CheckpointFacts& checkpoint, const CopyAsk& ask,
            std::span<const CardSeat> seats, std::span<const std::shared_ptr<const Copy>> alive)
-    : model(model_of(checkpoint, ask, uint32_t(cards.size()))), dir(checkpoint.dir), loaded(load(cards, seats, alive)),
+    : model(model_of(checkpoint, ask, uint32_t(cards.size()))), dir(checkpoint.dir), loaded(load(cards, ask, seats, alive)),
       ctx(cards.begin(), cards.end()) {
   if (loaded.ple_reader) {
     rows.resize(ask.requests);
@@ -86,19 +68,10 @@ Copy::Copy(std::span<l0::Context* const> cards, const CheckpointFacts& checkpoin
     for (const Rows& r : rows) stages.push_back(r.stage.get());
     prompt_rows = std::make_unique<flash_next::PromptRows>(loaded.desc, *loaded.ple_reader, std::move(stages));
   }
-  // The lists that hand experts off to the CPU are built where every layer's form has one that computes it there.
-  using mqb::experts::HostMode;
-  std::vector<const mqb::experts::Part*> parts;
-  for (const Q4DevicePart& p : loaded.parts) parts.push_back(&p.experts);
-  if (const HostMode mode = model.options.host_experts;
-      mode != HostMode::Gpu && std::ranges::any_of(parts, [](const mqb::experts::Part* p) { return p->in_host(); })) {
-    const mqb::blocks::ExpertWidths w{.hidden = parts[0]->shape.hidden, .inter = parts[0]->shape.inter};
-    const mqb::experts::cpu::Expert* expert = nullptr;
-    for (uint32_t l = 0; l < loaded.desc.layers && (l == 0 || expert); ++l) expert = expert_format(loaded.desc, l).on_cpu(w);
-    for (uint32_t q = 0; expert && q < ask.requests; ++q)
-      host_experts.push_back(
-          std::make_unique<mqb::experts::Host>(ctx, parts, *expert, mode, q ? host_experts[0].get() : nullptr));
-  }
+  // The lists that hand experts off to the CPU are built where it computes some: a request's run by themselves.
+  std::vector<const mqb::experts::Routed*> experts;
+  for (const Q4DevicePart& p : loaded.parts) experts.push_back(&p.experts);
+  host_experts = mqb::experts::hosts(cards, experts, model.options.host_experts, ask.requests);
   if (!host_experts.empty()) model.lists = table_of(model, ask, true);
 }
 

@@ -45,6 +45,9 @@ namespace l0 {
 class Context;
 class CmdList;
 }  // namespace l0
+namespace mqb::experts {
+class Host;           // mqb/experts/host.h: the experts the CPU computes for a step
+}
 namespace mqb::mnemosyne {
 struct CopyPiece;      // mqb/mnemosyne/mqb_copier.h: a run of a chat's bytes on a card
 }  // namespace mqb::mnemosyne
@@ -72,10 +75,13 @@ struct CheckpointFacts {
 
 // A landing a family's decode lists need between the cards: `turns` sets of rows of `row_bytes`, at most `rows` at
 // once, the words its senders and readers count in, and a part of the card's own beside it (slots its kernels fill
-// before they send).
+// before they send). `words`: every value crosses as a word that is its own flag and its reader puts 0 back
+// (kernels/cards/mail.h), so the landing holds zeros between two calls and a word left in it would be read as the next
+// one. A landing whose rows stay, behind flags that name their call or behind an event, says false.
 struct LandingAsk {
   uint32_t rows = 0, turns = 1;
   size_t row_bytes = 0, counter_bytes = 0, own_bytes = 0;
+  bool words = false;
 };
 // What a copy's decode lists cross the cards through: landings (memory a sender's kernel writes and the reader's
 // polls), and events (a point where one card's list waits on the device for another card's: signalled inside the
@@ -132,6 +138,10 @@ struct CopyAsk {
   // asks it, and the model records no list of chains or trees of more than `step_rows` rows.
   std::function<uint32_t(uint32_t cards, uint32_t requests)> rows_beside{};
   uint32_t step_rows = UINT32_MAX;
+  uint32_t vocab = 0;           // the ids a step may read, below it (settled() asks the model); 0: nobody has said
+  size_t host_free = 0;         // the free host memory the start plans with; 0: what the machine has (mqb::experts::host_free)
+  bool host_tables = false;     // another copy of the process holds what the model keeps in host memory whatever the start
+  bool tells_next = false;      // the model is told the ids of a request's next step as they become known (FamilyCard::comes)
   bool deterministic = true;    // a row's bits are the same in every list: only lists marked `exact` are recorded
   bool media = false;           // the builds that take image rows
   std::string_view weights_cache{};   // --weights-cache: the folder a load keeps its packed buffers in; empty: off
@@ -188,7 +198,8 @@ enum class ListRole : uint8_t {
 //   bound      its launches are bound to the buffers of the requests that step in it: one recording a set of
 //              requests (ListKey::requests), kept by the card engine up to `kept_sets` of them, the least used
 //              dropped. False with several requests: one recording takes any requests through a table of rows
-//   variants   the forms the family may run it in, picked a step by a part of its own (set_step's answer); 1: one
+//   variants   the forms the family may run it in, picked a step by a part of its own (set_step's answer); 1: one. Where the
+//              CPU computes experts for the list (host_side), the second half are the same forms with them handed off
 //   grouped    its recorder marks launches that run side by side (l0::CmdList::group): the list is recorded as one
 //              that keeps its order but for those groups
 //   whole      a step brings exactly `rows` rows: the table then has a list for every number of them
@@ -324,6 +335,12 @@ class FamilyCard {
   // answer is the variant of the list that runs this step (ListRow::variants). A bound list may name requests
   // that have no run in this step: the family keeps their state out of the list's way here.
   virtual uint32_t set_step(const ListKey& key, std::span<const StepRun> runs) = 0;
+  // The CPU's side of the experts for a list, the same object for every card of the copy; null: the cards read them all. The
+  // card engine readies it before the list runs, asks whether this step hands off, and resets it behind a list that failed.
+  virtual mqb::experts::Host* host_side(const ListKey& key) {
+    (void)key;
+    return nullptr;
+  }
   // Asked after record(): where a list's answers lie, the same memory at every step of that list. A bound list
   // leaves each request's rows in that request's words: `run` is the place of the request in the key. A list
   // that takes any requests answers once (run 0) for all its rows.
@@ -335,6 +352,14 @@ class FamilyCard {
     (void)key;
     (void)runs;
   }
+  // Ids of requests' next steps are known before the steps begin: `ids` from row `first` on, those before it told already or not
+  // to be read; the step's first row stands at `pos`. For a model that reads rows of a table by them ahead of the step: it starts
+  // reads of the host's and touches no card. Asked of the copy's first card, where CopyAsk::tells_next says so.
+  struct NextIds {
+    uint32_t request = 0, pos = 0, first = 0;
+    std::span<const uint32_t> ids{};
+  };
+  virtual void comes(std::span<const NextIds> next) { (void)next; }
   // Asked once a list of a step when its lists have ended, or have failed (`ended` false): put back what set_step
   // changed for requests that had no run.
   virtual void stepped(const ListKey& key, bool ended) {
@@ -454,12 +479,12 @@ class FamilyCard {
 
   // The card memory this share holds, by what it is for (the startup's memory lines). plan() answers the least the
   // share runs with; `host`: the weights that plan leaves in host memory (0: none), which a longer card would hold.
-  // `int8`: the groups of FamilyInfo::int8_products whose int8 weights are among it, which are the ones the prompt pass
-  // multiplies in int8. `later`: host memory that prompt calls take as they first need it (the images of the states kept
+  // `int8`: the kinds of products (prompt.int8_products) whose int8 weights are among it, which are the ones the prompt pass
+  // multiplies in int8 from the start on. `later`: host memory that prompt calls take as they first need it (the images of the states kept
   // at snapshot points), which a start leaves free; memory() alone says it.
   struct Memory {
     size_t weights = 0, kv = 0, state = 0, scratch = 0, host = 0, later = 0;
-    std::vector<std::string_view> int8{};
+    Forms<ProductKind> int8{};
     size_t on_card() const { return weights + kv + state + scratch; }
   };
   virtual Memory memory() const = 0;
@@ -468,15 +493,6 @@ class FamilyCard {
 // --- the plug-in -------------------------------------------------------------------------------------------------
 
 struct Limits;   // model/limits.h
-
-// Products of a layer that the int8 prompt pass multiplies in int8; all others of that pass, and every one of the bf16
-// pass, multiply in bf16. Int8 rounds a row otherwise than bf16 does, so nothing but the pass and the number of cards
-// chooses between them: not the memory left, the context, the requests, the drafter or which card it is. What the room
-// decides is which weights stay unpacked on a card, the same bytes a chunk unpacks where they do not.
-struct Int8Products {
-  std::string_view products;
-  uint32_t from_cards = 1;   // on copies of so many cards and more
-};
 
 // What a model is, for the programs and the components that ask instead of naming it.
 struct FamilyInfo {
@@ -493,7 +509,6 @@ struct FamilyInfo {
   std::span<const uint32_t> drafters{};
   std::span<const mqb::prefill::Pass> passes{};
   const Limits* limits = nullptr;         // what its settings may ask of it, its widest prompt chunk among it
-  std::span<const Int8Products> int8_products{};
   std::span<const KvForm> kv_forms{};
   bool media = false;
   // The model writes: its requests go on id by id behind their prompt. False: a request is answered by the rows
@@ -505,6 +520,9 @@ struct FamilyInfo {
   bool chat = true;
   // The names of the model's own options (where a part of it can lie, how a table of it is read).
   std::span<const std::string_view> options{};
+  // The only layers whose rows its lists leave a block drafter, and how far back (0: any distance). No layers: it leaves the ones
+  // a drafter names.
+  CopyAsk::Taps taps{};
 };
 
 // A table of rows that a model reads by a prompt's ids. All zero: the checkpoint has none.
@@ -515,20 +533,12 @@ struct HostTable {
   size_t beside = 0;        // the start's other weights in host memory: experts on no card, the embedding
 };
 
-// The groups of products a copy on `cards` cards multiplies in int8 in this pass: what each card's share holds.
-inline std::vector<std::string_view> int8_products(const FamilyInfo& info, mqb::prefill::Pass pass, uint32_t cards) {
-  std::vector<std::string_view> out;
-  if (pass == mqb::prefill::Pass::L0Int8)
-    for (const Int8Products& p : info.int8_products)
-      if (cards >= p.from_cards) out.push_back(p.products);
-  return out;
-}
-
 // `ask` for a copy on `cards` cards: with the most rows of a step that what stands beside the model takes, and the rows of a
 // prompt chunk that it is planned with first: as asked, else the settings'
 // (Cut::width). A model that does not write reads a request whole in one chunk, so none is longer than the longest request.
 inline CopyAsk settled(const FamilyInfo& info, CopyAsk ask, uint32_t cards) {
   ask.step_rows = ask.rows_beside ? ask.rows_beside(cards, ask.requests) : UINT32_MAX;
+  ask.vocab = info.vocab;
   const Cut* const cut = info.settings ? info.settings->prompt.cut.find(cards) : nullptr;
   if (ask.chunk_rows != 0 || cut == nullptr) return ask;   // (not a split of the model's: check_ask names it)
   ask.chunk_rows = cut->start_rows(ask.requests);
@@ -542,8 +552,9 @@ class ModelFamily {
   virtual const FamilyInfo& info() const = 0;
   // Whether a checkpoint is this model's.
   virtual bool takes(const CheckpointFacts& checkpoint) const = 0;
-  // What a copy's decode lists cross the cards through on `cards` cards; nothing on one card.
-  virtual CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const = 0;
+  // What a copy's decode lists cross the cards through on `cards` cards; nothing on one card. A model answers for several.
+  CrossingAsk crossings(const CopyAsk& ask, uint32_t cards) const { return cards < 2 ? CrossingAsk{} : crosses(ask, cards); }
+  virtual CrossingAsk crosses(const CopyAsk& ask, uint32_t cards) const = 0;
   // The card memory the share of card `rank` of `cards` needs, before anything is loaded: the plan's input.
   virtual FamilyCard::Memory plan(const CheckpointFacts& checkpoint, const CopyAsk& ask, uint32_t rank,
                                   uint32_t cards) const = 0;

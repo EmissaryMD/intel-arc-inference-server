@@ -24,6 +24,7 @@
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/launch_list.h"
 #include "mqb/blocks/linear.h"
+#include "mqb/blocks/prompt_product.h"
 #include "mqb/blocks/slot_matrix.h"
 #include "mqb/loader/line.h"
 #include "mqb/mnemosyne/mqb_mnemosyne.h"
@@ -37,12 +38,9 @@ struct Dims {
   Muse15Desc d;
   mqb::engine::Seat at;
   uint32_t requests = 1, max_len = 0;
-  bool int8_pass = false;       // the prompt pass is l0-int8
-  static constexpr std::string_view kInt8Linears = "linears";   // FamilyInfo::int8_products: every packed linear of a layer
+  mqb::blocks::PromptForms forms{};   // what the prompt pass multiplies in which form
   bool deterministic = true;
   bool taps = false;            // a block drafter reads the model's rows
-  bool trees = false;           // ... and its drafts may branch
-  uint32_t step_rows = UINT32_MAX;   // the most rows of a step that what stands beside the model takes (CopyAsk)
 
   uint32_t q_heads() const { return d.q_heads / at.cards; }
   uint32_t kv_heads() const { return d.kv_heads / at.cards; }
@@ -53,8 +51,6 @@ struct Dims {
   uint32_t vocab() const { return d.vocab / at.cards; }
   uint32_t argmax_groups() const { return (vocab() + 1023u) / 1024u; }
   size_t ring_row() const { return size_t(kv_n()) * 2; }             // a sliding layer's K or V of a position
-  size_t codes_row() const { return size_t(kv_heads()) * 16 * 4; }   // a global layer's K or V codes of a position
-  size_t scales_row() const { return size_t(kv_heads()) * 8 * 4; }   // ... and the scales and offsets of both
   uint32_t table_pages() const { return mqb::mnemosyne::kv_pages(max_len); }   // a request's part of the page table
   uint32_t kv_stride() const { return table_pages() * mqb::mnemosyne::kKvPage; }
   // The binaries' names at these widths. A share no build has kernels for is refused by the first name that is missing.
@@ -66,7 +62,7 @@ struct Dims {
 class Device : public mqb::blocks::KernelSet {
  public:
   Device(l0::Context& ctx, const Dims& dims)
-      : KernelSet(ctx, dims.at.cards > 1), now(l0::CmdList::immediate(ctx)) {}
+      : KernelSet(ctx, dims.at.cards), now(l0::CmdList::immediate(ctx)) {}
 
   std::unique_ptr<l0::Mem> make(size_t bytes) const { return std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, bytes); }
   std::unique_ptr<l0::Mem> host(size_t bytes) const {
@@ -89,28 +85,24 @@ struct StepOf {   // the decode lists' scratch, one for all of them: rows of the
 template <class T>
 struct LaneOf {   // of a chunk of the prompt pass in flight
   T ctrl{}, ids{}, h{}, xq{}, part{}, q{}, g{}, attn{};
-  T xq_i8{}, xs{}, xsum{};   // l0-int8: the int8 activations, their rows' scales, their group sums
+  T xq_i8{}, xs{}, xsum{};   // the activations as int8 rows, their scales, their group sums, where products read them so
   T peer{}, wire{};          // several cards: the others' partial sums; int8 sums: this card's packed
 };
 template <class T>
 struct PromptOf {        // what every lane reads
   T wide_k{}, wide_v{};    // a global layer's K and V of one request in bf16
   T silu{}, sigmoid{};     // their values of every bf16 word
-  T unpacked{};            // `l0`: a linear's bf16 weights where it has no copy
+  T unpacked{};            // a linear's bf16 weights where products read them unpacked and it has no copy
   T last_rows{};           // [requests][hidden]: the activation row a request's head reads
 };
 struct Sizes {
-  size_t loaded = 0;              // the checkpoint's
-  size_t pool = 0, page_table = 0;
-  size_t ring = 0;                // a sliding layer's K or V of every request; `rings` of them
-  uint32_t rings = 0;
+  size_t page_table = 0;
+  size_t ring = 0;                // a sliding layer's K or V of every request
   StepOf<size_t> step{};
   LaneOf<size_t> lane{};
   uint32_t lanes = 1;
   PromptOf<size_t> prompt{};
-  size_t taps = 0;                // the rows a drafter reads, behind a step and a prompt's chunks
-  bool int8_pass = false;
-  FamilyCard::Memory memory() const;
+  FamilyCard::Memory all{};       // the share's
 };
 // `loaded`: the bytes of the weights' table on the card (tensors.h); `rows`: the widest list's, `trees`: some take trees;
 // `pages`: the pool's.
@@ -137,9 +129,11 @@ struct Layer {
   Slot qkvg, o, gate_up, down;       // packed 4-bit linears: q|k|v|g, o_proj, gate|up, down (tensors.h)
   Slot norms;                        // fp32 [4][hidden]
   std::array<WeightCopy, 4> copies;  // of the linears, in that order
-  // sliding: bf16 [requests][ring][kv heads][128]; global: the pool's packed 4-bit rows, u32 [pages][page][kv heads][16]
-  std::unique_ptr<l0::Mem> k, v;
-  std::unique_ptr<l0::Mem> kv_so;  // global: packed f16 {scale, offset}, u32 [pages][page][kv heads][8]
+  std::unique_ptr<l0::Mem> k, v;     // sliding: bf16 [requests][ring][kv heads][128]
+  // global: the pool's packed 4-bit K and V, u32 [pages][page][kv heads][16], and the {scale, offset} of both, packed f16,
+  // u32 [pages][page][kv heads][8]
+  mqb::blocks::CacheRows pool{};
+  mqb::blocks::CacheRows rows() const { return k ? mqb::blocks::CacheRows{k->ptr(), v->ptr()} : pool; }
 };
 struct Weights {
   std::vector<Layer> layers;
@@ -156,9 +150,8 @@ struct Weights {
   void* ring_of(const Dims& s, uint32_t l, bool v, uint32_t request) const {
     return ring(s, l, v).base + size_t(request) * kRing * s.ring_row();
   }
-  // Every sliding layer's tensors, every global layer's, each in image order.
+  // Every sliding layer's tensors in image order.
   std::vector<mqb::speculation::CardRows> rings(const Dims& s) const;
-  std::vector<mqb::speculation::CardRows> paged(const Dims& s) const;
 };
 
 using mqb::blocks::Launch;

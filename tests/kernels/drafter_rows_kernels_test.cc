@@ -40,7 +40,7 @@ constexpr uint32_t kTile = 128, kNone = 0xFFFFFFFFu;
 struct Dev {
   l0::Context ctx{0};
   l0::CmdList now = l0::CmdList::immediate(ctx);
-  mqb::blocks::KernelSet kernels{ctx, false};
+  mqb::blocks::KernelSet kernels{ctx, 1};
   l0::Mem zeros(size_t bytes) {
     l0::Mem m(ctx, l0::MemKind::Device, bytes);
     now.fill(m.ptr(), 0u, bytes);

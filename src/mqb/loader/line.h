@@ -134,6 +134,7 @@ struct Line {
   Cut (*cut)(const D&, Share, uint32_t number) = nullptr;
   Place place = Place::Card;
   Slot G::* aside = nullptr;       // the items that do not lie on the card (Residence), in host memory
+  bool experts = false;            // of a layer's experts: `split` is among the cards that have the layer (Residence::shares)
   Slot G::* of = nullptr;          // made from this slot's bytes, not from a file
   // no tensor's rows: `bytes_of` bytes the plug-in computes, from the tensors `from` names where it reads any
   size_t (*bytes_of)(const D&) = nullptr;

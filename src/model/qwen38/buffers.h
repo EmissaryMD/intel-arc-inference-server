@@ -32,7 +32,7 @@ struct PersistentBuffers : PersistentDims {
   // per-layer state is sized from the model descriptor (gdn_layers,
   // fa_layers); there is no default - a caller has to say which model.
   // `kv` is the KV cache's form (`--kv-cache`); kv_k / kv_v are laid out by
-  // `kv_lay` (model/qwen38/buffer_sizes.h KvLayout).
+  // `kv_lay` (model/qwen38/buffer_sizes.h kv_rows).
   // `control_kind`: the Control's memory (shared; tensor parallel: device memory with a host copy)
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
                     mqb::mnemosyne::KvCache kv = mqb::mnemosyne::default_kv_cache(), l0::MemKind control_kind = l0::MemKind::Shared);
@@ -44,7 +44,8 @@ struct PersistentBuffers : PersistentDims {
   l0::Mem kv_k, kv_v;     // bf16 [fa_layers][max_len][kv-heads 4][256] each = 536.87 MB each @16384 (the dense hybrid: 16)
                           // int8: [fa_layers][max_len][4][256] int8 + [fa_layers][max_len][4] fp16
   uint32_t max_len;
-  KvLayout kv_lay;        // the form and the layout of kv_k / kv_v (fa_layers layers)
+  PoolRows kv_lay;        // the form and the layout of kv_k / kv_v (fa_layers layers)
+  std::array<void*, 2> kv_at() const { return {kv_k.ptr(), kv_v.ptr()}; }
 
   size_t bytes() const;
   // The five fills of a reset, in the order the constructor does
@@ -125,15 +126,10 @@ struct PrefillScratch : PrefillScratchDims {
   // holds the spans of. One sequence prefills at a time and its rows are slot-relative (kv_base apart), so with several
   // sequences it is the per-request cap, not max_len (the pool's positions).
   uint32_t kv8_len;
-  // l0-int8: the int8 linears in chunks of every size, so that a row rounds alike whatever chunk it lies in
-  // (prefill/step.h dense_mlp_backend).
-  bool int8_every_chunk = false;
 
   // The most rows a chunk may have in this scratch: every per-chunk buffer above
   // has this many. Every site that bounds a chunk asks it.
   uint32_t chunk_cap() const { return chunk_cap_; }
-  // ... as the int8 linears take it (mqb/prefill/int8.h).
-  mqb::prefill::LinearRows linear_rows() const { return {chunk_cap_, partials.as<float>(), partials.size()}; }
   size_t bytes() const;
   // The model this scratch was sized for (its widths are the descriptor's).
   const model::ModelDesc& desc() const { return *desc_; }
@@ -166,12 +162,6 @@ struct PrefillScratch : PrefillScratchDims {
   // the caller fills it - prefill::tiled_slab) and kept for the session; route_slab_bytes counts them.
   l0::Mem& gemm_slab(const void* w, size_t bytes, bool& fresh);
   size_t lazy_bytes() const;
-  // weight `w`'s bf16 slabs held for the session in the device memory the plan leaves free (linear_l0's walk,
-  // [N / 1024][K][1024]: it reads them in place of each chunk's dequant), null when none was made.
-  // make_resident_slabs allocates them (prefill::make_resident_l0 fills them).
-  const l0::Mem* resident_slabs(const void* w) const;
-  l0::Mem& make_resident_slabs(const void* w, size_t bytes);
-  size_t resident_bytes() const;
   // The lazy allocations (PrefillLazySizes' names), null until their accessor above makes them. Public so the
   // reflected walks reach them; the accessors are the way in.
   std::unique_ptr<l0::Mem> slab, pf_s, pf_p, kv8_raw, pf_split;
@@ -182,8 +172,6 @@ struct PrefillScratch : PrefillScratchDims {
   uint32_t chunk_cap_;
   [[=mqb::blocks::gpu_state::Outside("one slab per weight, made on first use: route_slab_bytes counts them")]]
   std::map<const void*, l0::Mem> gemm_slabs_;
-  [[=mqb::blocks::gpu_state::Outside("the plan's spare memory, made by the engine after the plan: resident_bytes counts them")]]
-  std::map<const void*, l0::Mem> resident_;
 };
 
 // the MTP head's state, allocated ONLY when the model carries the
@@ -199,7 +187,7 @@ struct PrefillScratch : PrefillScratchDims {
 //   dh         bf16 [5120]: the draft chain's hidden (the head's own post-mtp.norm output).
 //   logits     fp32 [kMaxK][kVocab]: draft i's logits (q_i for the host sampler).
 struct MtpBuffers : MtpDims {
-  // `kv`: the head's KV is in the main cache's form - one layer of KvLayout.
+  // `kv`: the head's KV is in the main cache's form - one layer of kv_rows.
   // `seqs`, `shared`: the requests and the rows of their shared lists, which hh holds too (MtpDims::sizes).
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, mqb::mnemosyne::KvCache kv = mqb::mnemosyne::default_kv_cache(),
              uint32_t seqs = 1, uint32_t shared = 0);
@@ -214,7 +202,8 @@ struct MtpBuffers : MtpDims {
   l0::Mem dh;
   l0::Mem logits;
   uint32_t max_len;
-  KvLayout kv_lay;   // the head's kv_k / kv_v: one layer, the engine's form
+  PoolRows kv_lay;   // the head's kv_k / kv_v: one layer, the engine's form
+  std::array<void*, 2> kv_at() const { return {kv_k.ptr(), kv_v.ptr()}; }
 
   size_t bytes() const;
   // What a reset zeroes when MTP is on (all of it: the head's KV rows are
@@ -224,7 +213,7 @@ struct MtpBuffers : MtpDims {
 
  private:
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const MtpSizes& s,
-             const KvLayout& kv);   // the delegate
+             const PoolRows& kv);   // the delegate
 };
 
 // each group holds exactly one allocation of each of its sizes struct's members (by name), so bytes() and

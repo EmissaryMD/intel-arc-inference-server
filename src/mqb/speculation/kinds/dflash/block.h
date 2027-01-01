@@ -231,7 +231,7 @@ struct Parts {
   uint32_t first = 0;                      // Shares: the id its candidates are counted from
   bool gives_rows = true;                  // the selector's projection of the rows is this card's to give (Left::hid)
   bool projects_first = false;             // it is computed before the ranked ids cross, not behind them
-  bool of_several = false;                 // Launcher's
+  uint32_t cards = 1;                      // Launcher's
   size_t bytes = 0;
   std::shared_ptr<void> weights{};         // what `body` points into
 };

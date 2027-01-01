@@ -17,6 +17,7 @@ class DraftCards final : public speculation::Cards {
   void open() override { c_.open(); }
   void end() override { c_.end_held(); }
   l0::CmdList& now(uint32_t card) override { return c_.now(card); }
+  void drafted(speculation::Request request, uint32_t pos, std::span<const uint32_t> ids) override;
   void retap() override;
   void saved(uint32_t card, const void* base, size_t bytes) override;
   std::vector<model::CardSeat> crossings(const model::CrossingAsk& ask) override;

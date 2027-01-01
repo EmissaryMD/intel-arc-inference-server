@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <span>
 #include <vector>
 
@@ -38,27 +37,6 @@ struct CardRows {
   uint32_t turned = 1;
 };
 // A tensor another card holds has no `base` here: it keeps its place in the image.
-
-// A tensor a layer, all in one allocation: the first layer's rows, and the bytes from one layer's to the next one's.
-struct LayerRows {
-  CardRows first;
-  uint32_t layers = 1;
-  size_t apart = 0;
-};
-// The tensors of a chat's image in order: one group behind the other, the members of a group (alike in their layers) a
-// layer at a time. One without bytes a row (the scales of rows that have none) is left out.
-inline std::vector<CardRows> layer_tensors(std::initializer_list<std::vector<LayerRows>> groups) {
-  std::vector<CardRows> out;
-  for (const std::vector<LayerRows>& group : groups)
-    for (uint32_t l = 0; !group.empty() && l < group.front().layers; ++l)
-      for (const LayerRows& t : group) {
-        if (t.first.row_bytes == 0) continue;
-        CardRows& rows = out.emplace_back(t.first);
-        rows.offset += l * t.apart;
-        if (rows.base) rows.base += l * t.apart;
-      }
-  return out;
-}
 
 // Positions [p, p + n) of one tile of such rows, at `at` of the image: a whole tile as it lies, of a part of one the words
 // that are its positions'.

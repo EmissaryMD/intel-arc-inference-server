@@ -172,14 +172,8 @@ void check_mrope(const std::string& dir) {
   }
 }
 
-mqb::media_tower::Tower::Memory tower_memory(const TowerDesc& d, uint32_t patches) {
-  Weights w;
-  return {.weights = table_of(w, d, nullptr).bytes(loader::Place::Card), .scratch = room(d, patches).bytes};
-}
-
-std::unique_ptr<mqb::media_tower::Tower> make_tower(l0::Context& card, const std::string& dir, const TowerDesc& d,
-                                         uint32_t patches) {
-  return std::make_unique<Tower>(card, dir, d, patches);
+img::TowerPlan tower_plan(const TowerDesc& d, uint32_t patches) {
+  return img::plan_of<Weights, Tower>(d, patches, room(d, patches).bytes, [](Weights& w, const TowerDesc& of) { return table_of(w, of, nullptr); });
 }
 
 }  // namespace model::qwen_vision

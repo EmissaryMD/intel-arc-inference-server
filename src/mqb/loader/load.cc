@@ -1,6 +1,7 @@
 #include "mqb/loader/load.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -68,6 +69,7 @@ class Process {
     const Clock::time_point t0 = Clock::now();
     if (!cache_.hit()) scan();
     checks_ = since(t0);
+    for (uint32_t r = 0; r < cards_.size(); ++r) take(*cards_[r], *ctx_[r]);
     for (uint32_t r = 0; r < cards_.size(); ++r) allocate(*cards_[r], *ctx_[r]);
     plan();
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency()), own = 4 + unsigned(cards_.size());
@@ -85,6 +87,7 @@ class Process {
     for (const auto& u : up_) u->finish();
     fill_ = since(t1);
     cache_.finish();
+    for (uint32_t r = 0; r < cards_.size(); ++r) offer(r);
     if (!cache_.hit()) files_.drop_cache();
     Loaded out{since(t0), {}};
     out.lines = report(out.seconds);
@@ -96,6 +99,65 @@ class Process {
   }
 
  private:
+  // ---- host memory of another copy ---------------------------------------------------------------------------------------
+
+  // A buffer in host memory that a load of this process has filled, for as long as somebody holds it.
+  struct Held {
+    std::string key;
+    std::array<std::weak_ptr<l0::Mem>, 3> own;
+  };
+  static std::pair<std::mutex&, std::vector<Held>&> held() {
+    static std::mutex mutex;
+    static std::vector<Held> all;
+    return {mutex, all};
+  }
+  // Everything the bytes of a slot in host memory follow from, and the context its addresses hold in; empty: no other load's
+  // bytes are taken for it.
+  static std::string key(const Table& t, const Slot& s, const l0::Context& ctx) {
+    if (s.place != Place::Host || s.bytes() == 0) return {};
+    std::string k = std::format("{} {}\n", static_cast<const void*>(ctx.handle()), t.checkpoint().dir());
+    for (const Fill& f : t.fills()) {
+      if (f.slot != &s && f.aside != &s) continue;
+      if (!f.packer) return {};
+      const auto& items = f.aside == &s ? f.off_card : f.on_card;
+      const auto& at = f.aside == &s ? f.aside_at : f.at;
+      k += std::format("at {} {} {} items {:016x} {}", at[0], at[1], at[2], common::word_sum(items.data(), items.size() * sizeof(uint32_t)), f.key());
+    }
+    return k;
+  }
+  // The buffers another copy has filled with the same bytes are this one's too.
+  void take(Table& t, l0::Context& ctx) {
+    const auto [mutex, all] = held();
+    const std::lock_guard lock(mutex);
+    std::erase_if(all, [](const Held& h) { return h.own[0].expired(); });
+    for (Slot* s : t.slots()) {
+      if (s->filled || std::ranges::any_of(s->plane, [](const Slot::Plane& p) { return p.at != nullptr; })) continue;
+      const std::string k = key(t, *s, ctx);
+      const auto h = k.empty() ? all.end() : std::ranges::find(all, k, &Held::key);
+      if (h == all.end()) continue;
+      for (size_t p = 0; p < 3; ++p)
+        if (s->plane[p].own = h->own[p].lock(); s->plane[p].own) s->plane[p].at = s->plane[p].own->ptr();
+      s->filled = true;
+    }
+  }
+  // What this load filled there, for the copies behind it; and what it took, shown to who looks at every item.
+  void offer(uint32_t card) {
+    Table& t = *cards_[card];
+    l0::Context& ctx = *ctx_[card];
+    const auto [mutex, all] = held();
+    const std::lock_guard lock(mutex);
+    for (Slot* s : t.slots()) {
+      if (s->filled || !s->plane[0].own) continue;
+      if (std::string k = key(t, *s, ctx); !k.empty()) all.push_back({std::move(k), {s->plane[0].own, s->plane[1].own, s->plane[2].own}});
+    }
+    if (!options_.item) return;
+    for (const Fill& f : t.fills()) {
+      if (!f.aside || !f.aside->filled) continue;
+      for (size_t i = 0; i < f.off_card.size(); ++i)
+        options_.item(card, f, f.off_card[i], {at(*f.aside, f.aside_at[0] + i * f.bytes[0]), f.bytes[0]});
+    }
+  }
+
   // ---- before the threads --------------------------------------------------------------------------------------------
 
   // Every scale, zero point and group index of GPTQ words, brought in many reads at a time.

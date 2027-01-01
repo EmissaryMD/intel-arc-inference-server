@@ -17,18 +17,21 @@
 #include "l0/launches.h"
 #include "model/qwen38/attn.h"
 #include "model/qwen38/card.h"
+#include "model/qwen38/step_products.h"
 #include "model/qwen38/tp_names.h"
 #include "model/qwen38/verify_attn.h"
 #include "mqb/blocks/delta_block.h"
 #include "mqb/blocks/args.h"
 #include "mqb/blocks/attention.h"
+#include "mqb/blocks/attention_reads.h"
 #include "mqb/blocks/batch_rows.h"
 #include "mqb/blocks/best_ids.h"
 #include "mqb/blocks/control.h"
 #include "mqb/blocks/embedding.h"
 #include "mqb/blocks/gated_delta.h"
 #include "mqb/blocks/launch_list.h"
-#include "mqb/blocks/linear.h"
+#include "mqb/blocks/step_product.h"
+#include "mqb/engine/step_walk.h"
 #include "mqb/fiber/tp_protocol.h"
 
 namespace model::q38 {
@@ -42,7 +45,9 @@ using mqb::blocks::Binding;
 using mqb::blocks::Control;
 using mqb::blocks::LinearId;
 using mqb::blocks::Matrix;
-using mqb::blocks::StepLinear;
+using mqb::blocks::StepNorm;
+using mqb::blocks::StepProduct;
+using mqb::blocks::StepRows;
 using Dims = DecodeScratchDims;
 
 // The words and the rows' table as the kernels index them (src/kernels/CMakeLists.txt).
@@ -65,7 +70,7 @@ static_assert(mqb::blocks::kBatchRowWords == kernels::batch_row::kWords && offse
 static_assert(mqb::mnemosyne::kKvPage == kernels::kKvPage, "the K/V page moved");
 
 constexpr uint32_t kM = Dims::kM, kWide = Dims::kWideM, kWideRows = Dims::kWideRowsM, kNorm = Dims::kNormGroups;
-constexpr uint32_t kHead = Qwen35::kGdnHeadDim, kStateChunks = kHead / 32;   // a delta-net head's state, 32 columns a group
+constexpr uint32_t kHead = Qwen35::kGdnHeadDim;                              // a delta-net head's state, so many rows and columns
 constexpr size_t kPart = Qwen35::kFaHeadDim + 2;                             // a row's partial sums of the attention, fp32
 
 
@@ -88,9 +93,10 @@ class Walk {
     if (s_.shape.pages == Pages::Table) pages_ = own_->pages;
     return *this;
   }
-  Walk& form(const ListForm& f) {
-    form_ = f;
-    if (f.form == Form::OwnTree) tree_ = card_.tree_states()->ptr();
+  // Which head gives the rows' ids: the 2-bit copy with its candidates, and whether whole rows of logits are left (ListRow).
+  Walk& form(Form f, const ListRow& row) {
+    coarse_ = !row.logits || row.both, keeps_logits_ = row.logits;
+    if (f == Form::OwnTree) tree_ = card_.tree_states()->ptr();
     return *this;
   }
   // The rows of up to `requests` requests, through the tables the host writes. `trees`: they are draft trees.
@@ -114,18 +120,19 @@ class Walk {
   }
 
   void step() {
-    embed(words_, w_.embed.ptr(), b_.resid.ptr());
+    const std::vector<mqb::blocks::LayerDesc>& layers = d_.layer_descs();
     uint32_t delta_nets = 0, attentions = 0;
-    for (const mqb::blocks::LayerDesc& l : d_.layer_descs()) {
-      list_.layer(l.index);
-      if (l.kind == mqb::blocks::LayerKind::GDN) delta(l.index, delta_nets++);
-      else attention(l.index, attentions++);
-    }
-    list_.layer(l0::Launches::kNone);
-    head();
-    if (!s_.head) return;
-    // The drafting head's keys and values of the rows, one position behind: each row's id with the hidden row before it.
-    // That is the request's row before the step's first, then the step's own, which stay for the keep of the step.
+    mqb::engine::walk_step(
+        list_, uint32_t(layers.size()), [&] { embed(words_, w_.embed.ptr(), b_.resid.ptr()); },
+        [&](uint32_t i) {
+          if (layers[i].kind == mqb::blocks::LayerKind::GDN) delta(layers[i].index, delta_nets++);
+          else attention(layers[i].index, attentions++);
+        },
+        [&] { head(); }, [&] { if (s_.head) kept_keys(); });
+  }
+  // The drafting head's keys and values of the rows, one position behind: each row's id with the hidden row before it.
+  // That is the request's row before the step's first, then the step's own, which stay for the keep of the step.
+  void kept_keys() {
     const size_t row = s_.shape.hidden_row();
     if (own_) {
       list_.copy(own_->hidden + row, b_.x.ptr(), row * M_);
@@ -170,7 +177,7 @@ class Walk {
   }
   // ... and its rows of logits with the best ids.
   void ranked(float* logits) {
-    linear(matrix(w_.head)).record(kernels_(), launch(), M_, b_.x.ptr(), logits);
+    product_of(matrix(w_.head)).record(kernels_(), launch(), b_.x.ptr(), logits);
     const BestId best = best_id(1);
     best.parts(kernels_(), launch(), logits, b_.argmax_part.ptr(), M_);
     best.pick(kernels_(), launch(), head_words_, b_.argmax_part.ptr());
@@ -213,66 +220,42 @@ class Walk {
   }
 
   // --- the products ------------------------------------------------------------------------------------------------
-  // A single draft's row takes the one-row kernel.
-  StepLinear linear(const Matrix& w) const { return {.w = w, .one_row = M_ == 1 && !words_}; }
-  // A layer's: a card's gate||up leaves the slices of its split.
-  StepLinear linear(uint32_t layer, LinearId id) const {
-    StepLinear l = linear(w_.linear(layer, id));
-    if (land_ && id == LinearId::GateUp) l.w.slices = kernels::linear::tp_gate_up_s(M_, l.w.slices, s_.shape.one_form);
-    return l;
+  StepRows rows() const { return {.rows = M_, .alone = !words_}; }
+  StepProduct product_of(const Matrix& w) const { return step_product(w, rows()); }
+  // A layer's: among several cards a product cut by its inputs crosses into the other card's landing, by a launch behind it, on the
+  // landing of 32 rows with a work-group a chunk for all rows.
+  StepProduct product_of(uint32_t layer, LinearId id) const {
+    StepProduct p = product_of(w_.linear(layer, id));
+    if (land_ && tp_row_parallel(id))
+      p.crossing = {.out = land_->out[0], .counter = land_->send_ctr, .own = card_.folded_row(),
+                    .behind = {crossing(), "cards_step_send", 256, kNorm, M_ > kernels::cards::kTpMRows ? 1u : M_}};
+    return p;
   }
-  // Whether the product has a build that takes the norm before it in (linear/rows.cl).
-  bool takes_norm(uint32_t layer, LinearId id) const {
-    const StepLinear l = linear(layer, id);
-    const kernels::linear::SmallMTuning* const t = l.w.form == Matrix::Form::Int4 ? l.tuning(M_) : nullptr;
-    return t && kernels::linear::gemm_sm_norm_x(M_, *t);
-  }
-  // From 16 rows on a bf16 product's rows run in groups of 8 side by side: a row's bits do not follow its launch.
-  StepLinear bf16(const Matrix& w) const {
-    StepLinear l = linear(w);
-    if (M_ >= kWide) l.groups = {8, "_RG"};
-    return l;
-  }
-  // An int4 product into the partial sums (or `out`); returns their slices. 0: the build did the activation too and wrote
-  // x. The products that cross the cards send their part into the other card's landing, from the kernel itself where its
-  // rows fit the first landing and the wire is fp32.
-  uint32_t product(uint32_t layer, LinearId id, const void* x) { return product(layer, id, x, b_.partials.ptr()); }
-  uint32_t product(uint32_t layer, LinearId id, const void* x, void* out) {
-    const StepLinear l = linear(layer, id);
-    const kernels::linear::SmallMTuning* const t = l.tuning(M_);
+  // The norm before a product, held back for it (norm()).
+  std::optional<StepNorm> taken() {
     const void* const weights = std::exchange(norm_, nullptr);
-    const bool activated = weights && kernels::linear::gemm_sm_silu_out(M_, *t), crosses = land_ && tp_row_parallel(id);
-    const bool sends = crosses && !s_.shape.one_form && M_ <= kernels::cards::kTpMRows;
-    void* const to = activated ? b_.x.ptr() : out;
-    Binding b = l.bind(M_);
-    if (sends) b.binary = kernels::linear::tp_fold_send_variant(b.binary, t != nullptr);
-    if (weights) b.binary = kernels::linear::gemm_sm_norm_x_variant(M_, *t, kNorm);
-    const auto run = [&](const void* in, const auto&... more) { l.as(kernels_(), launch(), b, in, to, more...); };
-    if (weights && kernels::linear::gemm_sm_norm_x_out(*t)) run(b_.resid.ptr(), b_.norm_sumsq.ptr(), weights, x);
-    else if (weights) run(b_.resid.ptr(), b_.norm_sumsq.ptr(), weights);
-    else if (sends) run(x, land_->out[0], land_->send_ctr, card_.folded_row());
-    else run(x);
-    if (crosses && !sends)   // on the landing of 32 rows a work-group a chunk for all of them
-      go({crossing(), "cards_step_send", 256, kNorm, M_ > kernels::cards::kTpMRows ? 1u : M_}, b_.partials.ptr(),
-          land_->out[0], land_->send_ctr,
-         card_.folded_row());
-    return activated ? 0 : l.slices(M_);
+    return weights ? std::optional(StepNorm{b_.resid.ptr(), b_.norm_sumsq.ptr(), weights, b_.x.ptr(), kNorm}) : std::nullopt;
   }
-  // The crossing's two kernels. The wire is bf16 on the landing of 32 rows, half the bytes, and at every row count where
-  // all lists round alike.
+  void product(uint32_t layer, LinearId id, const void* x, void* out) {
+    const std::optional<StepNorm> before = taken();
+    product_of(layer, id).record(kernels_(), launch(), x, out, before ? &*before : nullptr);
+  }
+  void product(uint32_t layer, LinearId id, const void* x) { product(layer, id, x, b_.partials.ptr()); }
+  // The crossing's two kernels. The wire is bf16, half the bytes, in every list, so all round alike.
   std::string crossing() const {
     return kernels::cards::tp_cross_variant(M_, d_.hidden, kNorm, sent_, s_.shape.rank,
         kernels::cards::tp_landing_rows(M_),
-                                     M_ > kernels::cards::kTpMRows || s_.shape.one_form);
+                                     true);
   }
 
   void feed_forward(uint32_t layer, uint32_t slices) {
-    norm(slices, w_.norm(w_.layers[layer].norms, 1), takes_norm(layer, LinearId::GateUp));
-    if (const uint32_t s = product(layer, LinearId::GateUp, b_.x.ptr()))
-      mqb::blocks::StepSilu{kernels::residual::gemm_sm_silu_variant(M_, d_.intermediate, s,
-          d_.shape(LinearId::GateUp).S), d_.intermediate}
-          .record(kernels_(), launch(), b_.partials.ptr(), b_.x.ptr(), M_);
-    product(layer, LinearId::Down, b_.x.ptr());
+    const StepProduct up = product_of(layer, LinearId::GateUp);
+    norm(slices, w_.norm(w_.layers[layer].norms, 1), up.takes_norm());
+    const std::optional<StepNorm> before = taken();
+    const std::string silu = kernels::residual::gemm_sm_silu_variant(M_, d_.intermediate, up.slices(), d_.shape(LinearId::GateUp).S);
+    mqb::blocks::StepFeedForward{.up = up, .down = product_of(layer, LinearId::Down), .activation = mqb::blocks::StepSilu{silu, d_.intermediate},
+                                 .sums = b_.partials.ptr(), .rows = b_.x.ptr()}
+        .record(kernels_(), launch(), b_.x.ptr(), b_.partials.ptr(), before ? &*before : nullptr);
   }
 
   // A block drafter's rows: behind the fold in front of layer `site` the residual is the output of the layer before.
@@ -287,94 +270,54 @@ class Walk {
 
   // --- the delta net -----------------------------------------------------------------------------------------------
   void delta(uint32_t layer, uint32_t g) {
-    const bool taken = takes_norm(layer, LinearId::QkvZ);
+    const bool taken = product_of(layer, LinearId::QkvZ).takes_norm();
     norm(layer == 0 ? 0 : d_.ffn_fold_s(), w_.norm(w_.layers[layer].norms, 0), taken);
     taps(layer);
     const auto products = [&] {
       product(layer, LinearId::QkvZ, b_.x.ptr());
-      const Matrix ab = w_.linear(layer, LinearId::AB);
-      if (ab.form == Matrix::Form::Int4) product(layer, LinearId::AB, b_.x.ptr(), b_.ab_out.ptr());
-      else bf16(ab).record(kernels_(), launch(), M_, b_.x.ptr(), b_.ab_out.ptr());
+      product(layer, LinearId::AB, b_.x.ptr(), b_.ab_out.ptr());
     };
     if (taken) products();   // the first writes the x the second reads
     else list_.group(products);
-    if (table_) delta_rows(layer, g);
-    else delta_step(layer, g);
-    mqb::blocks::StepDeltaGate{kernels::residual::prep_gated_head_variant(M_, d_.gdn_k_heads, d_.gdn_v_heads),
-        d_.gdn_v_heads}.record(
-        kernels_(), launch(), b_.partials.ptr(), b_.gdn_o.ptr(),
-        w_.layers[layer].block.as<uint8_t>() + d_.delta_block().norm, b_.x.ptr(), M_);
+    delta_step(layer, g);
+    delta_net(layer).gate(kernels_(), launch(), M_, b_.x.ptr());
     product(layer, LinearId::OutProj, b_.x.ptr());
     feed_forward(layer, d_.shape(LinearId::OutProj).S);
   }
-  size_t state_layer() const { return size_t(d_.gdn_v_heads) * kHead * kHead * 4; }
-  size_t ring_layer() const { return size_t(PersistentDims::kConvRing) * d_.gdn_conv_dim() * 2; }
-  size_t pending_layer() const { return kernels::delta::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads); }
-  uint32_t defer_chunks() const { return kHead / kernels::delta::gdn_defer_cols(d_.gdn_v_heads); }
-  // One launch over the products' rows from `r0` on: of request `q`'s state, or over `runs` requests' runs.
-  void delta_launch(const std::string& binary, uint32_t chunks, uint32_t layer, uint32_t g, const RequestAt& q, const ArgList& more,
-                    uint32_t r0 = 0, uint32_t runs = 1) {
-    mqb::blocks::StepDelta{binary, d_.gdn_v_heads, chunks}.record_runs(
-        kernels_(), launch(), words_, at(b_.partials, size_t(r0) * d_.shape(LinearId::QkvZ).N * 4),
-        at(b_.ab_out, size_t(r0) * d_.shape(LinearId::AB).N * 4), w_.layers[layer].block.ptr(), q.ring + g * ring_layer(),
-        q.gdn + g * state_layer(), at(b_.gdn_o, size_t(r0) * d_.gdn_value_dim() * 4), more.all(), runs);
+  mqb::blocks::StepDeltaLayer delta_net(uint32_t layer) const {
+    const auto& small = w_.layers[layer].block;
+    return {.heads = {d_.gdn_k_heads, d_.gdn_v_heads}, .layers = d_.gdn_layers, .weights = small.ptr(), .norm = small.as<uint8_t>() + d_.delta_block().norm,
+            .sums = b_.partials.as<float>(), .gates = b_.ab_out.as<float>(), .sum_columns = d_.shape(LinearId::QkvZ).N,
+            .gate_columns = d_.shape(LinearId::AB).N, .out = b_.gdn_o.as<float>()};
   }
-  // Where something drafts, the rows kept of the last step go into the state first and the list's wait beside it. Past 16
-  // rows a chain of launches of 16, the state between them in memory of its own.
+  // The list's rows through the states of net `g`; no row of its own (settle()) leaves the kept ones in them.
   void delta_step(uint32_t layer, uint32_t g) {
-    const uint32_t G = d_.gdn_layers, K = d_.gdn_k_heads, V = d_.gdn_v_heads;
-    ArgList more;
-    if (!own_->pending) return delta_launch(kernels::delta::gdn_step_variant(M_, K, V), kStateChunks, layer, g, *own_, more);
-    more.ptr(own_->pending + g * pending_layer());
-    if (M_ > kWide) {
-      more.ptr(at(*card_.chain_state(), g * state_layer()))
-          .ptr(at(*card_.chain_conv(), g * kernels::delta::gdn_conv_x_layer_bytes(d_.gdn_conv_dim())));
-      for (uint32_t r0 = 0; r0 < M_; r0 += kWide)
-        delta_launch(kernels::delta::gdn_step_chain_variant(r0, G, K, V), kStateChunks, layer, g, *own_, more, r0);
-      return;
-    }
-    if (tree_) more.ptr(tree_);   // the states a branch goes back to, every layer's in turn
-    delta_launch(tree_ ? kernels::delta::gdn_step_tree_variant(M_, G, K,
-        V) : kernels::delta::gdn_step_defer_variant(M_, G, K, V), defer_chunks(),
-                 layer, g, *own_, more);
-  }
-  // Several requests' rows: the first request's state and ring, then the others', which the table names. Past 8 rows a
-  // launch prepares every row's words (behind the products' rows) and the step runs a work-group chunk a request.
-  void delta_rows(uint32_t layer, uint32_t g) {
-    const uint32_t G = d_.gdn_layers, K = d_.gdn_k_heads, V = d_.gdn_v_heads;
-    const RequestAt& first = s_.requests[0];
-    const uint8_t* const ring = first.ring + g * ring_layer();
-    const uint8_t* const states = (s_.gdn ? s_.gdn->as<uint8_t>() : first.gdn) + g * state_layer();
-    const uint8_t* const rings = (s_.rings ? s_.rings->as<uint8_t>() : first.ring) + g * ring_layer();
-    const std::string form = trees_ ? kTreeForm : "";
-    const bool prepared = M_ > kM, waits = s_.pending != nullptr;
-    void* const words = at(b_.partials, size_t(kWideRows) * d_.shape(LinearId::QkvZ).N * 4);
-    if (prepared) {
-      ArgList a;
-      a.ptr(words_).ptr(b_.partials.ptr()).ptr(b_.ab_out.ptr()).ptr(w_.layers[layer].block.ptr()).ptr(ring).ptr(rings);
-      a.ptr(table_).ptr(words);
-      if (trees_) a.ptr(trees_);
-      mqb::blocks::run_list(kernels_(), launch(),
-                            {kernels::delta::gdn_rows_prep_variant(G, K, V) + form, "delta_rows_prep", 256, K,
-                                kWideRows}, a.all());
-    }
-    ArgList more;
-    more.ptr(states).ptr(rings).ptr(table_);
-    if (waits) more.ptr(s_.pending->as<uint8_t>() + g * pending_layer());
-    if (prepared) more.ptr(words);
-    if (trees_) more.ptr(b_.logits.ptr()).ptr(trees_);   // the states a branch goes back to, where the head writes later
-    delta_launch((prepared ? kernels::delta::gdn_step_rows_wide_variant(G, K, V)
-                  : waits  ? kernels::delta::gdn_step_rows_defer_variant(M_, G, K, V)
-                           : kernels::delta::gdn_step_rows_variant(M_, G, K, V)) + form,
-                 waits ? defer_chunks() : kStateChunks, layer, g, first, more, 0, prepared ? requests_ : 1);
+    const size_t state = g * size_t(d_.gdn_v_heads) * kHead * kHead * 4, ring = g * size_t(PersistentDims::kConvRing) * d_.gdn_conv_dim() * 2,
+                 waiting = g * kernels::delta::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads);
+    const auto of = [&](const RequestAt& q) -> mqb::blocks::StepDeltaLayer::Request {
+      return {words_, q.ring + ring, q.gdn + state, q.pending ? q.pending + waiting : nullptr};
+    };
+    const mqb::blocks::StepDeltaLayer net = delta_net(layer);
+    if (!table_)
+      return net.step(kernels_(), launch(), M_, of(*own_), {.states = tree_},
+                      M_ > kWide ? mqb::blocks::StepDeltaLayer::Chain{at(*card_.chain_state(), state),
+                                       at(*card_.chain_conv(), g * kernels::delta::gdn_conv_x_layer_bytes(d_.gdn_conv_dim()))}
+                                 : mqb::blocks::StepDeltaLayer::Chain{});
+    const mqb::blocks::StepDeltaLayer::Request first = of(s_.requests[0]);
+    net.step(kernels_(), launch(), M_, requests_, first,
+             {.rows = table_, .states = s_.gdn ? at(*s_.gdn, state) : first.state, .rings = s_.rings ? at(*s_.rings, ring) : first.ring,
+              .waiting = s_.pending ? at(*s_.pending, waiting) : nullptr,
+              .words = at(b_.partials, size_t(kWideRows) * d_.shape(LinearId::QkvZ).N * 4),
+              // the states a branch goes back to lie where the head writes later
+              .tree = {.states = trees_ ? b_.logits.ptr() : nullptr, .rows = trees_}});
   }
 
   // --- the attention -----------------------------------------------------------------------------------------------
   void attention(uint32_t layer, uint32_t f) {
-    norm(d_.ffn_fold_s(), w_.norm(w_.layers[layer].norms, 0), takes_norm(layer, LinearId::Qkv));
+    norm(d_.ffn_fold_s(), w_.norm(w_.layers[layer].norms, 0), product_of(layer, LinearId::Qkv).takes_norm());
     taps(layer);
     product(layer, LinearId::Qkv, b_.x.ptr());
-    const KvLayer kv = s_.kept.kv_lay.layer(s_.kept.kv_k.ptr(), s_.kept.kv_v.ptr(), f);
+    const mqb::blocks::CacheRows kv = mqb::blocks::cache_rows(s_.kept.kv_lay.layer(s_.kept.kv_at(), 0, f));
     const uint32_t q = d_.fa_q_heads, k = d_.fa_kv_heads;
     write(table_ ? kernels::attention::attn_prep_rows_variant(M_, false, kv8_, q, k, w_.mrope)
           : kv8_ ? kernels::attention::attn_prep_kv8_variant(M_, q, k, w_.mrope)
@@ -386,52 +329,29 @@ class Walk {
     feed_forward(layer, d_.shape(LinearId::OProj).S);
   }
   // The build that reads or writes through a table of pages, and over a draft tree's rows.
-  std::string at_rows(const std::string& v) const { return (pages_ ? kernels::kv_paged(v) : v) + (tree_ ? kTreeForm : ""); }
+  std::string at_rows(const std::string& v) const { return mqb::blocks::StepBehind{.pages = pages_, .trees = tree_, .tree_form = kTreeForm}.form(v); }
+  ArgList behind(const void* table, const void* trees = nullptr) const { return mqb::blocks::StepBehind{table, pages_, trees}.args(); }
 
   // The queries and the gate's rows, the keys and values at the rows' positions. `of`: whose heads the products hold.
-  void write(const std::string& binary, const void* words, const void* norms, const KvLayer& kv, const void* table,
+  void write(const std::string& binary, const void* words, const void* norms, const mqb::blocks::CacheRows& kv, const void* table,
              const ModelDesc& of) {
-    ArgList more;
-    if (table) more.ptr(table);
-    if (pages_) more.ptr(pages_);
     mqb::blocks::AttentionWriter{.binary = at_rows(binary), .groups = of.fa_q_heads + of.fa_kv_heads, .lanes = 256}.record(
-        kernels_(), launch(), words, b_.partials.ptr(), norms, w_.rope.ptr(), b_.attn_q.ptr(), b_.attn_gate.ptr(), rows_of(kv),
-        nullptr, more.all(), M_);
+        kernels_(), launch(), words, b_.partials.ptr(), norms, w_.rope.ptr(), b_.attn_q.ptr(), b_.attn_gate.ptr(), kv,
+        nullptr, behind(table).all(), M_);
   }
-  // One request's rows. The one form reads a row's keys in 8 blocks in every list; else the kernel and its blocks go by
-  // the number of rows (verify_attn.h).
-  void read(const KvLayer& kv) {
-    const uint32_t q = d_.fa_q_heads, k = d_.fa_kv_heads;
-    const bool split = s_.shape.cards > 1, several = pages_ || (split && s_.shape.one_form);
-    const bool one_form = several    ? pool_attn(M_, q, k) || (split && s_.taps && M_ == kWide)
-                          : split    ? s_.taps && M_ == kWide
-                                     : one_form_attn(M_, kv8_, q, k);
-    const bool dpas = one_form || verify_attn_kind(M_, 1, kv8_, q, k) == VerifyAttn::Dpas;
-    const uint32_t blocks = !dpas ? Dims::kAttnV2Blocks : one_form ? kPoolAttnBlocks : verify_attn_blocks(M_);
-    const std::string fold = at_rows(kv8_ ? kernels::attention::attn_v2_kv8_variant(M_, blocks, q,
-        k) : kernels::attention::attn_v2_variant(M_, blocks, q, k));
-    const mqb::blocks::StepParts parts{b_.attn_part.ptr()};
-    ArgList more;
-    if (pages_) more.ptr(pages_);
-    if (tree_) more.ptr(tree_);
-    if (dpas) {
-      const std::string binary = at_rows(kernels::attention::attn_verify_dpas_variant(M_, blocks, kv8_, q, k));
-      const uint32_t groups = kernels::attention::attn_verify_slice_wgs(M_, blocks, q, k);   // a block's slices run over so many
-      const uint32_t chunk = one_form ? kM : kernels::attention::attn_verify_chunk_rows(q, k);
-      Binding b{binary, kv8_ ? "attention_rows_kv8" : "attention_rows", 0, k, blocks, groups};
-      if (!kv8_ && M_ > chunk) b.x = M_ / chunk, b.y = k, b.z = blocks;   // a block's chunks of rows side by side
-      mqb::blocks::StepWalk{b}.record(kernels_(), launch(), words_, b_.attn_q.ptr(), rows_of(kv), parts, more.all());
-      if (groups > 1)   // the second work-group's slices, which lie behind the partials
-        go({binary, "attention_rows_slice_merge", Qwen35::kFaHeadDim, q, blocks}, words_, b_.attn_part.ptr());
-      if (tree_)   // the rows off the first chain: their values in their path's order
-        go({kernels::attention::attn_verify_dpas_tree_variant(), "attention_rows_tree_pv", 256, 2 * M_, q}, words_,
-            kv.v, tree_,
-           b_.attn_part.ptr());
-    } else {
-      mqb::blocks::StepWalk{{fold, kv8_ ? "attention_step_walk_kv8" : "attention_step_walk", 256, k, blocks}}.record(
-          kernels_(), launch(), words_, b_.attn_q.ptr(), rows_of(kv), parts, more.all());
-    }
-    fold_parts(fold, words_, q, M_);
+  // One request's rows, in the one form every list reads in (verify_attn.h); past 8 bf16 rows a block's groups of 8 stand side by side.
+  void read(const mqb::blocks::CacheRows& kv) {
+    const uint32_t q = d_.fa_q_heads, k = d_.fa_kv_heads, blocks = kPoolAttnBlocks;
+    const std::string binary = at_rows(kernels::attention::attn_verify_dpas_variant(M_, blocks, kv8_, q, k));
+    const uint32_t groups = kernels::attention::attn_verify_slice_wgs(M_, blocks, q, k);   // a block's slices run over so many
+    Binding b{binary, kv8_ ? "attention_rows_kv8" : "attention_rows", 0, k, blocks, groups};
+    if (!kv8_ && M_ > kM) b.x = M_ / kM, b.y = k, b.z = blocks;
+    mqb::blocks::StepWalk{b}.record(kernels_(), launch(), words_, b_.attn_q.ptr(), kv, {b_.attn_part.ptr()}, behind(nullptr, tree_).all());
+    if (groups > 1)   // the second work-group's slices, which lie behind the partials
+      go({binary, "attention_rows_slice_merge", Qwen35::kFaHeadDim, q, blocks}, words_, b_.attn_part.ptr());
+    if (tree_)   // the rows off the first chain: their values in their path's order
+      go({kernels::attention::attn_verify_dpas_tree_variant(), "attention_rows_tree_pv", 256, 2 * M_, q}, words_, kv.v, tree_, b_.attn_part.ptr());
+    fold_parts(at_rows(kv8_ ? kernels::attention::attn_v2_kv8_variant(M_, blocks, q, k) : kernels::attention::attn_v2_variant(M_, blocks, q, k)), words_, q, M_);
   }
   void fold_parts(const std::string& binary, const void* words, uint32_t q_heads, uint32_t rows, uint32_t r0 = 0,
                   size_t parts = 0, const void* table = nullptr) {
@@ -444,17 +364,14 @@ class Walk {
   }
   // Several requests' rows: one launch reads each request's keys once for all its rows, then their sums fold in groups of
   // 8 rows.
-  void read_rows(const KvLayer& kv) {
+  void read_rows(const mqb::blocks::CacheRows& kv) {
     const uint32_t q = d_.fa_q_heads, k = d_.fa_kv_heads, blocks = kPoolAttnBlocks;
-    ArgList more;
-    more.ptr(table_).ptr(pages_);
-    if (trees_) more.ptr(trees_);
     // a request of more than 8 rows, which only a tree has, is two runs
     const uint32_t runs = trees_ ? std::min(M_, requests_ + M_ / kM - 1) : requests_;
     mqb::blocks::StepWalk{{kernels::kv_paged(kernels::attention::attn_verify_dpas_rows_variant(blocks, kv8_, q, k)) +
         (trees_ ? kTreeForm : ""),
                            kv8_ ? "attention_rows_kv8" : "attention_rows", 0, k, blocks, runs}}
-        .record(kernels_(), launch(), words_, b_.attn_q.ptr(), rows_of(kv), {b_.attn_part.ptr()}, more.all());
+        .record(kernels_(), launch(), words_, b_.attn_q.ptr(), kv, {b_.attn_part.ptr()}, behind(table_, trees_).all());
     const std::string fold = at_rows(kernels::attention::attn_v2_rows_variant(kM, blocks, kv8_, q, k));
     list_.group([&] {
       for (uint32_t r0 = 0; r0 < M_; r0 += kM)
@@ -471,7 +388,7 @@ class Walk {
     taps(d_.layers);
     const Matrix lm = matrix(w_.head);
     const BestId best = best_id(M_);
-    if (form_.coarse) {
+    if (coarse_) {
       // the 2-bit copy's binaries start at two rows: a step of one row has it twice, and picks the first one's id
       const size_t row = size_t(d_.hidden) * 2;
       if (M_ == 1) list_.copy(at(b_.x, row), b_.x.ptr(), row);
@@ -480,16 +397,15 @@ class Walk {
                                  .gate = card_.head_choice()}
           .record(kernels_(), launch(), b_.x.ptr(), b_.logits.ptr(), b_.partials.ptr(), b_.argmax_part.ptr(), std::max(M_, 2u));
     }
-    if (form_.whole) {
-      const StepLinear l = linear(lm);
-      l.as(kernels_(), launch(), l.bind(M_), b_.x.ptr(), b_.logits.ptr());
-      if (!form_.coarse) best.parts(kernels_(), launch(), b_.logits.ptr(), b_.argmax_part.ptr(), M_);
+    if (keeps_logits_) {
+      product_of(lm).record(kernels_(), launch(), b_.x.ptr(), b_.logits.ptr());
+      if (!coarse_) best.parts(kernels_(), launch(), b_.logits.ptr(), b_.argmax_part.ptr(), M_);
     }
     best.pick(kernels_(), launch(), words_, b_.argmax_part.ptr());
   }
   // `last`: the rows one card's second stage writes.
   BestId best_id(uint32_t last) const {
-    return BestId::of(M_, land_ ? M_ : last, s_.head_rows(), s_.head_used(), land_ != nullptr, s_.shape.rank);
+    return BestId::of(M_, land_ ? M_ : last, s_.head_rows(), s_.head_used(), s_.shape.cards, s_.shape.rank);
   }
 
   // --- the drafting head -------------------------------------------------------------------------------------------
@@ -499,11 +415,11 @@ class Walk {
     finish(weights);
   }
   void drafting_product(const Matrix& w, const void* x, void* out) {
-    const StepLinear l = bf16(w);
-    if (l.groups.rows) return l.record(kernels_(), launch(), M_, x, out);
-    list_.group([&] { l.record(kernels_(), launch(), M_, x, out); });
+    const StepProduct p = product_of(w);
+    const auto multiply = [&] { p.record(kernels_(), launch(), x, out); };
+    p.grouped() ? multiply() : list_.group(multiply);
   }
-  KvLayer drafting_cache() const { return s_.head->kv_lay.layer(s_.head->kv_k.ptr(), s_.head->kv_v.ptr(), 0); }
+  mqb::blocks::CacheRows drafting_cache() const { return mqb::blocks::cache_rows(s_.head->kv_lay.layer(s_.head->kv_at(), 0, 0)); }
   // From the hidden rows and the ids behind them to the layer's keys and values, one position behind.
   void drafting_keys(const void* hidden) {
     const StepHead& h = w_.step_head;
@@ -529,12 +445,9 @@ class Walk {
     const std::string binary = at_rows(head_table_ ? kernels::attention::attn_v2_rows_variant(M_, blocks, kv8_, q, k)
                                        : kv8_      ? kernels::attention::attn_v2_kv8_variant(M_, blocks, q, k)
                                                    : kernels::attention::attn_v2_variant(M_, blocks, q, k));
-    ArgList more;
-    if (head_table_) more.ptr(head_table_);
-    if (pages_) more.ptr(pages_);
     const auto read = [&] {
       mqb::blocks::StepWalk{{binary, kv8_ ? "attention_step_walk_kv8" : "attention_step_walk", 256, k, blocks}}.record(
-          kernels_(), launch(), head_words_, b_.attn_q.ptr(), rows_of(drafting_cache()), {b_.attn_part.ptr()}, more.all());
+          kernels_(), launch(), head_words_, b_.attn_q.ptr(), drafting_cache(), {b_.attn_part.ptr()}, behind(head_table_).all());
     };
     const auto fold = [&] { fold_parts(binary, head_words_, q, M_, 0, 0, head_table_); };
     if (!head_table_) return read(), fold();
@@ -552,7 +465,7 @@ class Walk {
   const CardSeat::Landing* const land_;   // where the other card's part of a sum lands; null: one card
   uint32_t sent_ = 0;                   // the slices of a crossing sum
   l0::CmdList& list_;
-  ListForm form_{};
+  bool coarse_ = false, keeps_logits_ = true;
   const RequestAt* own_ = nullptr;      // the one request; null: `table_`'s
   void* words_ = nullptr;               // the words of the step (null: a draft's), and the drafting head's
   void* head_words_ = nullptr;
@@ -566,17 +479,17 @@ class Walk {
 }  // namespace
 
 void record_step(Card& card, const ListKey& key, l0::CmdList& into) {
-  const ListForm& f = card.form(key);
+  const Form f = card.form(key);
   const ListRow& row = card.lists()[key.list];
   Share& s = card.share();
-  switch (f.form) {
+  switch (f) {
     case Form::Settle: return Walk(card, 1, into).of(key.requests[0]).settle();
     case Form::Rows:
     case Form::RowsTree:
       return Walk(card, row.rows, into)
-          .through(*s.rows_words(s.words), std::min(row.most, row.rows > kM ? row.most : kM), f.form == Form::RowsTree)
+          .through(*s.rows_words(s.words), std::min(row.most, row.rows > kM ? row.most : kM), f == Form::RowsTree)
           .step();
-    default: return Walk(card, row.rows, into).of(key.requests[0]).form(f).step();
+    default: return Walk(card, row.rows, into).of(key.requests[0]).form(f, row).step();
   }
 }
 

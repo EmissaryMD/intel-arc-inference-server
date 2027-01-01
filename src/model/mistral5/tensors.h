@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "model/mistral5/mistral5.h"
-#include "mqb/experts/tier.h"
 #include "mqb/loader/table.h"
 
 namespace model::mistral5 {
@@ -34,7 +33,6 @@ struct BlockWeights {
   Slot latent_up;                                        // bf16
   Slot shared_up, shared_down;                           // FP8
   Slot dense_up, dense_down;                             // FP8
-  void* expert_row = nullptr;   // u64 [2][experts]: where each matrix lies; null: all of them on the card in one range
 };
 
 // The weights of the streams, rows of `BlockWeights::mix`, a value a stream: how much of it a reader takes, and what a
@@ -87,9 +85,9 @@ struct Weights {
   std::unique_ptr<DraftWeights> draft;   // null: not loaded
 };
 
-// Card `at`'s lines over `w`, which stays where it is until they are loaded. `tier`: which experts lie on the card, by the
-// number of their layer among those with experts. `draft`: the drafting layer, on the last card.
-mqb::loader::Table table_of(Weights& w, const Mistral5Desc& d, bool draft, const mqb::experts::Tier& tier, mqb::loader::Share at,
+// Card `at`'s lines over `w`, which stays where it is until they are loaded. `experts`: which cards have a layer's and which
+// of them lie on the card (mqb/experts/facts.h, residence()), by the number of the layer among those with experts. `draft`: the drafting layer, on the last card.
+mqb::loader::Table table_of(Weights& w, const Mistral5Desc& d, bool draft, const mqb::loader::Residence& experts, mqb::loader::Share at,
                             std::shared_ptr<const mqb::loader::Checkpoint> checkpoint);
 
 }  // namespace model::mistral5

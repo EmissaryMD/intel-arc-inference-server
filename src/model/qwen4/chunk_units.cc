@@ -28,7 +28,7 @@ std::vector<ChunkUnit> chunk_units(const Qwen4ExpDesc& one, const ChunkShape& c)
   std::vector<ChunkUnit> units;
   for (uint32_t b = 0; b < 2 * one.layers; ++b) {
     const bool two = b % 2 == 0 ? all : one.forms.int3(b / 2) ? turned : all && fits;
-    if (!c.split && !all && !turned) {
+    if (!c.split && !all && !turned && !(c.together && b % 2 != 0)) {
       units.push_back({b, Part::Whole});
       continue;
     }
@@ -58,7 +58,7 @@ std::vector<mqb::prefill::Unit> unit_facts(const Qwen4ExpDesc& one, const ChunkS
     const uint32_t behind = 3 * u.block;
     if (u.part == Part::Residual) {
       f.leaves = behind + 1;
-      f.reads = !mixer || l == one.ple_layer ? behind + 2 : 0;
+      f.reads = (mixer ? l == one.ple_layer : !c.together) ? behind + 2 : 0;
     } else {
       f.leaves = u.part == Part::First ? behind + 2 : behind + 3;
       f.reads = behind + 3;
@@ -81,13 +81,14 @@ std::vector<mqb::prefill::Unit> unit_facts(const Qwen4ExpDesc& one, const ChunkS
       } else {
         // an int4 product runs at half a bf16 one's rate
         f.macs += one.dense() ? C * H * card.dense_inter * 2 : 2 * C * one.top_k * H * card.moe_inter * 2;
-        f.writes |= kExpertRows | (int3 || one.pf_int8 ? kMixerRows : 0);
+        f.writes |= kExpertRows | (int3 || one.int8(ProductKind::Experts) ? kMixerRows : 0);
         // the words of the rotation across the cut: a copy between the parts, or through the kernels' mailbox
         if (int3) (u.part == Part::First ? f.sends : f.holds) = uint64_t(pf_routed_rows(one, c.rows)) * 64 * 4;
       }
       if (u.part == Part::First) f.keeps = mixer ? kMixerRows : kExpertRows;
     }
     if (!mixer && u.part != Part::Residual) f.ahead = l + 1;
+    if (!mixer && u.part == Part::Block && c.together) f.together = l + 1;
     if (u.part == Part::Rest || whole) {
       if (qsa) {   // a row reads the keys it sees, as many as the selection leaves at most, at a twelfth of a product's rate
         const uint64_t keys = std::min<uint64_t>(c.pos + C, one.max_visible());

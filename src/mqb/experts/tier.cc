@@ -27,6 +27,7 @@ size_t Tier::host_bytes(std::function_ref<size_t(uint32_t)> bytes) const {
 double Tier::share(std::span<const uint32_t> profile) const {
   double hit = 0, all = 0;
   for (size_t i = 0; i < vram.size(); ++i) {
+    if (!away.empty() && away[i / experts]) continue;
     const double c = profile.empty() ? 1.0 : profile[i];
     all += c;
     hit += vram[i] ? c : 0.0;
@@ -44,7 +45,7 @@ Tier whole(uint32_t layers, uint32_t experts) {
 }
 
 uint32_t held(const Room& r, uint32_t experts, bool whole) {
-  if (experts == 0) return 0;
+  if (experts == 0 || r.each == 0) return experts;
   const size_t all = size_t(experts) * r.whole, rest = r.each - r.whole;
   if (all == 0 || r.bytes < all) return uint32_t(std::min<size_t>(experts, r.bytes / r.each));
   if (whole) return experts;
@@ -52,7 +53,7 @@ uint32_t held(const Room& r, uint32_t experts, bool whole) {
 }
 
 size_t take_ahead(Room& r, uint32_t experts, uint32_t places) {
-  if (experts == 0) return 0;
+  if (experts == 0 || r.each == 0) return 0;
   const size_t E = experts, x = r.largest * places, P = r.each, W = r.whole;   // x: a miss in every place
   if (W != 0 && P > W) {
     const auto cost = [&](size_t n) { return E * W + (P - W) * n + (E - n) * x; };
@@ -93,18 +94,18 @@ void give_ahead(Budget::Card& c, uint32_t experts, bool apart) {
 }
 }  // namespace
 
-void Budget::add(size_t capacity, size_t other, size_t each, size_t whole, size_t largest) {
+Budget::Card& Budget::add(size_t capacity, size_t other, size_t each, size_t whole, size_t largest) {
   Card c;
   c.other = other;
   c.room = {.bytes = other >= capacity ? 0 : capacity - other, .each = each, .whole = whole, .largest = largest};
   give_ahead(c, experts, apart);
   c.fits = c.fits && other <= capacity;
-  cards.push_back(c);
+  return cards.emplace_back(std::move(c));
 }
 
 bool all_held(const Budget& b) {
   for (const Budget::Card& c : b.cards) {
-    if (c.room.bytes == 0) return false;
+    if (c.room.bytes == 0 && (c.room.each != 0 || b.experts == 0)) return false;
     for (const uint8_t first : b.first)
       if (held(c.room, b.experts, first) != b.experts) return false;
   }
@@ -119,6 +120,7 @@ Tier fill(const Budget& b, uint32_t card, const std::vector<uint32_t>* counts, c
   t.experts = experts;
   if (b.apart) t.ahead = b.cards.at(card).ahead;
   t.vram.assign(size_t(layers) * experts, 0);
+  t.away = b.cards.at(card).away;
   if (counts && counts->size() < size_t(layers) * experts)
     throw std::invalid_argument("the routing profile has fewer than " + std::to_string(layers) + " x " +
                                 std::to_string(experts) + " counts");
@@ -174,6 +176,8 @@ Tier fill(const Budget& b, uint32_t card, const std::vector<uint32_t>* counts, c
     throw std::invalid_argument("the experts' placement '" + forced +
                                 "': all, none, random:<fraction>:<seed> or adversarial");
   }
+  for (uint32_t l = 0; l < t.away.size(); ++l)
+    if (t.away[l]) std::fill_n(t.vram.begin() + size_t(l) * experts, experts, uint8_t(1));
   if (!forced.empty()) t.source = "'" + forced + "' (a test placement)";
   return t;
 }

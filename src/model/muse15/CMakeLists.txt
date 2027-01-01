@@ -2,7 +2,7 @@
 # archive of their own.
 add_library(b70_family_muse15_host STATIC lists.cc)
 target_include_directories(b70_family_muse15_host PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70_family_muse15_host PUBLIC b70_model b70_mqb_lists)
+target_link_libraries(b70_family_muse15_host PUBLIC b70_model b70_mqb_lists b70_muse_model)
 
 # Its side of pictures: the image processor (picture.cc), the vision tower (tower.cc) and the two as one (media.cc).
 add_library(b70_muse15_media STATIC picture.cc tower.cc media.cc)

@@ -18,21 +18,24 @@ namespace mqb::prefill {
 // The model's values of the cut for one number of cards and one pass: `prompt.cut.<cards>` of its settings file
 // (src/model/<model>/config.jsonc), each with its source; `lanes` is `prompt.exchange.<cards>`'s.
 struct Cut {
-  // A chunk's most rows by the rows a prompt had to read when its reading began (Run::to_read): the last entry whose
-  // `from` is at most that. Never more than the card's scratch holds (Room::rows).
+  // How a prompt's walks are cut, by the rows it had to read when its reading began (Run::to_read): the last entry whose
+  // `from` is at most that.
   struct Rows {
-    uint32_t from = 0, rows = 0;
+    uint32_t from = 0;
+    uint32_t rows = UINT32_MAX;   // a chunk's most rows, never more than the card's scratch holds (Room::rows)
+    // A walk of at least `even_least` rows is spread evenly over `even_over` chunks (0: the lanes) on a multiple of `even`,
+    // the first chunk never shorter than the next, so that what one chunk sends crosses beside the other's work (`even` 0:
+    // chunks are filled in order). `from` goes by the prompt, `even_least` by the walk: a long prompt's last walk may be a
+    // short one.
+    uint32_t even = 0, even_over = 0, even_least = 0;
+    uint32_t together = 0;     // a call takes the rows of all chunks of a walk that begins below this position (Unit::together, Room::together)
   };
-  std::vector<Rows> rows{};
+  std::vector<Rows> rows{};  // none: chunks as wide as the scratch, filled in order
   uint32_t slack = 0;        // a prompt's last chunk may be so many rows wider, where the scratch holds them
   uint32_t lanes = 1;        // the chunks in flight
   // The chunks of a walk. Joined: any number, each taking its lane as the one before leaves it, the next one's first
   // layers beside this one's last. Apart: as many as lanes, and every card ends behind them before the next walk.
   bool joined = false;
-  // A walk's rows of at least `even_from` are spread evenly over the lanes on a multiple of `even`, the first chunk
-  // never shorter than the next, so that what one chunk sends crosses beside the other's work (0: chunks are filled in
-  // order).
-  uint32_t even = 0, even_from = 0;
   // A run that goes on in the next chunk is cut on a multiple of it, counted from its first row in this chunk: a chunk
   // counts its sub-chunks from its own first id. `by_position`: counted from the prompt's position 0, for a model that
   // takes rows together by their positions.
@@ -46,6 +49,9 @@ struct Cut {
   // counted from its first such point to its end in the call: what a drafter's staged rows and its rows kept aside are
   // sized by. A point with more rows behind it than are left of these ends the walk. UINT32_MAX: any number.
   uint32_t image_back = UINT32_MAX;
+  // The settings' prompt.state_images: how many images wait, beside one a request where `image_a_request`; 0: any number.
+  uint32_t images = 0;
+  bool image_a_request = false;
   uint32_t least = 0;        // Facts::least_rows
   // Facts'. `stride` 0: the rows a call has in flight, in whole blocks, so that no call ends short of them at a point.
   uint32_t block = 0, grid = 1, stride = 0, tail = 0, margin = 0;
@@ -78,12 +84,21 @@ struct Room {
   // The images that wait for Call::stored at once. Joined chunks: at least the lanes, and a chunk holds images / lanes
   // snapshot points; chunks apart: a walk holds so many.
   uint32_t images = UINT32_MAX;
+  // The rows of a call that takes several chunks' (Unit::together) stand chunk behind chunk, each from a multiple of
+  // `together_from`. Its launches may write whole tiles of `together_tile` rows, and it has memory for `together` rows; 0: the
+  // model has no such calls.
+  uint32_t together = 0, together_from = 1, together_tile = 1;
   // The units take rows in sets (Run::sets), and give rows back to the host (Run::reads, PromptUnits::read).
   bool sets = false, reads = false;
   // The bytes of a value of its embedded rows, which the rows of files are copied over (inputs.h): bf16's or fp32's.
   uint32_t file_value_bytes = 2;
+  // The most parts a chunk is cut into: a request's rows each, and one more behind each snapshot point.
+  constexpr uint32_t parts() const { return requests + images; }
   bool operator==(const Room&) const = default;
 };
+// The room of a model whose state is copied at a snapshot point: a chunk of `rows` rows of up to `requests` requests, and the images
+// its cut has. The model adds what else is true of its units.
+Room room_for(const Cut& cut, uint32_t rows, uint32_t requests);
 
 // The snapshot points of a call that wait at once for their saves to start (Call::stored), and the most rows that are
 // written behind them before that, the points' together, a row that follows several of its run counted once: for whoever keeps a state of its own beside the model's. Joined chunks: a
@@ -142,7 +157,10 @@ struct Chunk {
   // Where its units end beside the places rows have to cross at (order.h): every chunk of a walk alike, as the order found
   // it faster. Set before PromptUnits::begin.
   Cuts cuts = Cuts::None;
-  uint32_t widest = 0;               // the most rows of a chunk of the call, by which the scratch is laid out
+  // The rows of all the walk's chunks where a launch may take them side by side, each chunk's behind the ones before:
+  // Cut::Rows::together, no more chunks than lanes, and Room::together holds them. 0: none does.
+  uint32_t together = 0;
+  uint32_t widest = 0;               // the most rows a launch of the call takes, by which the scratch is laid out
   // What it reads from the host (inputs.h), set before PromptUnits::begin and before its first unit: host memory every card
   // reads.
   const uint32_t* ids = nullptr;     // [rows]

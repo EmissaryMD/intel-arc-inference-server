@@ -5,6 +5,7 @@
 // one bounded wait a card, the crossings' failure words, the join of the cards' ids, every card's host half behind.
 // A call that fails takes its requests' state; the others go on once the cards are idle and the crossings start
 // from zero.
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "common/host_memory.h"
 #include "l0/context.h"
 #include "l0/fence.h"
 #include "l0/queue.h"
@@ -21,6 +23,7 @@
 #include "mqb/engine/card/card.h"
 #include "mqb/engine/copy_seats.h"
 #include "mqb/engine/side_thread.h"
+#include "mqb/fiber/tp_protocol.h"
 #include "mqb/mnemosyne/mqb_copier.h"
 #include "mqb/mnemosyne/mqb_mnemosyne.h"
 
@@ -157,10 +160,29 @@ class Conductor {
   // Every card's lists of the model's with an event a launch from their next use on (`on`), or without: between two
   // steps. What they took is card(r).ran()'s after each.
   void profile(bool on);
+  // The cards idle: the crossings start from zero. How many words were left in landings that hold none between two calls.
+  uint64_t clear_words();
+  // A call's time and what the machine swapped meanwhile. slow(): it took as long as a crossing's reader polls while the
+  // machine swapped; suspect(): on a copy with landings of words.
+  struct Late {
+    bool on = false;
+    uint64_t moved = 0;
+    std::chrono::steady_clock::time_point since{};
+  };
+  Late from_now() const { return {true, swap_().moved, std::chrono::steady_clock::now()}; }
+  uint64_t swapped(const Late& late) const { return late.on ? swap_().moved - late.moved : 0; }
+  bool slow(const Late& late) const;
+  bool suspect(const Late& late) const { return seats_.words() && slow(late); }
+  // Lists of another component's that crossed and have ended (a prompt pass's), `what` they are: throws where a card's
+  // reader gave up. fail()'s caller says whose state that takes.
+  void crossed(const char* what);
+  // A test's: what the machine swapped so far, and from which time on a call was slow.
+  void watch_host(std::function<common::HostSwap()> swap, uint64_t slow_ns) { swap_ = std::move(swap), slow_ns_ = slow_ns; }
   // The bound of a call's wait on a card.
   void set_bounds_ms(uint32_t step_ms) { step_ns_ = uint64_t(step_ms) * 1000000ull; }
   uint64_t step_ns() const { return step_ns_; }
-  [[noreturn]] void fail(const std::string& what);
+  // `host_short`: what is thrown is a common::HostShort.
+  [[noreturn]] void fail(const std::string& what, bool host_short = false);
 
  private:
   // memory_check()'s: the last prompt call, the steps since, the calls so far and those at the last check
@@ -181,7 +203,12 @@ class Conductor {
   void each(F&& f);
   void mark_failed();
   void restart();
+  uint64_t take_words();
   void begin_call(std::span<const uint32_t> requests);
+  // A call's waits. Only from a fifteenth of the slow time on does it look at the clock and at what the machine swapped.
+  bool waited(l0::Fence& fence, Late& late);
+  // Behind the waits: fails the call where a card's reader gave up, and where the call was slow while the machine swapped.
+  void sound(const char* what, const Late& late);
 
   std::vector<std::unique_ptr<Seat>> cards_;
   std::vector<std::unique_ptr<SideThread>> side_;   // card r's submit, r >= 1, runs on side_[r - 1]
@@ -191,6 +218,9 @@ class Conductor {
   std::unique_ptr<mnemosyne::MQBCopier> copier_;
   uint32_t requests_ = 1;
   uint64_t step_ns_ = 30000000000ull;
+  // The time a reader polls before it gives up: in a call that took as long, one may have, or a sender came after it.
+  uint64_t slow_ns_ = uint64_t(fiber::tp::kWaitUs * 1000);
+  std::function<common::HostSwap()> swap_ = [] { return common::host_swap(); };
   std::vector<uint32_t> ids_;       // the last step's joined ids
   std::vector<uint32_t> call_;      // the requests of the call that runs: they lose their state if it fails
   std::vector<uint32_t> failed_;    // those of the failed call, until the restart

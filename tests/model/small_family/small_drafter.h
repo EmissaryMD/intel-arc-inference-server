@@ -26,6 +26,7 @@ class SmallDrafter final : public mqb::speculation::Kind {
     model::KvForm kv = model::KvForm::Bf16;   // the model's, whose words depend on it
     uint32_t window = 128;     // the positions a ring holds; a text longer than it is drafted wrong
     bool host_walks = false;
+    bool projects = false;     // a step's rows are projected right behind it, in lists nobody waits for
   };
   explicit SmallDrafter(Options options);   // also gives the stand-in driver its kernels
   std::string_view name() const override { return "small block"; }
@@ -44,5 +45,9 @@ class SmallDrafter final : public mqb::speculation::Kind {
 
 // The drafts from depth `depth` of a block on are not the model's ids, in every draft from now on (UINT32_MAX: none).
 void drafts_wrong_from(uint32_t depth);
+// The next projection behind a step whose reader gave up on that card stands for `ms` milliseconds, then sends old words
+// into another card's box:
+// Options::projects over a family with word boxes.
+void late_words(uint32_t ms);
 
 }  // namespace small

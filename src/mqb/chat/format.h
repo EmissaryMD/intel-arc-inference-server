@@ -126,7 +126,7 @@ class Format {
   virtual void answered(std::string_view /*text*/, CallOpening&) const {}
   // The reasoning is closed, `after` stands behind its close: what is written before the call.
   virtual void reasoned(std::string_view after, CallOpening& opening) const;
-  // tool_choice none: the calls' markers, masked for the whole request.
+  // The calls' markers, never written in a chat that offers no tools or whose tool_choice is none.
   virtual std::vector<std::string> call_markers() const { return {}; }
 
   // Where the system prompt and tools that open a chat's prompt end: the ids below it are the same in every chat with the

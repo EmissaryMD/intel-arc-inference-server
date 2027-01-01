@@ -25,6 +25,8 @@ class Queue {
   void execute(uint32_t count, ze_command_list_handle_t* lists, Fence* fence = nullptr);
   uint64_t submissions() const { return made_->made; }
   void synchronize();
+  // ... for at most `timeout_ns`: whether everything submitted so far has ended.
+  bool wait_for(uint64_t timeout_ns);
 
  private:
   Context* ctx_;

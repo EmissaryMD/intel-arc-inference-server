@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "model/model_family.h"
+#include "mqb/andermatt/lists.h"
 #include "mqb/blocks/row_words.h"
 #include "mqb/draft_tree/rows.h"
 
@@ -18,7 +19,7 @@ namespace mqb::blocks {
 inline constexpr uint32_t kListRows = 64, kRunRows = draft_tree::kMostRows;
 
 // The copy's lists; the first is the plain step.
-std::vector<model::ListRow> row_lists(uint32_t requests, bool trees, uint32_t step_rows = UINT32_MAX);
+std::vector<model::ListRow> row_lists(const mqb::andermatt::ListsAsk& ask);
 // The runs a list of `rows` rows has launches for.
 constexpr uint32_t runs_of(uint32_t rows, uint32_t requests) { return rows < requests ? rows : requests; }
 

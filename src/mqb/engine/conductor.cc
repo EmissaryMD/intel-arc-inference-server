@@ -100,9 +100,59 @@ size_t Conductor::kv_bytes(uint32_t positions) const {
   return cards_[0]->engine->kv_bytes(positions) + (drafters_ ? drafters_->kv_row_bytes() * positions : 0);
 }
 
-void Conductor::fail(const std::string& what) {
+void Conductor::fail(const std::string& what, bool host_short) {
   mark_failed();
+  if (host_short) throw common::HostShort("mqb: " + what);
   throw std::runtime_error("mqb: " + what);
+}
+
+bool Conductor::waited(l0::Fence& fence, Late& late) {
+  const uint64_t first = slow_ns_ / 15;
+  if (late.on || !seats_.words() || first >= step_ns_) return fence.wait_for(step_ns_);
+  if (fence.wait_for(first)) return true;
+  late = {true, swap_().moved, std::chrono::steady_clock::now() - std::chrono::nanoseconds(first)};
+  return fence.wait_for(step_ns_ - first);
+}
+
+bool Conductor::slow(const Late& late) const {
+  return late.on && std::chrono::steady_clock::now() - late.since >= std::chrono::nanoseconds(slow_ns_) &&
+         swapped(late) > common::kSwapSeen;
+}
+
+// A word that comes after its reader gave up is in its box when the next call reads it. The reader that gave up says so,
+// however soon that was, and a reader that has not waits for its word. What neither covers is a card the driver stopped
+// in the middle of a crossing while it moved the process's buffers: such a call is computed again whatever it left.
+void Conductor::sound(const char* what, const Late& late) {
+  const bool again = suspect(late);
+  for (uint32_t r = 0; r < cards(); ++r)
+    if (const std::optional<std::string> f = seats_.failed(r))
+      fail(std::string(what) + ": card " + std::to_string(r) + ": " + *f, again);
+  if (again)
+    fail(std::format("{} took {:.1f} s, and the machine moved {:.1f} GB to or from swap meanwhile", what,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - late.since).count(), double(swapped(late)) / 1e9), true);
+}
+
+void Conductor::crossed(const char* what) {
+  if (cards() == 1) return;
+  seats_.read_failures();
+  sound(what, {});
+}
+
+uint64_t Conductor::clear_words() {
+  idle();
+  const uint64_t left = take_words();
+  seats_.zero();
+  return left;
+}
+
+uint64_t Conductor::take_words() {
+  uint64_t all = 0;
+  for (uint32_t n = 0; const uint64_t left = seats_.left(); ++n) {
+    if (n == 3) throw std::runtime_error("mqb: words keep coming into the cards' landings while nothing runs");
+    all += left;
+    seats_.zero();
+  }
+  return all;
 }
 
 void Conductor::restart() {
@@ -122,12 +172,17 @@ void Conductor::restart() {
       throw std::runtime_error("mqb: card " + std::to_string(r) + "'s held lists are still running");
     c.held_pending = false;
   }
+  for (uint32_t r = 0; r < cards(); ++r)   // what rode right behind a step has no fence
+    if (!cards_[r]->queue.wait_for(step_ns_))
+      throw std::runtime_error("mqb: card " + std::to_string(r) + "'s lists behind a step are still running");
   // every card is idle: the crossings start from zero, and what belonged to the failed call's requests is dropped
   seats_.zero();
   for (auto& c : cards_) {
     c->engine->end(false);
     c->engine->forget(failed_);
   }
+  if (const uint64_t late = take_words())
+    std::print(stderr, "warning: {:d} words came into the cards' landings after a failed call had ended, they are taken out\n", late);
   failed_.clear();
   broken_ = false;
 }
@@ -195,12 +250,13 @@ void Conductor::submit(std::span<const uint32_t> takes, const Lists& lists, cons
     }
     throw;
   }
+  Late late;
   for (uint32_t r = 0; r < cards(); ++r) {
     Seat& c = *cards_[r];
     if (!c.pending) continue;
     bool ended = false;
     try {
-      ended = c.fence.wait_for(step_ns_);
+      ended = waited(c.fence, late);
     } catch (...) {   // the wait itself failed: the lists' end is unknown, as after a wait that ran out
       mark_failed();
       throw;
@@ -208,9 +264,7 @@ void Conductor::submit(std::span<const uint32_t> takes, const Lists& lists, cons
     if (!ended) fail(std::string(what) + " on card " + std::to_string(r) + " did not finish within " + ms(step_ns_));
     c.pending = false;
   }
-  for (uint32_t r = 0; r < cards(); ++r)
-    if (const std::optional<std::string> f = seats_.failed(r))
-      fail(std::string(what) + ": card " + std::to_string(r) + ": " + *f);
+  sound(what, late);
 }
 
 void Conductor::join(std::span<Candidates> h, std::vector<uint32_t>& ids, const char* what) {
@@ -222,7 +276,8 @@ void Conductor::join(std::span<Candidates> h, std::vector<uint32_t>& ids, const 
       if (h[r].rows != rows || h[r].width != W)
         throw std::logic_error("mqb: the cards disagree on the rows of " + std::string(what));
       if (h[r].takes) continue;
-      ++(h[r].values != nullptr ? shares : wholes);
+      // one card's best id is the copy's whatever it was ranked by
+      ++(h[r].values != nullptr && (cards() > 1 || W > 1) ? shares : wholes);
       first = std::min(first, r);
     }
     if (rows != 0 && (first == cards() || (shares != 0 && wholes != 0)))
@@ -428,12 +483,13 @@ void Conductor::end_held() {
   open();
   held_at_ = Held::None;
   call_ = held_requests_;   // a failure of it takes these requests' state
+  Late late;
   for (uint32_t r = 0; r < cards(); ++r) {
     Seat& c = *cards_[r];
     if (!c.held_pending) continue;
     bool ended = false;
     try {
-      ended = c.held_fence.wait_for(step_ns_);
+      ended = waited(c.held_fence, late);
     } catch (...) {
       mark_failed();
       throw;
@@ -445,9 +501,7 @@ void Conductor::end_held() {
     call_.clear();
     return;
   }
-  for (uint32_t r = 0; r < cards(); ++r)
-    if (const std::optional<std::string> f = seats_.failed(r))
-      fail("the lists held behind a step: card " + std::to_string(r) + ": " + *f);
+  sound("the lists held behind a step", late);
   if (held_found_) {
     std::array<Candidates, kMostCards> h;
     for (uint32_t r = 0; r < cards(); ++r) h[r] = held_found_(r);

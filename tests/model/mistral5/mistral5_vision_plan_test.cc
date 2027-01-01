@@ -100,13 +100,13 @@ int main(int argc, char** argv) {
   const size_t H = 2048, F = 6144, D = 3072;
   const size_t layer = 2 * H + 4 * H * H + 2 * F * H + F * H;
   const size_t weights = 2 * (608 * H + H + 30 * layer + H + 4 * H * H + H * D + D * D + 3 * H) + 64 * 4;
-  CHECK_EQ(m5::tower_memory(d, 4).weights, weights);
+  CHECK_EQ(m5::tower_plan(d, 4).memory.weights, weights);
   const auto scratch = [&](size_t n) {
     const size_t rows = up256(n), chunk = std::min<size_t>(rows, 2048);
     return up256(rows * H * 2) + up256(std::max(rows * H, up256(n / 4) * 4 * H) * 2) + up256(3 * rows * H * 2) +
            up256(chunk * 2 * F * 4) + up256(chunk * F * 2) + up256(chunk * D * 2) + up256(chunk * 608 * 2);
   };
-  for (const uint32_t n : {4u, 6820u, 12100u}) CHECK_EQ(m5::tower_memory(d, n).scratch, scratch(n));
+  for (const uint32_t n : {4u, 6820u, 12100u}) CHECK_EQ(m5::tower_plan(d, n).memory.scratch, scratch(n));
   std::printf("weights %.2f GB, scratch %.2f GB for the largest picture\n", weights / 1e9, scratch(12100) / 1e9);
 
   const auto units = [&](uint64_t most) {
@@ -132,8 +132,8 @@ int main(int argc, char** argv) {
   one.tower.layers = 1;
   ze_null::cards(1);
   l0::Context card(0);
-  const auto tower = m5::make_tower(card, snapshot, one, 4);
-  const mqb::media_tower::Tower::Memory plan = m5::tower_memory(one, 4);
+  const auto tower = m5::tower_plan(one, 4).make(card, snapshot);
+  const mqb::media_tower::Tower::Memory plan = m5::tower_plan(one, 4).memory;
   CHECK(tower->memory().weights == plan.weights && tower->memory().scratch == plan.scratch);
 
   mistral5_files::Tensors text = tensors(0);   // a text-only export: the config names a tower, no tensor is one

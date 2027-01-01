@@ -67,6 +67,11 @@ add_executable(small_family_conductor_test model/small_family_conductor_test.cc)
 target_include_directories(small_family_conductor_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(small_family_conductor_test PRIVATE small_family ze_null b70_mqb_engine_sides)
 add_test(NAME small_family_conductor_test COMMAND small_family_conductor_test)
+# ... and what the copies of one process plan their host memory with
+add_executable(host_plan_test mqb/engine/host_plan_test.cc)
+target_include_directories(host_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(host_plan_test PRIVATE small_family ze_null b70_mqb_engine_sides)
+add_test(NAME host_plan_test COMMAND host_plan_test)
 # ... and when a copy compares its card memory that is written once
 add_executable(memory_check_test mqb/engine/memory_check_test.cc)
 target_include_directories(memory_check_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -84,8 +89,8 @@ foreach(_t engine start)
   target_link_libraries(media_${_t}_test PRIVATE small_family ze_null b70_mqb_media_tower b70_mqb_serve)
   add_test(NAME media_${_t}_test COMMAND media_${_t}_test)
 endforeach()
-# ... and served: requests through the scheduler and Berghain's rounds
-foreach(_t served pages full_pool)
+# ... and served: requests through the scheduler and MQBAndermatt's rounds
+foreach(_t served pages full_pool mail lists)
   add_executable(small_family_${_t}_test model/small_family_${_t}_test.cc model/small_family/small_drafter.cc)
   target_include_directories(small_family_${_t}_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(small_family_${_t}_test PRIVATE small_family ze_null b70_mqb_media_tower b70_mqb_serve b70_mqb_speculation_dflash)
@@ -143,8 +148,8 @@ add_test(NAME dspark_kind_test COMMAND dspark_kind_test)
 foreach(_t copy copies answer)
   add_executable(small_family_${_t}_test golden/family_${_t}_test.cc model/small_family/small_machine.cc)
   target_include_directories(small_family_${_t}_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(small_family_${_t}_test PRIVATE small_family ze_null b70_mqb_engine_sides b70_mqb_berghain
-    b70_mqb_speculation_kinds b70_mqb_loader)
+  target_link_libraries(small_family_${_t}_test PRIVATE small_family ze_null b70_mqb_engine_sides b70_mqb_andermatt
+    b70_mqb_speculation_kinds b70_mqb_loader b70_mqb_serve)
 endforeach()
 set(_s ${CMAKE_CURRENT_BINARY_DIR}/small_family)
 file(WRITE ${_s}/a.ids "7 12 33 5 61 20 48 3 9 14 55 27 38 41 2 60 11 19 30 44 52 6 17 25 36 47 58 1 10 21 32 43 54 63 8 13 24 35 46 57 4 15 26 37")
@@ -168,6 +173,8 @@ foreach(_m small small-defers small-last)
     add_test(NAME ${_m}_copies_${_c}_test COMMAND small_family_copies_test ${_s}/${_m} ${_s}/a.ids --cards ${_c})
     add_test(NAME ${_m}_answer_${_c}_test COMMAND small_family_answer_test ${_s}/${_m} ${_s}/long.ids
              --answer ${_s}/a.ids --ask ${_s}/b.ids --most-ulp 0 --cards ${_c})
+    set_tests_properties(${_m}_copy_${_c}_test ${_m}_copy_free_${_c}_test ${_m}_copy_points_${_c}_test ${_m}_copies_${_c}_test
+                         ${_m}_answer_${_c}_test PROPERTIES LABELS "host")
   endforeach()
 endforeach()
 add_executable(copy_test l0/copy_test.cc)
@@ -400,7 +407,7 @@ target_link_libraries(spec_accept_test PRIVATE b70_server)
 add_test(NAME spec_accept_test COMMAND spec_accept_test)
 
 # the prompt-lookup matcher against a brute force, host only.
-add_executable(prompt_lookup_test mqb/berghain/prompt_lookup_test.cc)
+add_executable(prompt_lookup_test mqb/andermatt/prompt_lookup_test.cc)
 target_include_directories(prompt_lookup_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prompt_lookup_test PRIVATE b70_server)
 add_test(NAME prompt_lookup_test COMMAND prompt_lookup_test)
@@ -422,12 +429,12 @@ target_include_directories(reconfigure_server_test PRIVATE ${CMAKE_SOURCE_DIR}/s
 target_link_libraries(reconfigure_server_test PRIVATE b70_server)
 add_test(NAME reconfigure_server_test COMMAND reconfigure_server_test)
 
-# the rounds of all requests (src/mqb/berghain) over a made-up model whose clock the tests set (mqb/berghain/fake.h). Host only.
+# the rounds of all requests (src/mqb/andermatt) over a made-up model whose clock the tests set (mqb/andermatt/fake.h). Host only.
 foreach(t book lists planner safeguard reader copy round)
-  add_executable(berghain_${t}_test mqb/berghain/${t}_test.cc)
-  target_include_directories(berghain_${t}_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(berghain_${t}_test PRIVATE b70_mqb_berghain b70_mqb_lists)
-  add_test(NAME berghain_${t}_test COMMAND berghain_${t}_test)
+  add_executable(andermatt_${t}_test mqb/andermatt/${t}_test.cc)
+  target_include_directories(andermatt_${t}_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(andermatt_${t}_test PRIVATE b70_mqb_andermatt b70_mqb_lists)
+  add_test(NAME andermatt_${t}_test COMMAND andermatt_${t}_test)
 endforeach()
 
 # --session-record (mqb::speculation::SessionRecord), host only.
@@ -861,41 +868,6 @@ add_executable(attn_verify_ref_test kernels/attn_verify_ref_test.cc)
 target_include_directories(attn_verify_ref_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)
 add_test(NAME attn_verify_ref_test COMMAND attn_verify_ref_test)
 
-# the verify-attention rule (model/qwen38/verify_attn.h), host only; the built
-# attention_rows names are its arguments (every (M, KV form) the rule can bind must be on a CMake line).
-set(_vattn_built)
-foreach(MM 2 3 4 5 6 7 8 16 32 64)   # 16: wide list; 32 / 64: deep lists
-  foreach(SFX "" _KV8 _Q12KV2 _Q12KV2_KV8 _Q16KV2)   # the per-card 12 / 2 builds; 16 / 2 (q4m)
-    if(TARGET kernel_attention_rows_M${MM}_T32${SFX})
-      list(APPEND _vattn_built attention_rows_M${MM}_T32${SFX})
-    endif()
-  endforeach()
-endforeach()
-# the 8-row lists' 8 key blocks (model::q38::verify_attn_blocks), unpaged and paged, with their reduce; a tp card's walk
-# split over two work-groups (kernels::attention::attn_verify_slice_wgs, _SW2)
-foreach(SFX "" _KV8 _Q12KV2 _Q12KV2_KV8 _Q12KV2_SW2 _Q12KV2_KV8_SW2 _PG${KV_PAGE} _KV8_PG${KV_PAGE})
-  foreach(K attention_rows attention_step_walk)
-    if(TARGET kernel_${K}_M8_T8${SFX})
-      list(APPEND _vattn_built ${K}_M8_T8${SFX})
-    endif()
-  endforeach()
-endforeach()
-# one sequence's one form (model::q38::one_form_attn): the pool's key blocks at every M, unpaged
-foreach(MM 1 2 3 4 5 6 7 8 16 32 64)
-  foreach(SFX "" _KV8)
-    foreach(K attention_rows attention_step_walk)
-      if(TARGET kernel_${K}_M${MM}_T8${SFX})
-        list(APPEND _vattn_built ${K}_M${MM}_T8${SFX})
-      endif()
-    endforeach()
-  endforeach()
-endforeach()
-add_executable(verify_attn_test model/qwen38/verify_attn_test.cc)
-target_include_directories(verify_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(verify_attn_test PRIVATE b70_model)
-b70_target_kernel_dir(verify_attn_test)
-add_test(NAME verify_attn_test COMMAND verify_attn_test ${_vattn_built})
-
 # the production attention_rows binaries + v2's reduce on the card - N1, property R,
 # against v2 at M = 1. Part S always; part D on capture when B70_VERIFY_ATTN_DUMP names it.
 if(B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
@@ -979,9 +951,7 @@ if(B70_TP AND B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   endforeach()
   foreach(KV "" _KV8)   # the 5..7-row lists against the 8-row one
     foreach(MM 5 6 7 8)
-      foreach(TT T8 T32)
-        list(APPEND _sw_deps kernel_attention_rows_M${MM}_${TT}_Q12KV2${KV} kernel_attention_step_walk_M${MM}_${TT}_Q12KV2${KV})
-      endforeach()
+      list(APPEND _sw_deps kernel_attention_rows_M${MM}_T8_Q12KV2${KV} kernel_attention_step_walk_M${MM}_T8_Q12KV2${KV})
       list(APPEND _sw_deps kernel_attention_rows_M${MM}_T8_Q12KV2${KV}_PG${KV_PAGE} kernel_attention_step_walk_M${MM}_T8_Q12KV2${KV}_PG${KV_PAGE})
     endforeach()
   endforeach()
@@ -1137,7 +1107,8 @@ add_dependencies(muse_tp_exact_test ${_muse_exact_step_kernels} kernel_residual_
 add_dependencies(muse_df_exact_test kernel_embedding_int4_offset kernel_embedding_int4_offset_TP kernel_drafter_topk
                  kernel_drafter_topk_B0 kernel_drafter_topk_B101024 kernel_drafter_select_H6656_M16
                  kernel_drafter_prep_H6656_M16 kernel_drafter_prep_H6656_M16_TP)
-add_dependencies(muse_vis_exact_test kernel_media_tower_int4_int8 kernel_media_layer_norm_1536 kernel_media_epilogue_resid kernel_media_epilogue_gelu_erf
+add_dependencies(muse_vis_exact_test kernel_media_tower_int4_int8 kernel_media_layer_norm_1536 kernel_media_layer_norm_1536_fp32
+                 kernel_media_epilogue_resid_fp32 kernel_media_epilogue_resid kernel_media_epilogue_gelu_erf
                  kernel_media_flash_attn_hd96 kernel_head_argmax_stage1_V202048_M1 kernel_head_argmax_stage2_V202048
                  kernel_head_argmax_stage2_V202048_W16 kernel_linear_prompt_bf16_T0_B16_RG8)
 
@@ -1409,7 +1380,15 @@ foreach(_case
     "6;drafters.0..inter is not what the drafter.s kernels are compiled for"
     "7;experts.host is not what the plug-in is built for"
     "8;far_steps is set, the plug-in does not read it"
-    "9;prompt.activation_in_product.2.l0_int8 asks for behind, the plug-in takes within .2 cards")
+    "9;prompt.activation_in_product.2.l0_int8 asks for behind, the plug-in takes within .2 cards"
+    "10;prompt.int8_products.2: .attention. is asked for in int8, the plug-in has it in bf16 alone .2 cards"
+    "11;prompt.int8_products.2: .experts. is asked for in bf16, the plug-in has it in int8 alone .2 cards"
+    "12;prompt.int8_products.2: .experts. is left out, the plug-in has it in int8 .2 cards"
+    "13;prompt.int8_products.2: .mixers. stands twice .2 cards"
+    "14;prompt.int8_products says nothing of the plug-in's int8 pass on 2 cards"
+    "15;prompt.key_spans.2.rows asks for 512, the plug-in takes 384 .2 cards"
+    "16;read_groups.2.steps.0..groups asks for 4, the plug-in takes 2 .2 cards"
+    "17;prompt.choice_slices.2.rows asks for 128, the plug-in takes 64 .2 cards")
   list(GET _case 0 _n)
   list(GET _case 1 _says)
   add_test(NAME model_limits_refusal_${_n}_test
@@ -1481,6 +1460,9 @@ add_test(NAME plugin_interface_lint COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/
 # every copy of a chat between a card and host memory is the copier's (mqb/mnemosyne/mqb_copier.h): no engine and no
 # adapter appends one, makes a list for it or waits for one.
 add_test(NAME kv_copier_lint COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/common/kv_copier_lint.py ${CMAKE_SOURCE_DIR})
+# the places where a model's prompt product rounds its int8 rows in a launch of its own, each with its reason: everywhere else the
+# step in front leaves them (mqb/blocks/prompt_product.h).
+add_test(NAME own_rounding_lint COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/common/own_rounding_lint.py ${CMAKE_SOURCE_DIR})
 # No file outside src/model/ names a model: the rest asks the plug-in (model/model_family.h).
 add_test(NAME model_names_lint COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/common/model_names_lint.py ${CMAKE_SOURCE_DIR})
 set_tests_properties(model_names_lint PROPERTIES LABELS "host")
@@ -1650,6 +1632,11 @@ target_include_directories(kv_pool_model_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(kv_pool_model_test PRIVATE b70_plan)
 add_test(NAME kv_pool_model_test COMMAND kv_pool_model_test)
 # the KV page pool's growth into the expert cache (mqb/mnemosyne/kv_elastic.h) over a mock of the driver's virtual memory.
+add_executable(pool_rows_test mqb/mnemosyne/pool_rows_test.cc)
+target_include_directories(pool_rows_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(pool_rows_test PRIVATE b70_plan)
+add_test(NAME pool_rows_test COMMAND pool_rows_test)
+
 add_executable(kv_elastic_test mqb/mnemosyne/kv_elastic_test.cc)
 target_include_directories(kv_elastic_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME kv_elastic_test COMMAND kv_elastic_test)
@@ -2704,7 +2691,7 @@ set_tests_properties(qwen4_family_test PROPERTIES LABELS "checkpoint;qwen4exp" S
 # the K/V pool of a start with several requests, beside the experts; no card
 add_executable(qwen4_pool_test model/qwen4/qwen4_pool_test.cc)
 target_include_directories(qwen4_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(qwen4_pool_test PRIVATE b70_mqb_engine_sides b70_mqb_berghain b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader
+target_link_libraries(qwen4_pool_test PRIVATE b70_mqb_engine_sides b70_mqb_andermatt b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader
   b70_runtime)
 # ==== Qwen3.8-Flash-Next descriptor and loader ==== (end) ====
 
@@ -4241,20 +4228,20 @@ add_test(NAME inkling2_ops_gpu_test COMMAND inkling2_ops_gpu_test)
 foreach(_t family_answer_test family_copies_test family_copy_test family_drafts_test family_judge_test family_media_test)
   add_executable(${_t} golden/${_t}.cc)
   target_include_directories(${_t} PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(${_t} PRIVATE b70_mqb_engine_sides b70_mqb_berghain b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader b70_runtime)
+  target_link_libraries(${_t} PRIVATE b70_mqb_engine_sides b70_mqb_andermatt b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader b70_mqb_serve b70_runtime)
 endforeach()
 # ... and three of them on the driver that is not there; family_load_sums is no test: it prints a sum a loaded buffer
 foreach(_t family_start_test family_load_sums family_kernels_test)
   add_executable(${_t} golden/${_t}.cc)
   target_include_directories(${_t} PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(${_t} PRIVATE ze_null b70_mqb_engine_sides b70_mqb_berghain b70_mqb_speculation_kinds b70_model_registry
+  target_link_libraries(${_t} PRIVATE ze_null b70_mqb_engine_sides b70_mqb_andermatt b70_mqb_speculation_kinds b70_model_registry
                         b70_mqb_loader b70_runtime)
 endforeach()
 if(B70_TOKENIZER_ENABLED)   # ... and those over b70-serve's image tower
   foreach(_t family_picture_test family_plan_test)
     add_executable(${_t} golden/${_t}.cc)
     target_include_directories(${_t} PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-    target_link_libraries(${_t} PRIVATE b70_mqb_engine_sides b70_mqb_berghain b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader
+    target_link_libraries(${_t} PRIVATE b70_mqb_engine_sides b70_mqb_andermatt b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader
       b70_runtime b70_mqb_media_tower b70_mqb_media_image)
     target_compile_options(${_t} PRIVATE -freflection)
   endforeach()
@@ -4395,7 +4382,7 @@ add_executable(muse_vision_test model/muse15/muse_vision_test.cc)
 target_include_directories(muse_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_vision_test PRIVATE b70_muse15_media b70_mqb_media_image b70_l0)
 b70_target_kernel_dir(muse_vision_test)
-add_dependencies(muse_vision_test kernel_media_layer_norm_1536 kernel_media_flash_attn_hd96 kernel_media_tower_int4_int8
+add_dependencies(muse_vision_test kernel_media_layer_norm_1536 kernel_media_layer_norm_1536_fp32 kernel_media_epilogue_resid_fp32 kernel_media_flash_attn_hd96 kernel_media_tower_int4_int8
                  kernel_media_epilogue_bias kernel_media_epilogue_resid kernel_media_epilogue_gelu_erf kernel_linear_prompt_bf16_T0
                  kernel_linear_prompt_bf16_short_A2_B2_S4 kernel_linear_prompt_bf16_short_A4_B2_S4)
 add_test(NAME muse_vision_test COMMAND muse_vision_test "${B70_MUSE15_SNAPSHOT}" ${B70_ORACLE}/muse-vision)
@@ -4420,6 +4407,11 @@ add_executable(experts_host_test mqb/experts/host_test.cc)
 target_include_directories(experts_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(experts_host_test PRIVATE small_family ze_null b70_mqb_experts)
 add_test(NAME experts_host_test COMMAND experts_host_test)
+# a card's routed experts as its lists read them (mqb/experts/routed.h), for one to four cards
+add_executable(experts_routed_test mqb/experts/routed_test.cc)
+target_include_directories(experts_routed_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(experts_routed_test PRIVATE small_family ze_null b70_mqb_expert_layer)
+add_test(NAME experts_routed_test COMMAND experts_routed_test)
 add_executable(experts_prompt_reads_test mqb/experts/prompt_reads_test.cc)
 target_include_directories(experts_prompt_reads_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(experts_prompt_reads_test PRIVATE b70_mqb_prefill)
@@ -4701,14 +4693,14 @@ set(B70_HOST_TESTS
   kernel_dir_test kv8_sim_test kv8_test kv_elastic_test qsa_int4_sim_test
   requests_as_data_lint
   list_tables_test
-  kv_copier_lint kv_mnemosyne_door_lint kv_one_memory_lint ubers_meer_exchange_lint plugin_order_lint plugin_interface_lint kv_pool_model_test kv_pool_test linear_variant_test
+  kv_copier_lint kv_mnemosyne_door_lint kv_one_memory_lint ubers_meer_exchange_lint plugin_order_lint plugin_interface_lint own_rounding_lint kv_pool_model_test kv_pool_test pool_rows_test linear_variant_test
   lm_head_int8_test
   loop_guard_test memory_plan_test metrics_test minja_ext_test mistral_chat_test model_desc_test
   moe_ref_test mqb_copier_test mistral5_card_test mistral5_checkpoints_test muse15_card_test muse15_lists_test step_rows_test muse15_test muse_fq4_fixture_test muse_server_test muse15_tokenizer_test template_muse15_test
   no_truncation_test openai_test chat_history_test grammar_bounds_test
   pcie_link_test pf_moe_ref_test
   pipeline_args_test prefix_cache_size_test qwen38_pieces_test prefix_cache_test prefix_cache_holes_test prefix_disk_test prefix_server_test
-  berghain_book_test berghain_lists_test berghain_planner_test berghain_safeguard_test berghain_reader_test berghain_copy_test berghain_round_test
+  andermatt_book_test andermatt_lists_test andermatt_planner_test andermatt_safeguard_test andermatt_reader_test andermatt_copy_test andermatt_round_test
   experts_prompt_reads_test prompt_inputs_test experts_tier_test experts_start_test experts_ahead_test experts_host_test written_once_test probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
   qwen4exp_ple_stage_test qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test
@@ -4719,7 +4711,7 @@ set(B70_HOST_TESTS
   structured_output_test
   tap_mean_test tapped_rows_test tekken_test template_inkling2_test toolcall_inkling2_test
   toolcall_test trace_test tp_crossing_protocol_test tp_desc_test ubers_meer_fiber_test ubers_meer_exchange_test order_test limits_test xmx_caesar_test cut_settings_test xmx_caesar_cut_test blocks_linear_test blocks_layers_test tp_protocol_test tp_shapes_test
-  tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
+  tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_m8_names_test
   vram_bars_test media_protocol_test media_daemon_test media_process_test media_remote_test
   dflash_variant_names_test drafter_kernels_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
@@ -4943,7 +4935,7 @@ if(TARGET gdn_intra_names_test)
   list(APPEND B70_HOST_TESTS gdn_intra_names_test)
 endif()
 list(APPEND B70_HOST_TESTS mtp_kind_test dspark_kind_test dflash_forms_test ring_aside_test)
-list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test token_attention_test state_images_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_pages_test small_family_full_pool_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
+list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test token_attention_test state_images_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test host_plan_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_pages_test small_family_full_pool_test small_family_mail_test small_family_lists_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
 list(APPEND B70_HOST_TESTS inkling2_family_test kernel_set_test)
 # no card and no checkpoint: every weight a model or a tower computes while it loads reads only what its line names
 add_executable(computed_weights_test model/computed_weights_test.cc)

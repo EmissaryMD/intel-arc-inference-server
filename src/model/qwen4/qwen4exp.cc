@@ -170,6 +170,7 @@ Qwen4ExpDesc q4_tp_card(const Qwen4ExpDesc& one, uint32_t rank) {
     return v / kQ4TpCards;
   };
   Qwen4ExpDesc c = one;
+  c.cards = kQ4TpCards;
   c.q_heads = half(one.q_heads, "q heads");
   c.kv_heads = half(one.kv_heads, "kv heads");
   c.gdn_k_heads = half(one.gdn_k_heads, "GDN k heads");
@@ -192,6 +193,8 @@ Qwen4ExpDesc q4_tp_card(const Qwen4ExpDesc& one, uint32_t rank) {
   c.vocab_used = one.vocab_used > lo ? std::min(c.vocab, one.vocab_used - lo) : 0;
   return c;
 }
+
+Qwen4ExpDesc q4_card(const Qwen4ExpDesc& one, uint32_t rank, uint32_t cards) { return cards > 1 ? q4_tp_card(one, rank) : one; }
 
 void validate(const Q4Placement& p, const Qwen4ExpDesc& d) {
   if (p.layers != d.layers)

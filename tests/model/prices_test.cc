@@ -9,7 +9,7 @@
 #include "mqb/engine/sides/prices.h"
 
 namespace {
-using mqb::berghain::Timed;
+using mqb::andermatt::Timed;
 using model::KvForm;
 
 double at(const std::vector<Timed>& t, uint32_t requests, uint32_t depth) {

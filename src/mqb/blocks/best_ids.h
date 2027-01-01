@@ -31,13 +31,21 @@ struct BestId {
   // beside it for the join of the cards.
   bool share = false;
 
-  // Over a head of `columns` on this card, `used` of them real ids; `share`: card `rank`'s part of the vocabulary. `last`:
+  // Over a head of `columns` on this card, `used` of them real ids; card `rank`'s of the `cards` that share the vocabulary. `last`:
   // the rows whose ids the second stage writes.
-  static BestId of(uint32_t rows, uint32_t last, uint32_t columns, uint32_t used, bool share, uint32_t rank) {
-    if (!share) return {kernels::head::argmax_stage1_variant(rows, used), kernels::head::argmax_stage2_variant(last),
+  static BestId of(uint32_t rows, uint32_t last, uint32_t columns, uint32_t used, uint32_t cards, uint32_t rank) {
+    if (cards == 1) return {kernels::head::argmax_stage1_variant(rows, used), kernels::head::argmax_stage2_variant(last),
         columns};
     const auto binary = [&](uint32_t m) { return kernels::cards::tp_argmax_variant(m, columns, used, rank * columns); };
     return {binary(rows), binary(last), columns, true};
+  }
+
+  // Over a head whose columns are all real ids, in the binaries of up to 8 rows or of 16.
+  static BestId every_id(uint32_t rows, uint32_t columns, uint32_t cards, uint32_t rank) {
+    const bool wide = rows > 8;
+    if (cards == 1) return {kernels::head::argmax_every_id_stage1(columns), kernels::head::argmax_every_id_stage2(columns, wide), columns};
+    const std::string both = kernels::cards::tp_argmax_every_id(columns, wide, rank * columns);
+    return {both, both, columns, true};
   }
 
   uint32_t groups() const { return (columns + kChunk - 1) / kChunk; }

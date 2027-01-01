@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "check.h"
 #include "kernel_manifest.h"
@@ -32,9 +33,15 @@ int main() {
     for (const char* k : {"3072", "8704"})
       u.emplace(std::string("linear_step_int4_M1_K") + k + "_N5120_S4_L0",
                 "tp_fold_send_test's control: the folded lists bind the linear with cards_step_send as its tail");
+    // every list sends by cards_step_send, bf16 on the wire, and its rows round alike at every number of rows
+    for (const kernels::Variant& v : kernels::sets::kTp) {
+      const std::string_view n = v.name;
+      if (n.starts_with("linear_rows_") && n.ends_with("_tf")) u.emplace(n, "tp_fold_send_test's: a product that sends its own sums");
+      if (n.starts_with("cards_step_M") && (n.ends_with("_S4_F_R0") || n.ends_with("_S4_F_R1")))
+        u.emplace(n, "tp_kernels_test's and tp_fold_send_test's: the crossing with fp32 on the wire");
+    }
+    u.emplace("residual_step_silu_mul_M32_I8704_S1", "the 32-row step over sums a gate||up of one slice left");
     for (const char* kv : {"", "_KV8"}) {
-      u.emplace(std::string("attention_rows_M8_T32_Q12KV2") + kv,
-                "32 key blocks at 8 rows, of the loop that builds one card's: the lists bind 8 there");
       for (const char* pg : {"", "_PG2048"})
         u.emplace(std::string("attention_rows_M8_T8_Q12KV2") + kv + pg,
                   "attn_slice_wg_test's reference: the 8-row lists bind its _SW2 twin (kernels::attention::attn_verify_slice_wgs)");
@@ -127,12 +134,12 @@ int main() {
   CHECK_EQ(bad, 0);
   CHECK(writers > 0);
   // A few names spelled out, so a change in a helper is seen here and not only as a missing file on the cards.
-  for (const char* n : {"cards_step_M1_K5120_G20_S4_F_R1", "cards_step_M4_K5120_G20_S4_F_R0", "delta_step_M1_GK8V24",
+  for (const char* n : {"cards_step_M1_K5120_G20_S4_F_R1_BF16", "cards_step_M4_K5120_G20_S4_F_R0_BF16", "delta_step_M1_GK8V24",
                         "delta_step_defer_M3_GK8V24", "delta_step_defer_M8_GK8V24", "attention_step_walk_M8_T8_Q12KV2_KV8",
                         "attention_rows_M8_T8_Q12KV2_SW2", "cards_step_argmax_M1_N124160_U123917_B124160",
                         "drafter_mtp_confidence_N124160_U123917", "residual_step_silu_mul_M1_I8704",
                         "attention_step_prep_M1_Q12KV2_PG2048", "attention_rows_M8_T8_Q12KV2_KV8_SW2_PG2048",
-                        "delta_step_rows_M8_GK8V24", "attention_step_walk_M5_T32_Q12KV2_KV8_ROWS_PG2048",
+                        "delta_step_rows_M8_GK8V24", "attention_step_walk_M8_T8_Q12KV2_KV8_ROWS_PG2048",
                         "attention_step_prep_M3_S1_ROWS_PG2048", "attention_step_prep_M3_Q12KV2_KV8_ROWS_PG2048"})
     CHECK(decode[0]->contains(n));
   for (const char* n : {"attention_step_prep_M1_Q12KV2_MR_PG2048", "attention_step_prep_M3_Q12KV2_MR_KV8_ROWS_PG2048",

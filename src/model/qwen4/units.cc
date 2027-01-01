@@ -27,11 +27,13 @@ constexpr uint32_t kNgramControls = 2;  // ... and of the n-gram block under a r
 uint32_t walk_rows(uint32_t widest, uint32_t scratch) {
   return widest <= kPfC ? kPfC : widest <= kPfCWide ? std::min(scratch, kPfCWide) : scratch;
 }
-size_t position_rows(uint32_t rows, uint32_t requests) { return qwen_vision::RowStage::positions(rows, parts_of(requests)); }
+size_t position_rows(const mqb::prefill::Room& r) { return qwen_vision::RowStage::positions(r.rows, r.parts()); }
 }  // namespace
 
 mqb::prefill::Room room_of(const Model& m, uint32_t prompt_rows) {
-  return {.rows = prompt_rows, .requests = m.desc.seqs, .image = true, .images = kImages};
+  mqb::prefill::Room r = mqb::prefill::room_for(m.cut, prompt_rows, m.desc.seqs);
+  if (m.cards > 1 && !m.desc.dense()) r.together = prompt_rows, r.together_from = 64;
+  return r;
 }
 
 mqb::speculation::TappedPrompts::Facts prompt_taps(const Model& m, uint32_t prompt_rows) {
@@ -44,8 +46,8 @@ size_t extra_bytes(const Model& m, uint32_t prompt_rows) {
   const Qwen4ExpDesc& d = m.desc;
   size_t n = size_t(d.seqs) * q4_last_row_bytes(d) + mqb::speculation::TappedPrompts::bytes(prompt_taps(m, prompt_rows));
   if (m.cards > 1 && d.has_ple())   // a place a prompt in every chunk
-    n += size_t(mqb::prefill::lanes_of(q4_settings(d), m.cards)) * (parts_of(d.seqs) - 1) * kPleRing * d.hc_n() * 2;
-  if (kernels::shapes(d).mrope) n += mqb::prefill::lanes_of(q4_settings(d), m.cards) * position_rows(prompt_rows, d.seqs) * 12;
+    n += size_t(mqb::prefill::lanes_of(q4_settings(d), m.cards)) * (room_of(m, prompt_rows).parts() - 1) * kPleRing * d.hc_n() * 2;
+  if (kernels::shapes(d).mrope) n += mqb::prefill::lanes_of(q4_settings(d), m.cards) * position_rows(room_of(m, prompt_rows)) * 12;
   return n;
 }
 
@@ -58,12 +60,13 @@ Units::Units(Card& card, const FamilyCard::PromptLists& lists)
       cx_(card.context(), *lists.compute), kc_(card.context()),
       s_(card.context(), card.desc(), card.model().max_len, rows_),
       last_(card.context(), l0::MemKind::Device, size_t(card.desc().seqs) * q4_last_row_bytes(card.one())),
-      lane_(lanes_), images_(card.context(), state_images(card.state_bytes()), card.copy().images), heads_(card.desc().seqs) {
+      lane_(lanes_), images_(card.context(), state_images(card.state_bytes(), room_of(card.model(), rows_).images), card.copy().images), heads_(card.desc().seqs) {
   l0::Context& ctx = card.context();
   const Qwen4ExpDesc &one = card.one(), &d = card.desc();
   Q4LoadedModel& m = card.copy().loaded;
   PfDevSizes z = pf_dev_sizes(one, cards_, rows_, card.has_head());
-  z.ple_ring *= parts_of(d.seqs);
+  const uint32_t parts = room_of(card.model(), rows_).parts();
+  z.ple_ring *= parts;
   gs::allocate<l0::Mem>(beside_, z, [&](std::string_view name, size_t bytes) {
     return l0::Mem(ctx, l0::MemKind::Device, bytes, name == "fold" || name == "yf" || name == "rot_box" ? 4096 : 64);
   });
@@ -73,13 +76,13 @@ Units::Units(Card& card, const FamilyCard::PromptLists& lists)
   }
   taps_ = {ctx, prompt_taps(card.model(), rows_)};
   if (kernels::shapes(one).mrope) {
-    positions_.emplace(ctx, l0::MemKind::Device, size_t(lanes_) * position_rows(rows_, d.seqs) * 12);
+    positions_.emplace(ctx, l0::MemKind::Device, size_t(lanes_) * position_rows(room_of(card.model(), rows_)) * 12);
     for (uint32_t i = 0; i < 2 * lanes_; ++i)   // a lane's next chunk is staged while the last one may still run
-      pictures_.push_back(std::make_unique<qwen_vision::RowStage>(ctx, rows_, parts_of(d.seqs)));
+      pictures_.push_back(std::make_unique<qwen_vision::RowStage>(ctx, rows_, parts));
   }
   prepare_hc_slabs(ctx, cx_, kc_, one, card.part(), m.hc_slab_bytes[rank_]);
   kc_.silu_table(cx_);
-  if (one.pf_int8) {
+  if (one.int8(ProductKind::Mixers)) {
     int8_ = prepare_pf_int8(ctx, cx_, kc_, card.part(), d, rows_);
     s_.i8 = int8_.get();
   }
@@ -148,7 +151,7 @@ size_t Units::bytes() const {
 }
 
 mqb::prefill::Room Units::room(mqb::prefill::Pass pass) const {
-  if ((pass == mqb::prefill::Pass::L0Int8) != card_.desc().pf_int8)
+  if (pass != card_.desc().pass())
     throw std::logic_error(card_.desc().name + ": the copy was made for the other prompt pass");
   return room_of(card_.model(), rows_);
 }
@@ -156,7 +159,6 @@ mqb::prefill::Room Units::room(mqb::prefill::Pass pass) const {
 // --- between the cards ----------------------------------------------------------------------------------------------
 
 mqb::prefill::PromptUnits::Crossings Units::crossings() const {
-  if (cards_ < 2) return {};
   return {2 * card_.one().layers, cross::kGroups};
 }
 
@@ -182,7 +184,7 @@ void Units::bind_lane(uint32_t lane) {
   }
   t.packed = at(*beside_.packed, size_t(lane) * tp_packed_rows(walks_.rows) * kListPacked * 4);
   t.routes = at(*beside_.route_rows, lane * R * kRouteWords * 4);
-  t.ple_ring = at(*beside_.ple_ring, size_t(lane) * parts_of(one.seqs) * kPleRing * one.hc_n() * 2);
+  t.ple_ring = at(*beside_.ple_ring, size_t(lane) * room_of(card_.model(), rows_).parts() * kPleRing * one.hc_n() * 2);
   if (beside_.rot_box) {   // the whole form of a rotated layer writes its words into the other card's box itself
     const size_t box = beside_.rot_box->size() / lanes_ / 4;
     t.rot_box = beside_.rot_box->as<uint32_t>() + lane * box;
@@ -194,10 +196,10 @@ void Units::bind_lane(uint32_t lane) {
 
 ChunkShape Units::shape(const mqb::prefill::Chunk& chunk) const {
   return {.pos = chunk.parts.front().pos, .rows = chunk.rows, .split = chunk.split.split(), .cuts = chunk.cuts, .scratch = walk_rows(chunk.widest, rows_),
-          .overlap = overlap_, .rotation = rotation_parts_};
+          .overlap = overlap_, .rotation = rotation_parts_, .together = chunk.together != 0};
 }
 std::vector<mqb::prefill::Unit> Units::units(const mqb::prefill::Chunk& chunk) const {
-  if (cards_ == 1) return {mqb::prefill::Unit{}};
+  if (cards_ == 1) return {mqb::prefill::Unit{}};   // its launches take what a crossing would part
   return unit_facts(card_.one(), shape(chunk));
 }
 uint32_t Units::copies_ahead(const mqb::prefill::Plan& plan, uint32_t walk) const {
@@ -209,8 +211,7 @@ void Units::begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::
   l0::Context& ctx = card_.context();
   plan_ = &plan;
   runs_ = runs;
-  uint32_t widest = 0;
-  for (const mqb::prefill::Chunk& c : plan.chunks) widest = std::max(widest, c.rows);
+  const uint32_t widest = plan.chunks.front().widest;
   walks_ = {.cx = &cx_, .kc = &kc_, .s = &s_, .m = &card_.copy().loaded, .desc = &card_.desc(), .cards = cards_, .rank = rank_,
             .overlap = overlap_, .rows = walk_rows(widest, rows_), .kept = last_.ptr(), .head = card_.model().head,
             .head_R = beside_.mtp_R.get(), .head_part = beside_.mtp_part.get(), .head_q16 = beside_.mtp_q16.get()};
@@ -299,7 +300,7 @@ std::vector<Units::StateCopy> Units::copies_of(uint32_t request, uint32_t pos) {
 
 // The chunk's description, and what the host has to do before its first command.
 void Units::open(const mqb::prefill::Chunk& chunk) {
-  const Qwen4ExpDesc &one = card_.one(), &d = card_.desc();
+  const Qwen4ExpDesc& one = card_.one();
   const uint32_t c = index(chunk), first = part0(chunk), lane = chunk.lane, n = uint32_t(chunk.parts.size());
   if (chunk.index == 0)
     kc_.use(tp_short_set(one, walks_.rows, chunk.parts[0].pos, chunk.rows) && cards_ > 1 ? "short" : "");
@@ -312,7 +313,7 @@ void Units::open(const mqb::prefill::Chunk& chunk) {
   const bool split = chunk.split.split();
   const bool taps = rank_ == 0 || split;
   qwen_vision::RowStage* const pictures = pictures_.empty() ? nullptr : pictures_[c % pictures_.size()].get();
-  if (pictures) pictures->begin(positions_->as<uint32_t>() + lane * position_rows(rows_, d.seqs) * 3);
+  if (pictures) pictures->begin(positions_->as<uint32_t>() + lane * position_rows(room_of(card_.model(), rows_)) * 3);
   for (uint32_t i = 0; i < n; ++i) {
     const mqb::prefill::Part& p = chunk.parts[i];
     Card::Request& q = card_.request(p.request);
@@ -333,6 +334,9 @@ void Units::open(const mqb::prefill::Chunk& chunk) {
                       .pctl = parts + plan_->parts.size() * kPartControls + size_t(first) * kNgramControls, .split = split, .chunk = &chunk};
   L.ring = card_.experts() ? card_.experts()->reads(chunk) : std::nullopt;
   if (L.ring) k.ring = &*L.ring;
+  if (chunk.together)
+    for (uint32_t i = c - chunk.index; i < c; ++i) k.route_row += plan_->chunks[i].rows;
+  k.together = chunk.together;
   if (!images_.points(chunk).empty())
     k.after = [this, first, split](uint32_t h, uint32_t layer, bool ngram_state, bool owner) {
       const std::span<const mqb::prefill::StateImages::Point> points = images_.points();
@@ -355,7 +359,18 @@ bool Units::unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) {
   if (unit == 0) open(chunk);
   Lane& l = lane_[chunk.lane];
   if (cards_ == 1) return l.walk->whole(), false;
-  l.walk->unit(l.units.at(unit), at);
+  const std::optional<std::span<const mqb::prefill::Chunk>> call = std::exchange(together_, std::nullopt);
+  if (!call) {
+    l.walk->unit(l.units.at(unit), at);
+  } else if (call->empty()) {
+    l.walk->taken(l.units.at(unit), at);
+  } else {
+    std::vector<At> ats;
+    std::vector<Q4ChunkWalk::Beside> beside;
+    ats.reserve(call->size());
+    for (const mqb::prefill::Chunk& other : call->subspan(1)) beside.push_back({&*lane_[other.lane].walk, &ats.emplace_back(at.of(other.index))});
+    l.walk->unit(l.units.at(unit), at, beside);
+  }
   return unit + 1 < l.units.size();
 }
 

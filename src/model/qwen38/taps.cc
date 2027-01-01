@@ -60,7 +60,7 @@ void DraftHead::set(const mqb::speculation::StepList& list, std::span<const Row>
 mqb::engine::Candidates DraftHead::found(const mqb::speculation::StepList& list) {
   const Share& s = card_.share();
   Control& c = list.rows == 1 ? s.requests.at(list.requests[0]).words->draft : s.draft_words(s.words_host)->step;
-  return {.rows = list.rows, .ids = c.out_token, .values = s.shape.cards > 1 ? c.out_value : nullptr};
+  return {.rows = list.rows, .ids = c.out_token, .values = c.out_value};
 }
 
 const float* DraftHead::stat(const mqb::speculation::StepList& list) const {
@@ -91,7 +91,7 @@ mqb::speculation::TapRows Taps::rows() const {
 
 const void* Taps::step_taps(const ListKey& list) const {
   const Share& s = card_.share();
-  switch (card_.form(list).form) {
+  switch (card_.form(list)) {
     case Form::Own:
     case Form::OwnTree:
     case Form::Rows:

@@ -13,9 +13,13 @@
   "requests_a_card": 8,
 
   // The image tower: a vision transformer over patches of 14 pixels, in windows or over the whole picture, and a projector.
+  // stream: one channel of the running sum grows past 25,000, where a bf16 step is 128 and more, and its rounding moves all the
+  // others. Image tokens to an fp32 run, 1 - cosine over 19 pictures: 0.0060 with fp32 (0.021 on the worst picture), 0.017
+  // with bf16 (0.084), for 1.4 % of a picture's time and 48 MiB.
   "media": {
     "image": { "patch": 14, "temporal": 2, "merge": 2, "layers": 50, "width": 1536, "heads": 16, "mlp": 8960,
-               "positions": 32, "projector": 4096, "norm": 0.00001, "theta": 10000 }
+               "positions": 32, "projector": 4096, "norm": 0.00001, "theta": 10000, "stream": "fp32",
+               "transparency": "key" }
   },
 
   // The drafter with a checkpoint of its own: what that must say, field by field.
@@ -31,6 +35,15 @@
   "ngram": null,
   // A step's attention has one form at every position.
   "far_steps": null,
+  // The work-groups the attention of a global layer starts for each of a row's 128 blocks of keys, by the step's rows: those past a row's
+  // blocks return at once, and a launch of few rows is faster with them. Two cards at 131k keys: a step of one row takes 18.4 ms and one
+  // of two 18.8, with one group a block 24.0 and 20.5; from four rows on one group is the fastest.
+  "read_groups": {
+    "1": { "steps": [{ "rows": 1, "groups": 4 }, { "rows": 3, "groups": 1 }], "source": { "basis": "estimate" } },
+    "2": { "steps": [{ "rows": 1, "groups": 8 }, { "rows": 3, "groups": 1 }], "source": { "basis": "estimate" } }
+  },
+  // Every number of rows stands at every position.
+  "row_limits": null,
   // The head is read whole: the plug-in makes no short copy of it.
   "short_head": null,
 
@@ -60,10 +73,25 @@
     // first: the same bits. One card: 384 rows take 298 ms against 385, 512 rows 398 against 399.
     "direct_rows": { "1": { "rows": 448, "source": { "basis": "estimate" } },
                      "2": { "rows": 320, "source": { "basis": "estimate" } } },
-    "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "choice_slices": null, "laid_rows": null,
     "delta_blocks": null,
+    // l0-int8's chunks of up to so many rows that end at position `from` or later read the global layers' keys in spans side by side. The
+    // spans follow the chunk's rows and depth, so its rows round as no other chunk's do: the cut keeps such a run whole (cut, the int8
+    // pass's `whole`, the same rows), l0 and --deterministic take the one walk.
+    "key_spans": { "1": { "rows": 192, "from": 4096, "with_own": true, "source": { "basis": "estimate" } },
+                   "2": { "rows": 384, "from": 4096, "with_own": true, "source": { "basis": "estimate" } } },
+    // The rows of one launch of a global layer's walk: 256 work-groups, one wave of the card. The same bits at any number.
+    "read_launches": { "1": { "launches": [{ "from": 0, "rows": 256 }], "source": { "basis": "estimate" } },
+                       "2": { "launches": [{ "from": 0, "rows": 512 }], "source": { "basis": "estimate" } } },
+    // The kinds of products l0-int8 multiplies in int8, each by itself; a kind's distances from fp32 (ulp) and its times (ms) stand
+    // beside it once they are measured. linears: every packed linear of a layer.
+    "int8_products": { "1": [{ "kind": "linears", "int8": true, "source": { "basis": "estimate" } }],
+                       "2": [{ "kind": "linears", "int8": true, "source": { "basis": "estimate" } }] },
     "int8_bf16_rows": null,
 
+    "whole_columns": null,
+    // state_images: the rings hold the rows before a snapshot point, so any number of points waits
+    "state_images": null,
     // The gate || up product ends in the activation (true), or a launch behind it makes it: the same bits. A prompt's ms
     // with it and without, lower is better. l0: one card 4,096 ids 1,887 and 1,894, 32,768 ids 17,203 and 17,260; two
     // cards no gain (4,096 ids 1,022.2 and 1,021.8, 8,192 ids 2,044.8 and 2,043.1). l0_int8: slower, one card 4,096 ids
@@ -109,7 +137,7 @@
              "source": { "basis": "estimate" } },
       // even: from 1,024 rows on two halves on the products' 256-row tiles, so that two chunks are in flight.
       "2": { "width": [{ "rows": 4096 }],
-             "rows": [{ "from": 0, "rows": 4096 }], "joined": true, "by_position": false, "even": 256, "even_from": 1024, "runs": 16,
+             "rows": [{ "from": 0, "rows": 4096, "even": 256, "even_least": 1024 }], "joined": true, "by_position": false, "runs": 16,
              "block": 2048, "grid": 64, "stride": 2048,
              "l0": { "multiple": 64, "margin": 8 },
              "l0_int8": { "multiple": 64, "whole": 384, "least": 448 },
@@ -136,6 +164,14 @@
       // Two cards, tokens a second of all requests / of the slowest long answer, one run each: 8 requests 438 / 45 at 1,
       // 449 / 36 at 0.8, 449 / 41 at 0.65; 16 requests 487 / 36, 478 / 29 and 495 / 34.
       "2": { "share": 0.65, "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" } }
+    },
+    // The share of the best speed a prompt is read at below which no prompt call beside answers falls; a call takes 400 ms at
+    // most. Higher: long prompts end earlier, and the answers beside them write slower meanwhile.
+    "prompt_share": {
+      // One card: not timed, the value of two.
+      "1": { "share": 0.8, "source": { "basis": "estimate" } },
+      // Two cards, three prompts of 30,000 ids beside one answer: the last one's first id 43.7 s at 0.6 and 31.2 s at 0.8, its longest pause 0.49 s.
+      "2": { "share": 0.8, "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-31" } }
     },
     // Whether a request's drafts may branch, several ids after one: the round then checks a tree of them.
     // A round with branches keeps more ids: 12 to 16 % faster texts at 1 request, 7 to 9 % at 2, up to 4 % at 8.
@@ -190,9 +226,9 @@
       ],
       "calls_l0": [
         { "rows": 32, "ms": 47.1 }, { "rows": 64, "ms": 48.3 }, { "rows": 128, "ms": 70.6 },
-        { "rows": 256, "ms": 130 }, { "rows": 384, "ms": 195 }, { "rows": 512, "ms": 216 },
-        { "rows": 768, "ms": 308 }, { "rows": 1024, "ms": 308 }, { "rows": 1536, "ms": 438 },
-        { "rows": 2048, "ms": 566 }, { "rows": 3072, "ms": 1032 }, { "rows": 4096, "ms": 1116 },
+        { "rows": 256, "ms": 130 }, { "rows": 384, "ms": 198 }, { "rows": 512, "ms": 222 },
+        { "rows": 768, "ms": 313 }, { "rows": 1024, "ms": 338 }, { "rows": 1536, "ms": 446 },
+        { "rows": 2048, "ms": 575 }, { "rows": 3072, "ms": 1034 }, { "rows": 4096, "ms": 1108 },
         { "rows": 6144, "ms": 1918 }, { "rows": 8192, "ms": 2286 }, { "rows": 16384, "ms": 4719 }
       ],
       "calls_l0_int8": [
@@ -202,7 +238,7 @@
         { "rows": 2048, "ms": 383 }, { "rows": 3072, "ms": 761 }, { "rows": 4096, "ms": 761 },
         { "rows": 6144, "ms": 1367 }, { "rows": 8192, "ms": 1538 }, { "rows": 16384, "ms": 3186 }
       ],
-      "calls_source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" },
+      "calls_source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-31" },
       "source": { "basis": "estimate" }
     }
   },

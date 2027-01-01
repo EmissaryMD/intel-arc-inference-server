@@ -57,8 +57,8 @@ struct Form {
 
 mqb::engine::Copy::Prompt prompt_of(uint32_t cards) {
   mqb::engine::Copy::Prompt p;
-  p.cut.rows = {{0, small::kPromptRows}};
-  p.cut.lanes = 2, p.cut.multiple = 8, p.cut.runs = 3, p.cut.even = 8;
+  p.cut.rows = {{0, small::kPromptRows, 8}};
+  p.cut.lanes = 2, p.cut.multiple = 8, p.cut.runs = 3;
   p.cut.block = small::kBlock, p.cut.grid = 8, p.cut.stride = small::kBlock;
   p.split = [cards](uint32_t rows, uint32_t) {
     return mqb::fiber::UbersMeerFiber(cards, mqb::fiber::UbersMeerFiber::Rule{.min_rows = 8}, rows);
@@ -134,9 +134,9 @@ struct Bench {
     return out;
   }
   uint32_t list(uint32_t rows, uint32_t requests, uint32_t pos, bool trees = false) {
-    const std::vector<mqb::berghain::ListFacts>& all = copy.batch().facts().lists;
+    const std::vector<mqb::andermatt::ListFacts>& all = copy.batch().facts().lists;
     for (uint32_t i = 0; i < all.size(); ++i)
-      if (const mqb::berghain::ListFacts& l = all[i];
+      if (const mqb::andermatt::ListFacts& l = all[i];
           l.rows >= rows && l.trees == trees && l.deal.empty() && requests >= l.least && requests <= l.most &&
           l.one_request <= (requests == 1) && pos >= l.from && pos < l.until)
         return i;
@@ -146,7 +146,7 @@ struct Bench {
   // A step over each chat's pending id and drafts; what stands is kept, `less` rows fewer.
   void step(std::span<Chat* const> chats, const std::vector<std::vector<uint32_t>>& drafts, uint32_t less = 0) {
     std::vector<std::vector<uint32_t>> ids;
-    std::vector<mqb::berghain::Run> runs;
+    std::vector<mqb::andermatt::Run> runs;
     uint32_t rows = 0, deepest = 0;
     for (size_t i = 0; i < chats.size(); ++i) {
       ids.push_back({chats[i]->text.back()});
@@ -154,7 +154,7 @@ struct Bench {
       rows += uint32_t(ids.back().size()), deepest = std::max(deepest, chats[i]->pos());
     }
     for (size_t i = 0; i < chats.size(); ++i) runs.push_back({chats[i]->request, ids[i], {}});
-    std::vector<mqb::berghain::Request> samplers;
+    std::vector<mqb::andermatt::Request> samplers;
     for (size_t i = 0; samples && i < chats.size(); ++i) samplers.push_back(chats[i]->request);
     const std::span<const uint32_t> best =
         copy.batch().verify(list(rows, uint32_t(chats.size()), deepest), runs, samplers);
@@ -166,7 +166,7 @@ struct Bench {
         CHECK_EQ(uint32_t(std::ranges::max_element(row) - row.begin()), best[i]);
       }
     }
-    std::vector<mqb::berghain::Keep> keeps;
+    std::vector<mqb::andermatt::Keep> keeps;
     for (size_t i = 0, row = 0; i < chats.size(); row += ids[i].size(), ++i) {
       uint32_t kept = 0;
       while (kept + 1 < ids[i].size() && best[row + kept] == ids[i][kept + 1]) ++kept;
@@ -307,7 +307,7 @@ void trees(Bench& b) {
     }
     Chat* const alone[] = {&c};
     const bool waits = i % 2 == 1 && b.drafters().draft_behind(b.source, b.asks(alone, 4));
-    const mqb::berghain::Run run{c.request, ids, parent};
+    const mqb::andermatt::Run run{c.request, ids, parent};
     const std::span<const uint32_t> best =
         b.copy.batch().verify(b.list(uint32_t(ids.size()), 1, c.pos(), true), {&run, 1}, {});
     std::vector<uint8_t> path;
@@ -317,7 +317,7 @@ void trees(Bench& b) {
     CHECK(!path.empty());   // the drafter's first draft is the model's
     if (i % 2 == 1) CHECK(path == (std::vector<uint8_t>{2, 4, 6}));
     c.text.push_back(best[row]);
-    const mqb::berghain::Keep keep{c.request, uint32_t(path.size()), best[row], path};
+    const mqb::andermatt::Keep keep{c.request, uint32_t(path.size()), best[row], path};
     b.copy.batch().commit({&keep, 1});
     CHECK(b.right(c));
     CHECK_EQ(b.copy.conductor().held(), waits);   // the branch that was kept did not end it
@@ -339,7 +339,7 @@ void branched(Bench& b, std::span<Chat* const> chats, uint32_t depth) {
     path.push_back(uint8_t(2 * j + 2));
   }
   std::vector<std::vector<uint32_t>> ids;
-  std::vector<mqb::berghain::Run> runs;
+  std::vector<mqb::andermatt::Run> runs;
   uint32_t deepest = 0;
   for (Chat* c : chats) {
     const std::vector<uint32_t> ahead = b.model.write(c->text, depth);
@@ -355,7 +355,7 @@ void branched(Bench& b, std::span<Chat* const> chats, uint32_t depth) {
   // the list any requests share, for one too: nine rows are more than a request's own has
   const uint32_t list = b.list(std::max(n * rows, 9u), n, deepest, true);
   const std::span<const uint32_t> best = b.copy.batch().verify(list, runs, {});
-  std::vector<mqb::berghain::Keep> keeps;
+  std::vector<mqb::andermatt::Keep> keeps;
   for (uint32_t k = 0; k < n; ++k) {
     chats[k]->text.push_back(best[k * rows + rows - 1]);
     keeps.push_back({chats[k]->request, depth, chats[k]->text.back(), path});
@@ -651,9 +651,9 @@ void loads(Bench& b) {
   CHECK(q.state_bytes() < with);
   const auto plain = [&](Chat& c) {
     const std::vector<uint32_t> ids{c.text.back()};
-    const mqb::berghain::Run run{c.request, ids, {}};
+    const mqb::andermatt::Run run{c.request, ids, {}};
     const uint32_t next = b.copy.batch().verify(b.list(1, 1, c.pos()), {&run, 1}, {})[0];
-    const mqb::berghain::Keep keep{c.request, 0, next, {}};
+    const mqb::andermatt::Keep keep{c.request, 0, next, {}};
     b.copy.batch().commit({&keep, 1});
     c.text.push_back(next);
     CHECK(b.right(c));

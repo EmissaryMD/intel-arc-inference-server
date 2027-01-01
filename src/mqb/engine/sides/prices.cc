@@ -6,7 +6,7 @@
 
 namespace mqb::engine {
 namespace {
-using berghain::Timed;
+using andermatt::Timed;
 static_assert(uint32_t(model::DrafterKind::DFlash2) == speculation::kDFlash2 &&
               uint32_t(model::DrafterKind::DSpine) == speculation::kDSpine &&
               uint32_t(model::DrafterKind::DSpark) == speculation::kDSpark &&

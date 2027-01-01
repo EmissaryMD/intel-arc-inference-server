@@ -20,6 +20,8 @@
   "ngram": null,
   // It writes no steps and no ids: a request is read, and its rows are the answer.
   "far_steps": null,
+  "read_groups": null,
+  "row_limits": null,
   "short_head": null,
 
   // A call's linears read the activations in the form of its prompt pass: the model writes no steps.
@@ -30,9 +32,16 @@
   },
 
   "prompt": {
-    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "choice_slices": null, "laid_rows": null,
     "delta_blocks": null,
+    // Its attention has one way to a chunk's keys, in one launch.
+    "key_spans": null, "read_launches": null,
+    // The kinds of products l0-int8 multiplies in int8, each by itself; a kind's distances from fp32 (ulp) and its times (ms) stand
+    // beside it once they are measured. linears: every linear of a layer.
+    "int8_products": { "1": [{ "kind": "linears", "int8": true, "source": { "basis": "estimate" } }] },
     "int8_bf16_rows": null,
+    "whole_columns": null,
+    "state_images": null,
     // The gate || up product ends in the activation, in both passes.
     "activation_in_product": { "1": { "l0": true, "l0_int8": true, "source": { "basis": "estimate" } } },
     "sum_in_product": null,
@@ -53,6 +62,7 @@
   "choices": {
     "draft_behind_verify": { "1": { "requests": null, "source": { "basis": "estimate" } } },
     "plain_share": { "1": { "share": 0.65, "source": { "basis": "estimate" } } },
+    "prompt_share": { "1": { "share": 0.6, "source": { "basis": "estimate" } } },
     "draft_trees": false
   },
 

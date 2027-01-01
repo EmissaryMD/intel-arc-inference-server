@@ -30,7 +30,7 @@ mqb::prefill::Plan plan_of(const std::vector<mqb::prefill::RunAt>& runs, const m
 // What a cut answers: what the rounds are told, the snapshot points, and the plans of one run and of two.
 std::string answers(const model::Settings& s, uint32_t cards, mqb::prefill::Pass pass, uint32_t room_rows) {
   const mqb::prefill::Cut cut = mqb::prefill::cut_of(s, cards, pass, false);
-  const mqb::prefill::Room room{.rows = room_rows, .requests = 64, .image = true};
+  const mqb::prefill::Room room{.rows = room_rows, .requests = 64, .image = true, .together = room_rows};
   const mqb::prefill::Facts f = mqb::prefill::facts(cut, room);
   std::string out;
   const auto add = [&](uint32_t v) { out += std::to_string(v) + ","; };
@@ -38,10 +38,11 @@ std::string answers(const model::Settings& s, uint32_t cards, mqb::prefill::Pass
   for (const uint32_t v : {f.most_rows, f.least_rows, f.requests, f.block, f.grid, uint32_t(f.reads_on)}) add(v);
   for (const uint32_t end : {960u, 1033u, 2060u, 4097u, 5000u, 9100u, 40000u, 70001u, 200000u})
     for (uint32_t at = 0; at < end;) add(at = mqb::prefill::next_point(f, at, end));
-  for (const uint32_t n : {100u, 700u, 1000u, 1100u, 1500u, 2100u, 4200u, 4500u, 5500u, 6000u, 9000u, 12100u, 20000u, 33000u, 50000u,
-                           65536u, 100000u, 140000u}) {
+  for (const uint32_t n : {100u, 700u, 1000u, 1100u, 1500u, 2100u, 2900u, 3500u, 3700u, 4200u, 4500u, 4700u, 5500u, 6000u, 9000u, 12100u, 20000u, 33000u,
+                           50000u, 65536u, 100000u, 140000u}) {
     std::vector<std::vector<mqb::prefill::RunAt>> calls{{{.request = 0, .n = n}}};
-    if (cut.runs > 1) calls.push_back({{.request = 0, .n = n / 3}, {.request = 1, .n = n - n / 3}});
+    for (const uint32_t part : {n / 3, n / 2})
+      if (cut.runs > 1) calls.push_back({{.request = 0, .n = part}, {.request = 1, .n = n - part}});
     for (const uint32_t last : {300u, 600u})   // a short run that a chunk's end falls into
       if (cut.runs > 1 && n > last) calls.push_back({{.request = 0, .n = n - last}, {.request = 1, .n = last}});
     // a snapshot point 100 rows before a run's end: in an image, or the end of a walk
@@ -50,8 +51,11 @@ std::string answers(const model::Settings& s, uint32_t cards, mqb::prefill::Pass
     const uint32_t far[1] = {n > 6000 ? n - 6000 : 0};   // ... and one 6,000 rows before it
     if (far[0] != 0) calls.push_back({{.request = 0, .n = n, .snaps = far}});
     for (const auto& runs : calls) {
-      for (const mqb::prefill::Chunk& c : plan_of(runs, cut, room).chunks)
+      const mqb::prefill::Plan plan = plan_of(runs, cut, room);
+      for (const mqb::prefill::Chunk& c : plan.chunks) {
+        add(c.together);
         for (const mqb::prefill::Part& t : c.parts) add(c.walk), add(c.index), add(t.run), add(t.rows);
+      }
       out += ";";
     }
   }
@@ -80,13 +84,24 @@ uint32_t cut_values() {
         ++values;
       };
       const model::Cut& now = *m->prompt.cut.v[i];
+      // the lossless pass reads `rows`, the int8 pass too where it has no table of its own
+      const auto even = [&](const std::string& what, const model::CutRows& r, bool lossless, bool int8, auto&& of) {
+        if (r.even != 0) changes(what + ".even", lossless, int8, [&](model::Cut& c) { of(c).even *= 2; });
+        if (r.even_over != 0) changes(what + ".even_over", lossless, int8, [&](model::Cut& c) { of(c).even_over *= 2; });
+        if (r.even_least != 0) changes(what + ".even_least", lossless, int8, [&](model::Cut& c) { of(c).even_least *= 2; });
+        if (r.together != 0) changes(what + ".together", lossless, false, [&](model::Cut& c) { of(c).together = 0; });
+        if (r.together_l0_int8 != 0) changes(what + ".together_l0_int8", false, true, [&](model::Cut& c) { of(c).together_l0_int8 = 0; });
+      };
       for (size_t r = 0; r < now.rows.size(); ++r) {
         if (r != 0) changes("rows.from", true, true, [&](model::Cut& c) { c.rows.v[r].from *= 2; });
-        changes("rows.rows", true, true, [&](model::Cut& c) { c.rows.v[r].rows *= 2; });
+        if (now.rows[r].rows != 0) changes("rows.rows", true, true, [&](model::Cut& c) { c.rows.v[r].rows *= 2; });
+        even("rows", now.rows[r], true, !now.wide_l0_int8, [&](model::Cut& c) -> model::CutRows& { return c.rows.v[r]; });
       }
       if (now.wide_l0_int8)
-        for (size_t r = 0; r < now.wide_l0_int8->rows.size(); ++r)
+        for (size_t r = 0; r < now.wide_l0_int8->rows.size(); ++r) {
           changes("wide_l0_int8.rows.rows", false, true, [&](model::Cut& c) { c.wide_l0_int8->rows.v[r].rows /= 2; });
+          even("wide_l0_int8.rows", now.wide_l0_int8->rows[r], false, true, [&](model::Cut& c) -> model::CutRows& { return c.wide_l0_int8->rows.v[r]; });
+        }
       changes("joined", true, true, [](model::Cut& c) { c.joined = !c.joined; });
       template for (constexpr std::meta::info f : common::jsonc::members<model::Cut>()) {
         const std::string name(std::meta::identifier_of(f));

@@ -1,5 +1,5 @@
 // A model that does not write, served (tests/model/small_family/small_reader.h): its own route through the one server, the
-// scheduler, Berghain's prompt calls and XMXCaesar, on one card and two of the driver that is not there. Every answer is
+// scheduler, MQBAndermatt's prompt calls and XMXCaesar, on one card and two of the driver that is not there. Every answer is
 // the one its rows give alone (small::SmallReading), whatever was read beside it:
 //   - no list, no page and no state on the cards; three requests' runs share one call
 //   - one request, an array of them, several runs of one, rows of the state handed back, a file's rows ahead of the state

@@ -85,14 +85,14 @@ std::unique_ptr<CardSum> mailed_sum(const model::CardSeat::Landing& landing, uin
 }
 model::LandingAsk mail_landing(uint32_t rows, uint32_t hidden) {
   return {.rows = rows, .turns = 2, .row_bytes = size_t(hidden) / 2 * 4,
-          .counter_bytes = rows / kRows * counters(hidden)};
+          .counter_bytes = rows / kRows * counters(hidden), .words = true};
 }
 
 std::unique_ptr<CardSum> rows_sum(const model::CardSeat::Landing& landing, uint32_t hidden, std::string binary) {
   return std::make_unique<RowsSummed>(landing, hidden, std::move(binary));
 }
 model::LandingAsk rows_landing(uint32_t rows, uint32_t hidden) {
-  return {.rows = rows, .turns = 2, .row_bytes = size_t(hidden) * 4};
+  return {.rows = rows, .turns = 2, .row_bytes = size_t(hidden) * 4, .words = true};
 }
 
 }  // namespace mqb::speculation::dflash

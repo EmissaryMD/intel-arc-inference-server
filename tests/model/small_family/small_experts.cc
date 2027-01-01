@@ -20,6 +20,7 @@ using mqb::blocks::Recorder;
 
 constexpr uint32_t kHidden = 2;    // a row is a word, two values of 16 bits
 constexpr uint32_t kWords = ExpertStep::kRouteWords, kTile = 4, kItem = 8, kSortRows = 8;
+constexpr mqb::blocks::ExpertShape kShape{.experts = kExperts, .per_row = kChosen, .tile = kTile, .item = kItem, .shared = true};
 constexpr uint32_t kNoRow = UINT32_MAX;
 constexpr uint32_t kTiles = 0, kSharedRow = 1;   // of the sort's header
 
@@ -60,16 +61,16 @@ std::vector<RowPlan> plan_of(const uint8_t* plan, uint32_t rows) {
   return out;
 }
 
-// route(rows, route rows, [rows, the CPU's copies of both])
+// route(rows, the layer's word, route rows, [rows, the CPU's copies of both])
 bool route(const ze_null::Launch& l) {
   for (uint32_t r = 0; r < l.groups[1]; ++r) {
     const uint32_t x = word(l.ptr(0), r);
     std::array<uint32_t, kWords> row{};
-    std::ranges::copy(chosen_by(x), row.begin());
-    put(l.ptr(1) + r * sizeof row, row);
-    if (!l.ptr(3)) continue;
-    put(l.ptr(3) + 4 * r, word(l.ptr(2), r));
-    put(l.ptr(4) + r * sizeof row, row);
+    std::ranges::copy(chosen_by(x, word(l.ptr(1), 0)), row.begin());
+    put(l.ptr(2) + r * sizeof row, row);
+    if (!l.ptr(4)) continue;
+    put(l.ptr(4) + 4 * r, word(l.ptr(3), r));
+    put(l.ptr(5) + r * sizeof row, row);
   }
   return true;
 }
@@ -123,6 +124,28 @@ bool finish(const ze_null::Launch& l) {
     uint32_t sum = word(l.ptr(2), r);
     for (uint32_t k = 0; k < kSlots; ++k) sum += word(l.ptr(1), size_t(r) * kSlots + k);
     put(l.ptr(2) + 4 * r, sum);
+  }
+  return true;
+}
+
+// The finish of two cards that leave each other their sums, in two launches with the same arguments: put(route rows, each
+// expert's sums, the other card's box, this one's, ...): the words as cards/mail.h writes them; take(..., to): waits for the other's,
+// empties the box, and adds both
+uint32_t own_sum(const ze_null::Launch& l, uint32_t r) {
+  uint32_t sum = 0;
+  for (uint32_t k = 0; k < kSlots; ++k) sum += word(l.ptr(1), size_t(r) * kSlots + k);
+  return sum;
+}
+bool finish_put(const ze_null::Launch& l) {
+  for (uint32_t r = 0; r < l.groups[1]; ++r) put(l.ptr(2) + 4 * r, ~own_sum(l, r));
+  return true;
+}
+bool finish_take(const ze_null::Launch& l) {
+  for (uint32_t r = 0; r < l.groups[1]; ++r)
+    if (word(l.ptr(3), r) == 0) return false;
+  for (uint32_t r = 0; r < l.groups[1]; ++r) {
+    put(l.ptr(7) + 4 * r, word(l.ptr(7), r) + own_sum(l, r) + ~word(l.ptr(3), r));
+    put(l.ptr(3) + 4 * r, 0u);
   }
   return true;
 }
@@ -208,7 +231,7 @@ bool chunk_product(const ze_null::Launch& l, uint32_t inter, bool first) {
 bool combine(const ze_null::Launch& l) {
   const uint32_t shared = word(l.ptr(0), kSharedRow);
   for (uint32_t r = 0; r < l.groups[1]; ++r) {
-    uint32_t sum = word(l.ptr(3), r) + word(l.ptr(2), shared + r);
+    uint32_t sum = word(l.ptr(3), r) + word(l.ptr(2), shared + l.value<uint32_t>(4) + r);
     for (uint32_t k = 0; k < kChosen; ++k) sum += word(l.ptr(2), word(l.ptr(1), size_t(r) * kChosen + k));
     put(l.ptr(3) + 4 * r, sum);
   }
@@ -237,7 +260,14 @@ const char* entry(const char* name, uint32_t inter) {
 class SmallForm final : public mqb::blocks::ExpertFormat {
  public:
   Bytes bytes(const ExpertWidths& w) const override { return {size_t(w.inter) * 4, size_t(w.inter) * 4}; }
+  ExpertRows::Order order(uint32_t rows, bool several, const mqb::blocks::ExpertWeights&) const override {
+    return rows == 1 ? ExpertRows::Order::Each : rows <= 4 && !several ? ExpertRows::Order::Once : ExpertRows::Order::Planned;
+  }
+  Binding route(const ExpertWidths&, uint32_t rows) const override { return {.entry = "small_moe_route", .lanes = 16, .y = rows}; }
+  mqb::blocks::ExpertShape shape(const ExpertWidths&) const override { return kShape; }
+  mqb::blocks::ExpertSort sort(const ExpertWidths&) const override { return {.lanes = 16, .block = kSortRows}; }
   Binding bind(ExpertPart part, const ExpertStep& s) const override {
+    if (part == ExpertPart::Route) return route(s.widths, s.rows.rows);
     const bool planned = s.rows.order == ExpertRows::Order::Planned;
     const char* const name = part == ExpertPart::Plan     ? "small_moe_plan"
                              : part == ExpertPart::Finish ? "small_moe_finish"
@@ -275,65 +305,65 @@ struct IntoList final : Recorder {
                           [&](l0::Kernel& of, uint32_t x, uint32_t y, uint32_t z) { list.launch(of, x, y, z); }, b, a.all());
   }
   void copy(void* dst, const void* src, size_t bytes) override { list.copy(dst, src, bytes); }
+  void fill(void* dst, uint32_t word, size_t bytes) override { list.fill(dst, word, bytes); }
   void signal(ze_event_handle_t e) override { list.barrier_signal(e); }
   void wait(ze_event_handle_t e) override { list.wait_event(e); }
 };
 
-constexpr mqb::blocks::ExpertShape kShape{.experts = kExperts, .per_row = kChosen, .tile = kTile, .item = kItem, .shared = true};
 constexpr uint32_t kOnHost = kExperts / 2;   // the odd ones
-constexpr size_t kLent = 4 * 512;            // of a chunk's buffer: the two blocks of four experts, each on a multiple of 256; four stay
+constexpr size_t kLent = 2 * kExpertLayers * 512;   // of a chunk's buffer: two experts a layer, each block on a multiple of 256; the others stay in host memory
 
-mqb::experts::Tier tier() {
-  mqb::experts::Tier t = mqb::experts::whole(1, kExperts);
+// `inter`: the widest layer's part of an expert on the card.
+mqb::experts::Tier tier(const mqb::experts::Routed& of, uint32_t inter) {
+  mqb::experts::Tier t = mqb::experts::whole(kExpertLayers, kExperts);
   t.source = "the even ones";
+  // a chunk's one unit computes every layer, so another one may stand a whole pass apart: a place for each layer
+  t.ahead = kExpertLayers * 2 * kOnHost * size_t(inter) * 4;
   t.rank.clear();
-  for (uint32_t e = 0; e < kExperts; ++e) t.vram[e] = e % 2 == 0;
-  for (const uint32_t odd : {0u, 1u})
-    for (uint32_t e = odd; e < kExperts; e += 2) t.rank.push_back(uint16_t(e));
+  for (uint32_t l = 0; l < kExpertLayers; ++l) {
+    t.away.push_back(!of.here(l));
+    for (uint32_t e = 0; e < kExperts; ++e) t.vram[l * kExperts + e] = t.away[l] || e % 2 == 0;
+    for (const uint32_t odd : {0u, 1u})
+      for (uint32_t e = odd; e < kExperts; e += 2) t.rank.push_back(uint16_t(e));
+  }
   return t;
 }
 
-// A card's experts, in order: their first blocks, then their second.
-void fill(uint8_t* to, uint32_t rank, uint32_t inter, uint32_t first, uint32_t step, uint32_t count) {
+// A card's experts of a layer, in order: their first blocks, then their second. `at`: its part of the inner width begins there.
+void fill(l0::Mem& to, uint32_t layer, uint32_t at, uint32_t inter, uint32_t first, uint32_t step, uint32_t count) {
   std::vector<uint32_t> words;
   for (const auto& of : {up_of, down_of})
     for (uint32_t e = first, n = 0; n < count; e += step, ++n)
-      for (uint32_t i = 0; i < inter; ++i) words.push_back(of(e, rank * inter + i));
-  ze_null::write(to, words.data(), words.size() * 4);
+      for (uint32_t i = 0; i < inter; ++i) words.push_back(of(layer, e, at + i));
+  ze_null::write(to.as<uint8_t>(), words.data(), words.size() * 4);
 }
-mqb::experts::Part part_of(l0::Mem& card, l0::Mem& host, l0::Mem& table, uint32_t inter) {
-  const size_t block = size_t(inter) * 4;
-  std::array<uint64_t, 2 * kExperts> at;
-  for (uint32_t e = 0; e < 2 * kExperts; ++e)
-    at[e] = reinterpret_cast<uint64_t>((e % 2 ? host : card).as<uint8_t>()) + (e % kExperts / 2 + e / kExperts * kOnHost) * block;
-  ze_null::write(table.as<uint8_t>(), at.data(), sizeof at);
-  mqb::experts::Part p;
-  p.shape = {.experts = kExperts, .per_row = kChosen, .hidden = kHidden, .inter = inter, .route_words = kWords, .slots = kSlots};
-  p.layers.push_back({.host = {.base = host.as<std::byte>(), .bytes = host.size(), .experts = kOnHost,
-                               .parts = {{{0, block}, {kOnHost * block, block}}}},
-                      .gate_up = block, .down = block});
-  p.table = table.ptr();
-  return p;
-}
+
+// One reads ahead whatever the rows, the other from a few of them and two chunks on; the copies go in one piece a layer where every card computes the whole chunk.
+constexpr mqb::experts::Settings kPrompt{.lend = {{mqb::experts::Memory::Prompt}, 1}, .ahead = 2, .host = {}, .copy_from_rows = 1,
+                                         .copy_from_chunks = 1, .pieces_from_rows = UINT32_MAX, .copy_piece_mb = 1},
+    kPool{.lend = {{mqb::experts::Memory::Pool}, 1}, .ahead = 2, .host = {}, .copy_from_rows = 6, .copy_from_chunks = 2,
+          .pieces_from_rows = UINT32_MAX, .copy_piece_mb = 1};
 }  // namespace
 
+mqb::experts::Facts routed_of(bool pool, uint32_t cards, bool whole) {
+  mqb::experts::Facts of{.experts = kExperts, .chosen = kChosen, .hidden = kHidden, .inter = kInner, .shared = true,
+                         .layers = std::vector<const mqb::blocks::ExpertFormat*>(kExpertLayers, &kForm), .settings = pool ? &kPool : &kPrompt};
+  for (uint32_t l = 0, next = 0; whole && l < kExpertLayers; ++l)
+    of.whole_on.push_back(l % 3 == 0 ? mqb::experts::Facts::kCut : next++ % cards);
+  return of;
+}
+
 SmallExperts::SmallExperts(l0::Context& ctx, l0::Module& module, uint32_t cards, uint32_t rank, uint32_t rows,
-                           uint32_t prompt_rows, bool pool)
+                           uint32_t prompt_rows, bool pool, bool whole)
     : module_(module),
-      rank_(rank),
-      widths_{.experts = kExperts, .chosen = kChosen, .hidden = kHidden, .inter = kInner / cards, .shared = true, .split = cards > 1},
-      card_(ctx, l0::MemKind::Device, 2 * kOnHost * size_t(widths_.inter) * 4),
-      host_(ctx, l0::MemKind::Host, card_.size()),
-      shared_(ctx, l0::MemKind::Device, 2 * size_t(widths_.inter) * 4),
-      table_(ctx, l0::MemKind::Device, 2 * kExperts * 8),
-      part_((fill(card_.as<uint8_t>(), rank, widths_.inter, 0, 2, kOnHost), fill(host_.as<uint8_t>(), rank, widths_.inter, 1, 2, kOnHost),
-             fill(shared_.as<uint8_t>(), rank, widths_.inter, kExperts, 1, 1), part_of(card_, host_, table_, widths_.inter))),
-      tier_(tier()),
+      routed_(routed_of(pool, cards, whole), {rank, cards}),
+      inter_(mqb::experts::widest(routed_.facts(), cards)),
+      tier_(tier(routed_, inter_)),
       x_(ctx, l0::MemKind::Device, std::max(rows, prompt_rows) * size_t(4)),
       route_(ctx, l0::MemKind::Device, std::max(rows, prompt_rows) * size_t(kWords) * 4),
       plan_(ctx, l0::MemKind::Device, rows * sizeof(RowPlan)),
-      inner_(ctx, l0::MemKind::Device, std::max(rows * kSlots, kShape.tiles(prompt_rows) * kTile) * size_t(widths_.inter) * 4),
-      parts_(ctx, l0::MemKind::Device, rows * size_t(kSlots) * 4),
+      inner_(ctx, l0::MemKind::Device, std::max(rows * kSlots, kShape.tiles(prompt_rows) * kTile) * size_t(inter_) * 4),
+      parts_(ctx, l0::MemKind::Device, rows * size_t(kSlots) * kHidden * 4),
       counts_(ctx, l0::MemKind::Device, (prompt_rows + kSortRows - 1) / kSortRows * sizeof(Counts)),
       header_(ctx, l0::MemKind::Device, 16),
       tiles_(ctx, l0::MemKind::Device, kShape.tiles(prompt_rows) * size_t(4)),
@@ -342,18 +372,35 @@ SmallExperts::SmallExperts(l0::Context& ctx, l0::Module& module, uint32_t cards,
       items_(ctx, l0::MemKind::Device, kShape.items(prompt_rows) * size_t(16)),
       gathered_(ctx, l0::MemKind::Device, order_.size()),
       out_(ctx, l0::MemKind::Device, std::max(order_.size(), kLent)) {
+  std::vector<mqb::experts::Routed::Slots> slots;
+  for (uint32_t l = 0; l < kExpertLayers; ++l) {
+    Layer& layer = layers_.emplace_back();
+    if (!routed_.here(l)) {
+      slots.push_back({});
+      continue;
+    }
+    const mqb::blocks::ExpertWidths w = routed_.widths(l);
+    const size_t block = size_t(w.inter) * 4;
+    const uint32_t at = w.split ? rank * w.inter : 0, word = word_of(l);
+    layer = {.card = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, 2 * kOnHost * block),
+             .host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, 2 * kOnHost * block),
+             .shared = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, 2 * block),
+             .word = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, 4)};
+    fill(*layer.card, l, at, w.inter, 0, 2, kOnHost);
+    fill(*layer.host, l, at, w.inter, 1, 2, kOnHost);
+    fill(*layer.shared, l, at, w.inter, kExperts, 1, 1);
+    ze_null::write(layer.word->as<uint8_t>(), &word, 4);
+    slots.push_back({.up = layer.card->ptr(), .down = layer.card->as<uint8_t>() + kOnHost * block, .host = layer.host->ptr(),
+                     .shared_up = layer.shared->ptr(), .shared_down = layer.shared->as<uint8_t>() + block, .bias = layer.word->ptr()});
+  }
+  routed_.placed(ctx, tier_, slots);
   if (pool) {
     vm_ = std::make_unique<l0::ZeVm>(ctx);
     const size_t page = vm_->page_size(1);
     pages_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Reserved, page);
     segment_ = std::make_unique<mqb::mnemosyne::ElasticKv>(*vm_, std::vector{mqb::mnemosyne::KvSlice{pages_->as<uint8_t>(), page}}, 0, 1, 1);
   }
-  // one reads ahead whatever the rows, the other from a few of them and two chunks on; one layer has no copy to defer
-  static constexpr mqb::experts::Settings kPrompt{.lend = {{mqb::experts::Memory::Prompt}, 1}, .ahead = 2, .host = {}, .copy_from_rows = 1,
-                                                  .copy_from_chunks = 1, .pieces_from_rows = UINT32_MAX, .copy_piece_mb = 1},
-      kPool{.lend = {{mqb::experts::Memory::Pool}, 1}, .ahead = 2, .host = {}, .copy_from_rows = 6, .copy_from_chunks = 2,
-            .pieces_from_rows = UINT32_MAX, .copy_piece_mb = 1};
-  experts_ = std::make_unique<mqb::experts::Experts>(ctx, part_, pool ? kPool : kPrompt, [this](const std::vector<uint64_t>& rows) {
+  experts_ = routed_.loans(ctx, [this](const std::vector<uint64_t>& rows) {
     if (changed_) changed_(rows);
   });
 }
@@ -366,61 +413,69 @@ void SmallExperts::pool(bool borrowed) {
   else segment_->take_back(1, [&](uint32_t j) { experts_->lend_segment(j); });
 }
 
-mqb::blocks::ExpertWeights SmallExperts::weights() const {
-  return {.shared_up = shared_.ptr(), .shared_down = shared_.as<uint8_t>() + size_t(widths_.inter) * 4, .table = table_.ptr(),
-          .format = &kForm};
-}
-const mqb::experts::cpu::Expert& SmallExperts::on_cpu() const { return *kForm.on_cpu(widths_); }
+const mqb::experts::cpu::Expert& SmallExperts::on_cpu(uint32_t layer) const { return *kForm.on_cpu(routed_.widths(layer)); }
 
-void SmallExperts::step(l0::CmdList& into, uint32_t rows, bool several, const mqb::experts::Host* host, void* sums) {
-  using Order = ExpertRows::Order;
-  ExpertStep s;
-  s.rows = {.rows = rows, .order = rows == 1 ? Order::Each : rows <= 4 && !several ? Order::Once : Order::Planned,
-            .several = several, .table = true, .cpu = host != nullptr};
-  s.widths = widths_;
-  s.weights = weights();
-  s.room = {.route = route_.ptr(), .plan = plan_.ptr(), .inner = inner_.ptr(), .parts = parts_.ptr()};
-  s.in = x_.ptr();
-  s.out = sums;
-  if (host) s.cpu = host->channel(rank_, rows, 0);
+void SmallExperts::step(l0::CmdList& into, uint32_t rows, bool several, const mqb::experts::Host* host, void* sums,
+                        std::span<const model::CardSeat::Landing> boxes) {
   IntoList to(module_, into);
-  mqb::blocks::ExpertLayer::step(
-      s, {.bind = {.entry = "small_moe_route", .lanes = 16, .y = rows}, .logits = x_.ptr()}, to,
-      [&](const Binding& last, mqb::blocks::ArgList a) {
-        if (s.rows.order == Order::Planned) a.ptr(sums);
-        to.run(last, a);
-      });
+  for (uint32_t l = 0; l < kExpertLayers; ++l) {
+    ExpertStep s = routed_.step(l, rows, several, host, boxes.empty() ? nullptr : &boxes[l]);
+    s.logits = x_.ptr();
+    s.room = {.route = route_.ptr(), .plan = plan_.ptr(), .inner = inner_.ptr(), .parts = parts_.ptr()};
+    s.in = x_.ptr();
+    s.out = sums;
+    mqb::blocks::ExpertLayer::step(s, to, [&](Binding last, mqb::blocks::ArgList a) {
+      if (s.rows.order == ExpertRows::Order::Planned) a.ptr(sums);
+      if (!s.sums) return to.run(last, a);
+      for (const char* const half : {"small_moe_finish_put", "small_moe_finish_take"}) last.entry = half, to.run(last, a);
+    });
+  }
 }
 
-void SmallExperts::chunk(l0::CmdList& into, const mqb::prefill::Chunk& chunk, void* sums) {
-  const uint32_t rows = chunk.rows;
+void SmallExperts::chunk(l0::CmdList& into, std::span<const mqb::prefill::Chunk> chunks,
+                         const std::function<void*(const mqb::prefill::Chunk&)>& sums, mqb::prefill::PromptUnits::At& at) {
+  uint32_t rows = 0;
+  for (const mqb::prefill::Chunk& c : chunks) rows += c.rows;
   IntoList to(module_, into);
-  to.run({.entry = "small_moe_route", .lanes = 16, .y = rows}, args(x_.ptr(), route_.ptr()));
-  std::optional<mqb::experts::Reader> ahead;
-  if (const std::optional<mqb::experts::View> v = experts_->reads(chunk)) ahead.emplace(*v, 0, 1, kExperts, nullptr);
-  ExpertChunk c;
-  c.rows = rows;
-  c.widths = widths_;
-  c.weights = weights();
-  c.shape = kShape;
-  c.sort = {.lanes = 16, .block = kSortRows};
-  c.table = {.counts = counts_.ptr(), .header = header_.ptr(), .tiles = tiles_.ptr(), .rows = order_.ptr(),
-             .pairs = pairs_.ptr(), .items = items_.ptr()};
-  c.listed = c.items();
-  c.in = x_.ptr();
-  c.routes = route_.ptr();
-  c.gathered = gathered_.ptr();
-  c.inner = inner_.ptr();
-  c.out = out_.ptr();
-  if (ahead) ahead->begin(), c.ahead = &*ahead;
-  mqb::blocks::ExpertLayer::chunk(c, to);
-  to.run({.entry = "small_moe_combine", .lanes = 16, .y = rows}, args(header_.ptr(), pairs_.ptr(), out_.ptr(), sums));
+  std::optional<mqb::experts::Reader> ahead;   // the first chunk's
+  for (const mqb::prefill::Chunk& k : chunks) {
+    const std::optional<mqb::experts::View> v = experts_->reads(k);
+    if (!v || ahead) continue;
+    ahead.emplace(routed_.reader(*v, [&](const std::function<void(ze_command_list_handle_t)>& f) {
+      at.beside([&](void* list) { f(static_cast<ze_command_list_handle_t>(list)); });
+    }));
+    ahead->begin();
+    ahead->takes(chunks.size() > 1);
+  }
+  for (uint32_t l = 0; l < kExpertLayers; ++l) {
+    ExpertChunk c = routed_.chunk(l, rows);
+    if (!c.away) routed_.route(l, rows, x_.ptr(), route_.ptr(), to);
+    c.table = {.counts = counts_.ptr(), .header = header_.ptr(), .tiles = tiles_.ptr(), .rows = order_.ptr(),
+               .pairs = pairs_.ptr(), .items = items_.ptr()};
+    c.in = x_.ptr();
+    c.routes = route_.ptr();
+    c.gathered = gathered_.ptr();
+    c.inner = inner_.ptr();
+    c.out = out_.ptr();
+    c.ahead = ahead ? &*ahead : nullptr;
+    if (ahead) ahead->feed();
+    mqb::blocks::ExpertLayer::chunk(c, to);
+    uint32_t row = 0;
+    for (const mqb::prefill::Chunk& k : chunks) {
+      if (!c.away)
+        to.run({.entry = "small_moe_combine", .lanes = 16, .y = k.rows},
+               args(header_.ptr(), pairs_.as<uint32_t>() + size_t(row) * kChosen, out_.ptr(), sums(k)).num(row));
+      row += k.rows;
+    }
+  }
 }
 
 void expert_kernels() {
   ze_null::kernel("small_moe_route", route);
   ze_null::kernel("small_moe_plan", plan);
   ze_null::kernel("small_moe_finish", finish);
+  ze_null::kernel("small_moe_finish_put", finish_put);
+  ze_null::kernel("small_moe_finish_take", finish_take);
   ze_null::kernel("experts_prompt_sort_hist", hist);
   ze_null::kernel("experts_prompt_sort_scan", scan);
   ze_null::kernel("experts_prompt_sort_scatter", scatter);

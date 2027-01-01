@@ -19,8 +19,7 @@ struct LoadAsk {
   bool rows_on_drive = false;         // the n-gram table's rows stay there
   std::string weights_cache{};
 };
-// `share`: a loaded copy of the same checkpoint on as many cards. Its n-gram table, reader and embedding serve this one
-// too, and its experts in host memory where both copies leave the same ones there. Throws naming the file and the tensor.
+// `share`: a loaded copy of the same checkpoint on as many cards. Its n-gram table and reader serve this one too. Throws naming the file and the tensor.
 Q4LoadedModel load(std::span<l0::Context* const> cards, const std::string& dir, const LoadAsk& ask,
                    const Q4LoadedModel* share = nullptr);
 

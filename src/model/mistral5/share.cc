@@ -2,9 +2,20 @@
 
 #include <stdexcept>
 
+#include "model/mistral5/cpu_expert.h"
+#include "model/settings.h"
+
 namespace model::mistral5 {
 
 using mqb::mnemosyne::kKvPage;
+
+mqb::experts::Facts routed_of(const Mistral5Desc& d, uint32_t cards, bool draft) {
+  static const mqb::blocks::LatentExperts form(&cpu_expert());
+  const model::LaidRows* const laid = kMistral5.prompt.laid_rows ? kMistral5.prompt.laid_rows->find(cards) : nullptr;
+  return {.experts = d.experts.count, .chosen = d.experts.top, .hidden = d.experts.hidden, .inter = d.experts.inter,
+          .layers = std::vector<const mqb::blocks::ExpertFormat*>(d.expert_blocks(), &form), .draft = draft ? &form : nullptr,
+          .settings = &*kMistral5.experts, .alone = true, .laid_from = laid ? laid->rows : 0};
+}
 
 uint32_t score_stride(uint32_t reach, uint32_t max_len) {
   const auto whole = [](uint64_t n) { return uint32_t((n + TokenAttention::kSlice - 1) / TokenAttention::kSlice * TokenAttention::kSlice); };
@@ -26,7 +37,7 @@ StepSizes StepSizes::of(const Dims& s, uint32_t rows) {
   const mqb::blocks::DeltaProduct g = s.delta();
   const size_t R = rows, H = d.hidden, L = d.experts.hidden, T = d.experts.top, kept = R * d.delta_blocks();
   const bool sparse = s.sparse_layers() != 0 || s.draft_here();
-  const size_t inter = s.draft_here() ? d.experts.inter : s.experts().inter;
+  const size_t inter = mqb::experts::widest_drafting(s.routed, s.at.rank, s.at.cards);
   const uint32_t stride = score_stride(s.max_len, s.max_len);
   StepSizes z;
   z.words = sizeof(mqb::blocks::StepWords);
@@ -71,7 +82,7 @@ StepSizes StepSizes::of(const Dims& s, uint32_t rows) {
 }
 
 Share::Share(l0::Context& ctx, const Dims& dims, uint32_t rows)
-    : s(dims), rows(rows), ctx(ctx), kernels(ctx, dims.at.cards > 1), now(l0::CmdList::immediate(ctx)) {
+    : s(dims), rows(rows), ctx(ctx), kernels(ctx, dims.at.cards), now(l0::CmdList::immediate(ctx)), experts(dims.routed, dims.at) {
   const auto card = [](std::string_view) { return l0::MemKind::Device; };
   gs::allocate<l0::Mem>(ctx, state, state_sizes(s, rows), card);
   gs::allocate<l0::Mem>(ctx, step, StepSizes::of(s, rows), card);
@@ -118,29 +129,10 @@ size_t Share::state_bytes() const {
   return n;
 }
 
-std::vector<mqb::speculation::CardRows> Share::paged() const {
-  using mqb::speculation::CardRows;
-  std::vector<CardRows> r;
-  for (size_t l = 0; l < pool.size(); ++l) {
-    const bool draft = l >= s.d.sparse_blocks();   // it reads a position's hidden row with the next id
-    const TokenAttention a = draft ? Dims::kDraftLayer : Dims::kLayer;
-    const auto add = [&](const std::unique_ptr<l0::Mem>& m, size_t row, uint32_t turned) {
-      if (row) r.push_back({.base = m ? m->as<uint8_t>() : nullptr, .row_bytes = row, .holds = CardRows::Holds::Alone, .behind = draft, .turned = turned});
-    };
-    // the keys lie in tiles of sixteen positions (kernels/sparse_attention/tokens.cl)
-    add(pool[l].kv, a.kv_row(), 1);
-    add(pool[l].kv_scales, a.scales_row(), 1);
-    add(pool[l].keys, s.d.index.dim, 16);
-    add(pool[l].key_scales, 1, 1);
-  }
-  return r;
-}
-
-CrossingAsk Crossings::ask(const Mistral5Desc& d, uint32_t rows, uint32_t requests, bool draft, uint32_t cards) {
-  if (cards == 1) return {};
+CrossingAsk Crossings::ask(const Mistral5Desc& d, uint32_t rows, uint32_t requests, bool draft) {
   CrossingAsk a;
-  a.landings.push_back({.rows = rows, .turns = 2, .row_bytes = size_t(d.hidden) * kF32});
-  a.landings.push_back({.rows = rows, .turns = 1, .row_bytes = size_t(d.experts.hidden) * kF32});
+  a.landings.push_back({.rows = rows, .turns = 2, .row_bytes = size_t(d.hidden) * kF32, .words = true});
+  a.landings.push_back({.rows = rows, .turns = 1, .row_bytes = size_t(d.experts.hidden) * kF32, .words = true});
   if (draft) {
     a.landings.push_back({.rows = requests, .turns = 1, .row_bytes = size_t(d.hidden) * kBf16});
     a.events = 1;

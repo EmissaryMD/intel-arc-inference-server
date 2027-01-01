@@ -9,6 +9,7 @@
 // chunks, which moves a result by one fp32 ulp at most, below bf16's resolution except at a rounding tie
 // (docs/12-kernels.md, "Vision tower kernels").
 //
+// FP32_IN: `x` is fp32, the running sum of a tower that keeps it so; everything else is the same.
 // RMS=1 (Mistral 5's tower, HIDDEN=2048 EPS=1e-5f) is the norm without a mean and a bias, y = x / sqrt(mean(x^2) + eps) * w,
 // in fp32 and rounded once; `b` is not read.
 //
@@ -23,6 +24,13 @@
 #ifndef EPS
 #define EPS 1e-6f
 #endif
+#ifdef FP32_IN
+#define IN_T float
+#define IN(v) (v)
+#else
+#define IN_T ushort
+#define IN(v) bf16f(v)
+#endif
 #ifndef RMS
 #define RMS 0
 #endif
@@ -30,7 +38,7 @@
 #define PER (HIDDEN / WG)   // 9 at 1152, 8 at 1024
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))
-__kernel void media_layer_norm(__global const ushort* restrict x, __global const ushort* restrict w,
+__kernel void media_layer_norm(__global const IN_T* restrict x, __global const ushort* restrict w,
                      __global const ushort* restrict b, __global ushort* restrict y) {
   __local float red[WG];
   const uint lid = get_local_id(0);
@@ -39,11 +47,11 @@ __kernel void media_layer_norm(__global const ushort* restrict x, __global const
 #if RMS
   const float mean = 0.0f;
 #pragma unroll
-  for (uint i = 0; i < PER; ++i) v[i] = bf16f(x[row + lid + i * WG]);
+  for (uint i = 0; i < PER; ++i) v[i] = IN(x[row + lid + i * WG]);
 #else
   float s = 0.0f;
   for (uint i = 0; i < PER; ++i) {
-    v[i] = bf16f(x[row + lid + i * WG]);
+    v[i] = IN(x[row + lid + i * WG]);
     s += v[i];
   }
   red[lid] = s;

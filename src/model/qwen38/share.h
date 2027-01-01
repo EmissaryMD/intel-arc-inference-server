@@ -25,6 +25,7 @@
 #include "mqb/blocks/batch_rows.h"
 #include "model/qwen38/buffers.h"
 #include "mqb/blocks/control.h"
+#include "mqb/blocks/prompt_product.h"
 #include "mqb/prefill/pass.h"
 #include "mqb/media_tower/media.h"
 #include "mqb/speculation/tapped_rows.h"
@@ -43,14 +44,14 @@ struct Shape {
   uint32_t chunk_rows = 0;            // the prompt scratch's
   uint32_t scratch_rows = 0;          // the decode scratch's
   uint32_t shared_rows = 0;           // the most rows of a list that several requests share; 0: there is none
-  bool one_form = true;               // the decode lists round a row alike at every number of rows
   bool prompt_alike = true;           // the prompt pass rounds a row alike in a chunk of any size
   bool step_head = false;             // the model's own drafting head
   bool media = false;
   std::vector<uint32_t> taps{};       // the layers whose output a block drafter reads
   uint32_t window = 0;                // ... and how far back from the newest position
-  bool trees = false;                 // drafts may branch
 
+  // What the prompt pass multiplies in which form.
+  mqb::blocks::PromptForms forms() const { return mqb::blocks::PromptForms::of(kQwen38, cards, pass, prompt_alike); }
   uint32_t table_pages() const { return mqb::mnemosyne::kv_pages(max_len); }   // a request's part of the page table
   uint32_t kv_rows() const { return pool_pages * mqb::mnemosyne::kKvPage; }    // a layer's K/V rows: the pool's
   size_t hidden_row() const { return size_t(whole->hidden) * 2; }

@@ -1,6 +1,7 @@
 #pragma once
 // A processor's last steps, once for every processor: the pixels normalised and cut into the patches a tower reads.
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "mqb/media_tower/image/decode.h"
@@ -29,6 +30,9 @@ struct PatchOrder {
 // `rgb`: the picture resized to grid.h x grid.w patches. Throws std::bad_alloc.
 Patches cut_patches(const std::vector<uint8_t>& rgb, const PatchGrid& grid, const PatchOrder& order,
                     const Levels& levels);
+// The same of a picture in fp32, for a processor with arithmetic of its own: `level(channel, value)` is the patches' value.
+Patches cut_patches(const std::vector<float>& rgb, const PatchGrid& grid, const PatchOrder& order,
+                    std::function_ref<uint16_t(int, float)> level);
 
 // The host memory a height x width picture, its resize to `grid` and the cut hold at their peak, the picture included:
 // the horizontal pass's rows beside the resized picture, then the resized picture beside the patches (2 bytes a value).

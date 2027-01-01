@@ -14,7 +14,9 @@
 
 namespace {
 using model::Limits;
+using model::ProductKind;
 using model::SumForm;
+using Kinds = model::Forms<ProductKind>;
 
 struct Row {
   uint32_t rows, lanes, runs, requests;
@@ -23,7 +25,9 @@ struct Row {
   bool split;
   uint32_t tile;
   std::optional<uint32_t> back{}, last{};
+  Kinds int8{};   // the kinds of products the int8 pass has in int8
 };
+constexpr Kinds kLinears(ProductKind::Linears), kScored(ProductKind::Linears, ProductKind::Scores), kMixed(ProductKind::Mixers, ProductKind::Residuals, ProductKind::Experts);
 
 void takes(const char* model, const Limits& limits, uint32_t cards, const std::optional<Row>& want) {
   std::printf("%s, %u cards\n", model, cards);
@@ -46,24 +50,27 @@ void takes(const char* model, const Limits& limits, uint32_t cards, const std::o
   CHECK_EQ(s->sums_l0.has(SumForm::Int8), want->int8_l0);
   CHECK_EQ(s->sums_l0_int8.has(SumForm::Int8), want->int8_l0_int8);
   CHECK(s->waits.has(model::Wait::Event) && s->waits.has(model::Wait::Word));
+  CHECK(s->int8 == want->int8);
+  CHECK(s->both_ways == Kinds());   // each kind one way
 }
 }  // namespace
 
 int main() {
   constexpr std::nullopt_t none = std::nullopt;
-  takes("Muse Glimmer 1.5", model::muse::kLimits, 1, Row{4096, 1, 8, 8, true, true, false, true, false, 0});
-  takes("Muse Glimmer 1.5", model::muse::kLimits, 2, Row{4096, 8, 16, 16, true, true, false, true, true, 256});
-  takes("Inkling 2 Mini", model::inkling2::kLimits, 1, Row{16384, 1, 8, 8, true, true, true, true, false, 0});
-  takes("Inkling 2 Mini", model::inkling2::kLimits, 2, Row{16384, 8, 16, 16, true, true, true, true, true, 0, 3, 3});
-  takes("Qwen3.8-27B", model::q38::kLimits, 1, Row{16384, 1, 16, 8, false, true, true, true, false, 0});
-  takes("Qwen3.8-27B", model::q38::kLimits, 2, Row{16384, 2, 16, 16, false, true, true, true, true, 0});
+  takes("Muse Glimmer 1.5", model::muse::kLimits, 1, Row{4096, 1, 8, 8, true, true, false, true, false, 0, none, none, kLinears});
+  takes("Muse Glimmer 1.5", model::muse::kLimits, 2, Row{4096, 8, 16, 16, true, true, false, true, true, 256, none, none, kLinears});
+  takes("Inkling 2 Mini", model::inkling2::kLimits, 1, Row{16384, 1, 8, 8, true, true, true, true, false, 0, none, none, Kinds(ProductKind::Attention, ProductKind::Scores)});
+  takes("Inkling 2 Mini", model::inkling2::kLimits, 2,
+        Row{16384, 8, 16, 16, true, true, true, true, true, 0, 3, 3, Kinds(ProductKind::Attention, ProductKind::Experts, ProductKind::Scores)});
+  takes("Qwen3.8-27B", model::q38::kLimits, 1, Row{16384, 1, 16, 8, false, true, true, true, false, 0, none, none, kScored});
+  takes("Qwen3.8-27B", model::q38::kLimits, 2, Row{16384, 2, 16, 16, false, true, true, true, true, 0, none, none, kScored});
   for (const Limits* const l : {&model::qwen4::kLimits, &model::qwen4::kFlashNextLimits}) {
-    takes("Qwen4-35B-A3B, Qwen3.8-Flash-Next", *l, 1, Row{16384, 1, 8, 8, true, true, true, true, false, 0});
-    takes("Qwen4-35B-A3B, Qwen3.8-Flash-Next", *l, 2, Row{16384, 4, 16, 16, false, true, true, true, true, 256, 11});
+    takes("Qwen4-35B-A3B, Qwen3.8-Flash-Next", *l, 1, Row{16384, 1, 8, 8, true, true, true, true, false, 0, none, none, kMixed});
+    takes("Qwen4-35B-A3B, Qwen3.8-Flash-Next", *l, 2, Row{16384, 4, 16, 16, false, true, true, true, true, 256, 11, none, kMixed});
   }
   takes("Mistral 5", model::mistral5::kLimits, 1, none);
   takes("Mistral 5", model::mistral5::kLimits, 2, Row{8192, 8, 16, 16, true, true, false, false, false, 0});
-  takes("d1", model::d1::kLimits, 1, Row{65536, 1, 8, 8, false, false, false, false, false, 0});
+  takes("d1", model::d1::kLimits, 1, Row{65536, 1, 8, 8, false, false, false, false, false, 0, none, none, kLinears});
   takes("d1", model::d1::kLimits, 2, none);
   for (const Limits* const l : {&model::muse::kLimits, &model::inkling2::kLimits, &model::q38::kLimits, &model::qwen4::kLimits,
                                 &model::qwen4::kFlashNextLimits, &model::mistral5::kLimits, &model::d1::kLimits})

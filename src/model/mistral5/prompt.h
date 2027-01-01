@@ -26,7 +26,7 @@
 
 namespace model::mistral5 {
 
-using mqb::prefill::kImages, mqb::prefill::state_images;   // of a call's snapshot points, one memory for the cards of a copy
+using mqb::prefill::state_images;   // of a call's snapshot points, one memory for the cards of a copy
 
 // A chunk in flight has a lane of these.
 struct LaneSizes {
@@ -63,6 +63,7 @@ class Prompt final : public mqb::prefill::PromptUnits {
   void begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::Run> runs) override;
   std::vector<mqb::prefill::Unit> units(const mqb::prefill::Chunk& chunk) const override;
   uint32_t copies_ahead(const mqb::prefill::Plan& plan, uint32_t walk) const override;
+  void together(std::span<const mqb::prefill::Chunk> chunks) override { together_ = chunks; }
   bool unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) override;
   Staged staged(const mqb::prefill::Chunk& chunk, const mqb::prefill::Part& part) const override;
   Image image(const mqb::prefill::Chunk& chunk) const override { return images_.image(chunk); }
@@ -123,6 +124,7 @@ class Prompt final : public mqb::prefill::PromptUnits {
   const mqb::prefill::Plan* plan_ = nullptr;
   mqb::prefill::HostStage words_, tables_;
   std::vector<Laid> staged_;
+  std::optional<std::span<const mqb::prefill::Chunk>> together_{};   // together()'s, for the unit recorded next
 };
 
 }  // namespace model::mistral5

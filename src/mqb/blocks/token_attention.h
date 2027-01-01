@@ -12,6 +12,7 @@
 
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/launch.h"
+#include "mqb/mnemosyne/pool_rows.h"
 
 namespace mqb::blocks {
 
@@ -30,6 +31,17 @@ struct TokenAttention {
   struct Cache {
     void *kv = nullptr, *kv_scales = nullptr, *keys = nullptr, *key_scales = nullptr;
   };
+  // What a position leaves in the pool. The keys lie in tiles of sixteen positions (kernels/sparse_attention/tokens.cl).
+  std::vector<mnemosyne::PoolTensor> pool_tensors() const {
+    using mnemosyne::RowOf;
+    constexpr auto kAlone = mnemosyne::PoolTensor::Holds::Alone;
+    return {{.is = RowOf::K, .row_bytes = kv_row(), .holds = kAlone}, {.is = RowOf::KScales, .row_bytes = scales_row(), .holds = kAlone},
+            {.is = RowOf::Keys, .row_bytes = kIndexDim, .turned = 16, .holds = kAlone}, {.is = RowOf::KeyScales, .row_bytes = 1, .holds = kAlone}};
+  }
+  static Cache cache(const mnemosyne::PoolRows::Layer& l) {
+    using mnemosyne::RowOf;
+    return {l[RowOf::K], l[RowOf::KScales], l[RowOf::Keys], l[RowOf::KeyScales]};
+  }
   // What the rows ask: bf16 [rows][16][256], bf16 [rows][4][128], fp32 [rows][4].
   struct Asked {
     void *q = nullptr, *index_q = nullptr, *index_w = nullptr;

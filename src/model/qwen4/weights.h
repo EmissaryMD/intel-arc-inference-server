@@ -15,7 +15,7 @@
 #include "model/qwen4/qwen4exp.h"
 #include "model/qwen4/sizes.h"
 #include "mqb/blocks/slot_matrix.h"
-#include "mqb/experts/part.h"
+#include "mqb/experts/routed.h"
 #include "mqb/experts/tier.h"
 #include "mqb/loader/line.h"
 
@@ -33,9 +33,6 @@ struct Q4Layer {
   Slot shared;                                // the shared expert: gate||up, then down
   Slot ple;                                   // the n-gram layer's (q4_ple_offsets)
   Slot mlp_gate_up, mlp_down;                 // a dense model, in place of the router and the experts
-  void* expert_row = nullptr;   // the blocks' addresses on the card, u64 [2][experts]: gate||up, down. Null: every expert
-                                // lies on the card in one range (the drafting head's)
-  size_t shared_down_offset = 0;
 };
 
 struct Q4DevicePart {
@@ -56,8 +53,7 @@ struct Q4DevicePart {
   std::unordered_map<const void*, const void*> mixer_weights;
   std::unordered_map<const void*, const uint16_t*> hc_slabs;
   std::unordered_map<const void*, const uint8_t*> hc_ups_i8;
-  std::unique_ptr<l0::Mem> expert_table;      // u64 [layers][2][experts] (Q4Layer::expert_row)
-  mqb::experts::Part experts;                 // the routed experts as mqb/experts reads them; no layers: a dense model
+  mqb::experts::Routed experts;               // the layers' and the drafting head's as the lists read them; none: a dense model
   // What the table is checked by before the first step (load_check.h): the word at check_off[g] bytes behind the address
   // in entry check_idx[g] is check_words[g], as it was packed. A block's first and last word and one every 1 MiB.
   std::vector<uint32_t> check_idx, check_off;

@@ -86,12 +86,7 @@ struct Qwen4ExpBuffers {
   const void* rope(const mqb::loader::Slot& of_card) const;
   bool holds(uint32_t layer) const { return layer < placement.layers; }
   bool holds_ple() const { return holds(desc.ple_layer); }
-  // Layer `layer`'s rows on this device (it must live here and be of the kind asked): the layer's whole pool rows.
-  void* k_layer(uint32_t layer) const;        // [max_len][2][256]
-  void* v_layer(uint32_t layer) const;
-  void* k_scale_layer(uint32_t layer) const;  // desc.kv8: [max_len][2]
-  void* v_scale_layer(uint32_t layer) const;
-  void* idx_keys_layer(uint32_t layer) const;  // [max_len / 4][idx_key_slot_bytes]
+  // Layer `layer`'s rows on this device (it must live here and be of the kind asked).
   void* tail_layer(uint32_t layer) const;      // [8][128]
   void* gdn_state_layer(uint32_t layer) const;
   void* conv_ring_layer(uint32_t layer) const;
@@ -138,11 +133,6 @@ struct Qwen4ExpMtpBuffers {
   // The device's pool, which holds the head's K / V, scales and keys (the request's page table is its last device's
   // Qwen4ExpBuffers::pages).
   const Qwen4ExpPool* pool = nullptr;
-  void* k() const;
-  void* v() const;
-  void* k_scale() const;
-  void* v_scale() const;
-  void* keys() const;   // the pool's whole rows
   void* hh_row(uint32_t r) const { return static_cast<uint8_t*>(hh.ptr()) + size_t(r) * desc.hc_n() * 2; }
   size_t bytes(mqb::blocks::gpu_state::Group g) const;
   void zero(l0::CmdList& imm);   // every zero_on_reset buffer (Control, tail, R rows), as Qwen4ExpBuffers::zero
@@ -183,20 +173,16 @@ struct Qwen4ExpPool {
   const model::Qwen4ExpDesc* head;
   model::Q4Placement placement;
   uint32_t device, rows, cap_pages;
-  // QSA layer `layer`'s whole rows (it must live on this device), and the head's.
-  void* k_layer(uint32_t layer) const;
-  void* v_layer(uint32_t layer) const;
-  void* k_scale_layer(uint32_t layer) const;
-  void* v_scale_layer(uint32_t layer) const;
-  void* idx_keys_layer(uint32_t layer) const;
+  mqb::mnemosyne::PoolRows lay;   // pool_layout at `rows`
+  std::array<void*, 6> at() const {
+    return {kv.ptr(), kv_scale.ptr(), idx_keys.ptr(), mtp_kv.ptr(), mtp_kv_scale.ptr(), mtp_idx_keys.ptr()};
+  }
+  // QSA layer `layer`'s whole rows (it must live on this device): K and V [rows][kv heads][256], desc.kv8's scales [rows][kv
+  // heads], the indexer's keys [rows / 4][idx_key_slot_bytes]. And the head's.
+  mqb::mnemosyne::PoolRows::Layer layer(uint32_t layer) const;
+  mqb::mnemosyne::PoolRows::Layer head_layer() const { return lay.layer(at(), 1, 0); }
   // With lists of draft trees: the slots for the keys its rows complete (tree_keys_bytes), [kTreeKeys] a layer.
   void* tree_keys_layer(uint32_t layer) const;
-  void* mtp_k() const { return mtp_kv.ptr(); }
-  void* mtp_v() const { return static_cast<uint8_t*>(mtp_kv.ptr()) + size_t(rows) * kv_row_bytes(*head); }
-  void* mtp_k_scale() const { return mtp_kv_scale.ptr(); }
-  void* mtp_v_scale() const {
-    return static_cast<uint8_t*>(mtp_kv_scale.ptr()) + size_t(rows) * kv_scale_row_bytes(*head);
-  }
   // request `seq`'s page table (device memory)
   uint32_t* table(uint32_t seq) const { return page_table.as<uint32_t>() + size_t(seq) * cap_pages; }
   // the bytes of group g's buffers - with `elastic` the pool's physical memory: its pages and every segment's

@@ -1,9 +1,9 @@
 // probe_int8_short - where l0-int8's short-chunk MLP should take the bf16 walk. Qwen3.8's two h8
 // linears (gate||up with the SiLU epilogue, down) of one dense layer at M rows, each arm the
-// PRODUCTION entry points on random weights:
-//   i8    linear_i8_silu + linear_i8 (mqb/prefill/int8.cc: quantiser, then per slab the rotated
+// PRODUCTION products (mqb/prefill/int4_products.h) on random weights:
+//   i8    over turned int8 rows (quantiser, then per slab the rotated
 //         int8 requant + linear_prompt_int8 - the requant is paid per chunk whatever M is)
-//   bf16  linear_l0_silu + linear_l0 (model/qwen38/linear_l0.cc: linear_prompt_int4 up to its row bounds,
+//   bf16  over bf16 rows (linear_prompt_int4 up to its row bounds,
 //         then the slab walk with linear_prompt_bf16_short up to kPfSmallMaxRows, linear_prompt_bf16 above)
 // The summary multiplies by Qwen3.8's 64 layers: one chunk's MLP time on each path.
 //
@@ -34,9 +34,9 @@
 #include "model/qwen38/buffers.h"
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/int4_products.h"
 #include "mqb/prefill/int8.h"
 #include "mqb/prefill/kernels.h"
-#include "model/qwen38/linear_l0.h"
 
 namespace {
 
@@ -141,15 +141,20 @@ int main(int argc, char** argv) {
       arms.push_back({true, M});
       arms.push_back({false, M});
     }
+    const auto products = [&](mqb::prefill::Pass pass) {
+      return mqb::prefill::Int4Products({.forms = mqb::blocks::PromptForms::of(model::kQwen38, 1, pass, true), .int8 = &q, .rows = kMaxRows,
+                                         .slab = [&](size_t) { return s.slab_buffer().ptr(); }});
+    };
+    const mqb::prefill::Int4Products int8 = products(mqb::prefill::Pass::L0Int8), bf16 = products(mqb::prefill::Pass::L0);
     auto run = [&](const Arm& a) {
       cx.timestamp(stamp);
-      if (a.i8) {
-        mqb::prefill::linear_i8_silu(cx, kc, s.linear_rows(), q, mqb::blocks::matrix(gu), x.as<uint16_t>(), a.M, xi.as<uint16_t>(), kInter);
-        mqb::prefill::linear_i8(cx, kc, s.linear_rows(), q, mqb::blocks::matrix(down), xi.as<uint16_t>(), a.M);
-      } else {
-        model::q38::linear_l0_silu(cx, kc, s, mqb::blocks::matrix(gu), x.as<uint16_t>(), a.M, xi.as<uint16_t>(), kInter);
-        model::q38::linear_l0(cx, kc, s, mqb::blocks::matrix(down), xi.as<uint16_t>(), a.M);
-      }
+      const mqb::prefill::Int4Products& from = a.i8 ? int8 : bf16;
+      mqb::blocks::PromptProduct up = from.of(model::ProductKind::Linears, mqb::blocks::matrix(gu), a.M, x.ptr());
+      mqb::blocks::PromptProduct back = from.of(model::ProductKind::Linears, mqb::blocks::matrix(down), a.M, xi.ptr());
+      up.makes_rows(), back.makes_rows();
+      from.silu(cx, kc, up, a.M);
+      from.record(cx, kc, up, a.M, xi.ptr());
+      from.record(cx, kc, back, a.M, s.partials.ptr());
       cx.timestamp(stamp + 1);
       cx.wait();
       return cx.timestamp_ms(stamp[0], stamp[1]);

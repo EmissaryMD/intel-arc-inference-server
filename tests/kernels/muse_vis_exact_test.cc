@@ -14,6 +14,7 @@
 //                            summed in tap order, rounded to bf16, added in bf16
 //   media_tower_gather          hidden_states[window_index] and hidden_states[argsort(window_index)], the index from
 //                            get_vision_window_index (windows of 32 x 32 patches)
+//   media_tower_gather_fp32     the first of them into fp32 rows
 //   media_tower_qkv_rope        MuseGlimmerVisionAttention: q, k, v = Linear + bias in bf16; apply_rotary_pos_emb_vision
 //                            in fp32 (q cos + rotate_half(q) sin), rounded once; the angles from
 //                            MuseGlimmerVisionRotaryEmbedding over position ids (w + 1, h + 1) in window order, their
@@ -26,7 +27,9 @@
 // and the shared kernels the tower and the text engine launch in builds no other kernel test loads:
 //
 //   media_layer_norm_1536              nn.LayerNorm(1536, eps 1e-5): ((x - mean) * rstd) * w + b in fp32, rounded once
+//   media_layer_norm_1536_fp32         the same over fp32 rows
 //   media_epilogue_resid            the residual add after a Linear with a bias: bf16(y + bf16(C + bias))
+//   media_epilogue_resid_fp32       y + (C + bias) in fp32, two roundings
 //   media_epilogue_gelu_erf         nn.GELU() of a Linear's bf16 output: 0.5 h (1 + erf(h / sqrt 2)) in fp32, rounded once
 //   media_flash_attn_hd96      the attention of one window or of the whole image: softmax(q k^T / sqrt 96) v
 //   head_argmax_stage1_V202048_M1, head_argmax_stage2_V202048, head_argmax_stage2_V202048_W16   torch.argmax over 202,048 logits, 1 to 16 rows
@@ -339,6 +342,19 @@ void gather(Dev& dev, l0::Module& mod, Tally& t, uint32_t grid_h, uint32_t grid_
          std::string(pass++ ? "gather back to raster " : "gather into windows ") + std::to_string(grid_h) + " x " +
              std::to_string(grid_w));
   }
+  {   // into the fp32 rows of a running sum: each value as it is
+    std::vector<uint32_t> want(size_t(n + 1) * kVisH, 0xA5A5A5A5u);
+    for (uint32_t r = 0; r < n; ++r)
+      for (uint32_t c = 0; c < kVisH; ++c) want[size_t(r) * kVisH + c] = uint32_t(src[size_t(win[r]) * kVisH + c]) << 16;
+    void* d_dst = dev.filled(want.size() * 4, kFill);
+    l0::Kernel wide = mod.kernel("media_tower_gather_fp32");
+    wide.group_size(256);
+    wide.arg_ptr(0, d_src);
+    wide.arg_ptr(1, dev.up(win));
+    wide.arg_ptr(2, d_dst);
+    dev.run(wide, n);
+    same(t, dev.down<uint32_t>(d_dst, want.size()), want, "gather into windows, fp32 rows " + std::to_string(grid_h) + " x " + std::to_string(grid_w));
+  }
   dev.release();
 }
 
@@ -516,13 +532,14 @@ void rms_norm(Dev& dev, l0::Module& mod, Tally& t) {
   dev.release();
 }
 
-// nn.LayerNorm(1536, eps 1e-5) on rows k * 2^e whose k sum to 1536 * c, so the mean c * 2^e, every x - mean and the
+// `wide`: the build over fp32 rows. nn.LayerNorm(1536, eps 1e-5) on rows k * 2^e whose k sum to 1536 * c, so the mean c * 2^e, every x - mean and the
 // sum of their squares are exact: the row's result does not depend on how the two sums are taken.
-void layer_norm(Dev& dev, Tally& t) {
-  l0::Module mod(dev.ctx, kernels::path("media_layer_norm_1536"));
+void layer_norm(Dev& dev, Tally& t, bool wide) {
+  const std::string build = wide ? "media_layer_norm_1536_fp32" : "media_layer_norm_1536";
+  l0::Module mod(dev.ctx, kernels::path(build));
   std::mt19937 rng(43);
   const uint32_t n = kVisH;
-  const int kmax = 90;
+  const int kmax = wide ? 20 : 90;
   struct Row {
     int e, c;
   };
@@ -530,11 +547,13 @@ void layer_norm(Dev& dev, Tally& t) {
   const uint32_t R = uint32_t(std::size(rows));
   const std::vector<uint16_t> w = normal_bf16(rng, n, 1.0f), b = normal_bf16(rng, n, 0.3f);
   std::vector<uint16_t> x(size_t(R) * n), want(size_t(R + 1) * n, kFill16);
+  std::vector<float> x32(size_t(R) * n);
   for (uint32_t r = 0; r < R; ++r) {
     std::uniform_int_distribution<int> d(-kmax, kmax);
     std::vector<int> kv(n);
     long sum = 0;
     for (auto& v : kv) sum += (v = d(rng));
+    if (wide) sum += 3001 - kv[7], kv[7] = 3001;   // one channel far above the others, with more bits than a bf16 holds
     long rest = long(n) * rows[r].c - sum;   // moved onto the values one unit at a time
     for (uint32_t i = 0; rest != 0; i = (i + 1) % n) {
       const int step = rest > 0 ? 1 : -1;
@@ -548,8 +567,9 @@ void layer_norm(Dev& dev, Tally& t) {
     std::vector<float> xf(n);
     for (uint32_t i = 0; i < n; ++i) {
       xf[i] = std::ldexp(float(kv[i]), rows[r].e);
+      x32[size_t(r) * n + i] = xf[i];
       x[size_t(r) * n + i] = f32_to_bf16(xf[i]);
-      CHECK(bf16_to_f32(x[size_t(r) * n + i]) == xf[i]);
+      CHECK(wide || bf16_to_f32(x[size_t(r) * n + i]) == xf[i]);
     }
     double s = 0;
     for (float v : xf) s += v;   // integers of one scale: exact
@@ -567,12 +587,12 @@ void layer_norm(Dev& dev, Tally& t) {
   void* d_y = dev.filled(want.size() * 2, kFill);
   l0::Kernel k = mod.kernel("media_layer_norm");
   k.group_size(128);
-  k.arg_ptr(0, dev.up(x));
+  k.arg_ptr(0, wide ? dev.up(x32) : dev.up(x));
   k.arg_ptr(1, dev.up(w));
   k.arg_ptr(2, dev.up(b));
   k.arg_ptr(3, d_y);
   dev.run(k, R);
-  same(t, dev.down<uint16_t>(d_y, want.size()), want, "media_layer_norm_1536");
+  same(t, dev.down<uint16_t>(d_y, want.size()), want, build);
   dev.release();
 }
 
@@ -605,6 +625,29 @@ void epilogues(Dev& dev, Tally& t) {
     k.arg(5, n);
     dev.run(k, R);
     same(t, dev.down<uint16_t>(d_y, want.size()), want, "media_epilogue_resid");
+    dev.release();
+  }
+  {   // the same into fp32 rows, one of them with the large values a running sum reaches: nothing is rounded to bf16
+    const uint32_t n = kVisH;
+    l0::Module mod(dev.ctx, kernels::path("media_epilogue_resid_fp32"));
+    const std::vector<float> c = normal_f32(rng, size_t(R) * n, 2.0f);
+    const std::vector<uint16_t> bias = normal_bf16(rng, n, 0.5f);
+    std::vector<float> y = normal_f32(rng, size_t(R + 1) * n, 3.0f), want = y;
+    for (uint32_t i = 0; i < n; ++i) y[i] = want[i] = y[i] * 60000.0f;
+    for (uint32_t r = 0; r < R; ++r)
+      for (uint32_t i = 0; i < n; ++i)
+        want[size_t(r) * n + i] = add(y[size_t(r) * n + i], add(c[size_t(r) * n + i], bf16_to_f32(bias[i])));
+    void* d_y = dev.up(y);
+    l0::Kernel k = mod.kernel("media_epilogue");
+    k.group_size(256);
+    k.arg_ptr(0, dev.up(c));
+    k.arg(1, n);
+    k.arg_ptr(2, dev.up(bias));
+    k.arg_ptr(3, d_y);
+    k.arg(4, n);
+    k.arg(5, n);
+    dev.run(k, R);
+    same(t, dev.down<float>(d_y, want.size()), want, "media_epilogue_resid_fp32");
     dev.release();
   }
   for (const uint32_t n : {8960u, 4096u}) {   // fc1's width and the adapter's
@@ -939,7 +982,8 @@ int main() {
     qkv_rope(dev, mod, t, 2, 130, 2048);   // the largest column position the tower's cap allows a 2-row image
     rms_norm(dev, mod, t);
   }
-  layer_norm(dev, t);
+  layer_norm(dev, t, false);
+  layer_norm(dev, t, true);
   epilogues(dev, t);
   flash_attn(dev, t, 36, 38);
   flash_attn(dev, t, 2, 2);

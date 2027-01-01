@@ -26,7 +26,4 @@ size_t state_bytes(const Share& share);
 void snapshot_visit(const Share& share, l0::CmdList& list, uint32_t request, uint32_t pos, uint32_t visit,
                     std::byte* image);
 
-// The pool's rows of every full visit's keys, then values, then their scales.
-std::vector<mqb::speculation::CardRows> kv_tensors(const Share& share);
-
 }  // namespace model::inkling2

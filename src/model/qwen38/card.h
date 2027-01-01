@@ -24,7 +24,7 @@ namespace model::q38 {
 
 // The best ids of a row: C candidates of the build's kernel, over this card's share of the head; "": none is built.
 std::string best_variant(const Shape& shape);
-// The lists of a copy, and the rows of the scratch they need (Shape::scratch_rows is not read).
+// The lists of a copy (Shape::scratch_rows is not read).
 Lists lists_for(const Shape& shape, const CopyAsk& ask, bool coarse);
 // Whether the head's 2-bit copy is held: by the settings, beside a drafter.
 bool holds_coarse(const Shape& shape);
@@ -63,8 +63,8 @@ class Card final : public FamilyCard {
   // What the drafting head's lists and a block drafter read here.
   Share& share() { return s_; }
   const Share& share() const { return s_; }
-  const ListForm& form(const ListKey& key) const { return lists_.form(key); }
-  uint32_t step_rows() const { return lists_.step_rows; }
+  Form form(const ListKey& key) const { return lists_.form<Form>(key); }
+  uint32_t step_rows() const { return most_rows(lists_.rows); }
   // Where the other card's part of a sum lands for a list of `rows` rows; null: one card.
   const CardSeat::Landing* landing(uint32_t rows) const;
   // The folded row, one for the lists of every landing.

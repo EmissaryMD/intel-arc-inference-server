@@ -75,6 +75,9 @@ class Reader {
   // its crossing; fed after each crossing they would run into the short launches after an expert layer's crossing and hold
   // the next rows behind them, the copy engine idle through the experts.
   void feed() { feed(nullptr); }
+  // The next layer's products take the rows of every chunk of the walk (`all`) or this one's: with all of them this reader,
+  // the first chunk's, lets the places go too.
+  void takes(bool all) { all_ = all; }
 
  private:
   bool copied(uint32_t l) const { return !v_.segs[l - first_].empty(); }
@@ -82,6 +85,7 @@ class Reader {
   void copy(uint32_t l, ze_event_handle_t wait);
   void feed(ze_event_handle_t until);
   View v_;
+  bool all_ = false;
   uint32_t first_, end_, experts_;
   Crossings crossings_;
 };

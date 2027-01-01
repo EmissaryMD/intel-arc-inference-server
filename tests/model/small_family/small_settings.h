@@ -11,6 +11,8 @@ constexpr char kSettingsText[] = R"({
   "experts": null,
   "ngram": null,
   "far_steps": null,
+  "read_groups": null,
+  "row_limits": null,
   "short_head": null,
   "linear_inputs": null,
   "memory": {
@@ -19,9 +21,12 @@ constexpr char kSettingsText[] = R"({
                "4": { "on": false, "source": { "basis": "estimate" } } }
   },
   "prompt": {
-    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "laid_rows": null,
+    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "choice_rows": null, "choice_tops": null, "choice_slices": null, "laid_rows": null,
     "delta_blocks": null,
-    "int8_bf16_rows": null,
+    "key_spans": null, "read_launches": null,
+    "int8_products": null, "int8_bf16_rows": null,
+    "whole_columns": null,
+    "state_images": null,
     "activation_in_product": { "1": { "l0": false, "l0_int8": false, "source": { "basis": "estimate" } },
                                "2": { "l0": false, "l0_int8": false, "source": { "basis": "estimate" } },
                                "4": { "l0": false, "l0_int8": false, "source": { "basis": "estimate" } } },
@@ -32,11 +37,11 @@ constexpr char kSettingsText[] = R"({
     "exchange": { "1": { "lanes": 2, "waits": "word", "sums_l0": "bf16", "sums_l0_int8": "bf16", "source": { "basis": "estimate" } },
                "2": { "lanes": 2, "waits": "word", "sums_l0": "bf16", "sums_l0_int8": "bf16", "source": { "basis": "estimate" } },
                "4": { "lanes": 2, "waits": "word", "sums_l0": "bf16", "sums_l0_int8": "bf16", "source": { "basis": "estimate" } } },
-    "cut": { "1": { "width": [{ "rows": 32 }], "rows": [{ "from": 0, "rows": 32 }], "joined": false, "by_position": false, "even": 8, "runs": 3, "block": 16, "grid": 8, "stride": 16,
+    "cut": { "1": { "width": [{ "rows": 32 }], "rows": [{ "from": 0, "rows": 32, "even": 8 }], "joined": false, "by_position": false, "runs": 3, "block": 16, "grid": 8, "stride": 16,
                       "l0": { "multiple": 8, "margin": 1 }, "l0_int8": { "multiple": 8, "margin": 1 }, "source": { "basis": "estimate" } },
-               "2": { "width": [{ "rows": 32 }], "rows": [{ "from": 0, "rows": 32 }], "joined": false, "by_position": false, "even": 8, "runs": 8, "block": 16, "grid": 8, "stride": 16,
+               "2": { "width": [{ "rows": 32 }], "rows": [{ "from": 0, "rows": 32, "even": 8 }], "joined": false, "by_position": false, "runs": 8, "block": 16, "grid": 8, "stride": 16,
                       "l0": { "multiple": 8, "margin": 1 }, "l0_int8": { "multiple": 8, "margin": 1 }, "source": { "basis": "estimate" } },
-               "4": { "width": [{ "rows": 32 }], "rows": [{ "from": 0, "rows": 32 }], "joined": false, "by_position": false, "even": 8, "runs": 3, "block": 16, "grid": 8, "stride": 16,
+               "4": { "width": [{ "rows": 32 }], "rows": [{ "from": 0, "rows": 32, "even": 8 }], "joined": false, "by_position": false, "runs": 3, "block": 16, "grid": 8, "stride": 16,
                       "l0": { "multiple": 8, "margin": 1 }, "l0_int8": { "multiple": 8, "margin": 1 }, "source": { "basis": "estimate" } } }
   },
   "choices": {
@@ -46,6 +51,9 @@ constexpr char kSettingsText[] = R"({
     "plain_share": { "1": { "share": 0.65, "source": { "basis": "estimate" } },
                "2": { "share": 0.65, "source": { "basis": "estimate" } },
                "4": { "share": 0.65, "source": { "basis": "estimate" } } },
+    "prompt_share": { "1": { "share": 0.8, "source": { "basis": "estimate" } },
+               "2": { "share": 0.8, "source": { "basis": "estimate" } },
+               "4": { "share": 0.8, "source": { "basis": "estimate" } } },
     "draft_trees": true
   },
   "prices": {

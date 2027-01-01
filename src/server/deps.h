@@ -60,11 +60,14 @@ struct Sampling {
   const SeenIds* seen = nullptr;
   bool penalised() const { return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f; }
   // Ids the sampler never picks: their logits are -inf in mqb::speculation::filter_probs, so greedy and seeded requests stay
-  // reproducible. The server points it at the request's own list (tool_choice none's call opener, and Inkling's
-  // non-call block markers from the answer start of a forced call: mqb/chat/opener.h) and makes a greedy
-  // request the same choice taken on the host (top-k 1), as penalise() does. The list grows only where the server
-  // writes ids itself, so every row of one speculative step sees the same list.
+  // reproducible. The server points it at the request's own list (the call opener where no call may come, and Inkling's
+  // non-call block markers from the answer start of a forced call: mqb/chat/opener.h). A greedy request stays greedy: it
+  // takes the best id the cards pick, and only where that one is banned the row's next. The list grows only where the
+  // server writes ids itself, so every row of one speculative step sees the same list.
   const std::vector<uint32_t>* banned = nullptr;
+  // The request asked for the ban itself: its rows are kept for it on a copy whose greedy lists leave ids alone. Else a
+  // greedy answer takes a banned id there as any other.
+  bool ban_asked = false;
   // Muse's rules by a row's place among the messages (null: none); they read `seen`, which then holds every id the
   // request consumed whether or not a penalty counts them.
   const HeaderRules* header_rules = nullptr;
@@ -77,12 +80,9 @@ struct Sampling {
       top_k = 1;
     }
   }
-  void ban(const std::vector<uint32_t>& ids) {
+  void ban(const std::vector<uint32_t>& ids, bool asked) {
     banned = &ids;
-    if (greedy) {
-      greedy = false;
-      top_k = 1;
-    }
+    ban_asked = asked;
   }
   // Structured output (mqb/chat/grammar.h): a row's ids outside the grammar's next ones are masked in
   // mqb::speculation::filter_probs and the candidate filters, the row's grammar state read after the request's consumed ids and

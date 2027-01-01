@@ -72,9 +72,9 @@ struct Qwen4ExpPrefillScratch {
   const model::Qwen4ExpDesc& desc;
   uint32_t max_len;
   uint32_t rows;   // a chunk's most rows: every [rows] stride of the walk, the M = rows binaries
-  // desc.pf_int8: the device's int8 walk state, owned beside the scratch (its bytes are
+  // Where the pass has the mixers in int8: the device's int8 state, owned beside the scratch (its bytes are
   // pf_int8_bytes', not prefill_sizes'); the column scales of every int4 dense linear the walk runs are computed
-  // (prepare_pf_int8) before the first chunk is appended. Null: the l0 walk.
+  // (prepare_pf_int8) before the first chunk is appended. Null: no mixer in int8.
   mqb::prefill::Int8State* i8 = nullptr;
   size_t bytes() const;
 };
@@ -202,6 +202,9 @@ struct Q4PromptChunk {
   const mqb::prefill::Chunk* chunk = nullptr;   // the rows of files it holds
   bool turned_apart = false;   // the int3 layers' experts run in two units: the rotation's words cross on the copy engine, not through the mailbox
   const mqb::experts::View* ring = nullptr;    // the host-memory experts read ahead, or null (read in place)
+  // The rows of all the walk's chunks where the experts' launches may take them side by side (0: none do), and the first of this
+  // chunk's among them, where its route rows lie.
+  uint32_t together = 0, route_row = 0;
   // Called once run h's part of layer l is recorded (`ple`: its n-gram state; l the layers' count: the head's pass): the
   // state the run leaves there lies in its buffers until the next run's same part. `owner`: this card computed the run's
   // last row (of the n-gram state's convolution ring the owner's rows are the run's)
@@ -224,8 +227,14 @@ class Q4ChunkWalk {
   Q4ChunkWalk(Q4ChunkWalk&&) noexcept;
   Q4ChunkWalk& operator=(Q4ChunkWalk&&) noexcept;
   void whole();
-  // `at`: this card at the chunk's crossings.
-  void unit(const ChunkUnit& now, mqb::fiber::UbersMeerFiber::Exchange::At& at);
+  // `at`: this card at the chunk's crossings. `beside`: the chunks behind this one whose rows the experts' launches take too.
+  struct Beside {
+    Q4ChunkWalk* walk;
+    mqb::fiber::UbersMeerFiber::Exchange::At* at;
+  };
+  void unit(const ChunkUnit& now, mqb::fiber::UbersMeerFiber::Exchange::At& at, std::span<const Beside> beside = {});
+  // The unit of a chunk whose rows a chunk before it took: what stands behind the launches.
+  void taken(const ChunkUnit& now, mqb::fiber::UbersMeerFiber::Exchange::At& at);
   // Several cards: the chunk's last commands, behind every chunk's units.
   void tail(mqb::fiber::UbersMeerFiber::Exchange::At& at);
  private:

@@ -18,7 +18,6 @@ namespace {
 uint32_t kind_index(const model::Qwen4ExpDesc& d, uint32_t layer) {
   return d.is_qsa(layer) ? d.qsa_before(layer) : d.gdn_before(layer);
 }
-size_t kv_rows_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len) { return size_t(max_len) * kv_row_bytes(d); }
 
 l0::MemKind device_memory(std::string_view) { return l0::MemKind::Device; }
 }  // namespace
@@ -52,24 +51,6 @@ static void require_kind(const Qwen4ExpBuffers& b, uint32_t layer, bool qsa, con
                            (qsa ? "GDN" : "QSA") + " layer");
 }
 
-void* Qwen4ExpBuffers::k_layer(uint32_t layer) const {
-  require_kind(*this, layer, true, "k_layer");
-  return pool->k_layer(layer);
-}
-void* Qwen4ExpBuffers::v_layer(uint32_t layer) const {
-  return pool->v_layer(layer);
-}
-void* Qwen4ExpBuffers::k_scale_layer(uint32_t layer) const {
-  require_kind(*this, layer, true, "k_scale_layer");
-  return pool->k_scale_layer(layer);
-}
-void* Qwen4ExpBuffers::v_scale_layer(uint32_t layer) const {
-  return pool->v_scale_layer(layer);
-}
-void* Qwen4ExpBuffers::idx_keys_layer(uint32_t layer) const {
-  require_kind(*this, layer, true, "idx_keys_layer");
-  return pool->idx_keys_layer(layer);
-}
 void* Qwen4ExpBuffers::tail_layer(uint32_t layer) const {
   require_kind(*this, layer, true, "tail_layer");
   const uint32_t i = kind_index(desc, layer);
@@ -124,12 +105,6 @@ Qwen4ExpMtpBuffers::Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDe
     throw std::invalid_argument("Qwen4ExpMtpBuffers: max_len " + std::to_string(len) + " is not whole indexer blocks");
 }
 
-void* Qwen4ExpMtpBuffers::k() const { return pool->mtp_k(); }
-void* Qwen4ExpMtpBuffers::v() const { return pool->mtp_v(); }
-void* Qwen4ExpMtpBuffers::k_scale() const { return pool->mtp_k_scale(); }
-void* Qwen4ExpMtpBuffers::v_scale() const { return pool->mtp_v_scale(); }
-void* Qwen4ExpMtpBuffers::keys() const { return pool->mtp_idx_keys.ptr(); }
-
 size_t Qwen4ExpMtpBuffers::bytes(mqb::blocks::gpu_state::Group g) const { return mqb::blocks::gpu_state::buffer_bytes<l0::Mem, MtpSizes>(*this, g); }
 
 void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm) {
@@ -139,7 +114,8 @@ void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm) {
 // --- the KV page pool ----------------------------------------------------------------------------------------
 Qwen4ExpPool::Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                            uint32_t len, const model::Qwen4ExpDesc* hd)
-    : desc(d), head(hd), placement(p), device(dev), rows(pool_rows(d, len)), cap_pages(mqb::mnemosyne::kv_pages(len)) {
+    : desc(d), head(hd), placement(p), device(dev), rows(pool_rows(d, len)), cap_pages(mqb::mnemosyne::kv_pages(len)),
+      lay(pool_layout(d, p, rows, hd)) {
   const bool grows = d.pool_borrow != 0;
   // growing: the K / V, scales and keys reserved at the ceiling (a tensor no page fills - the scales of bf16 rows, the
   // head's off its device - stays its one line of device memory)
@@ -154,23 +130,8 @@ Qwen4ExpPool::Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const
   // every page as zero as a fresh request's contiguous KV; an entry no page backs reads page 0 (never read or written)
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   if (grows) {
-    // the slices in pool_page_bytes' order, each from its tensor's accessor
-    std::vector<mqb::mnemosyne::KvSlice> slices;
-    const std::vector<size_t> pb = pool_page_bytes(d, p, hd);
-    const auto add = [&](void* va) { slices.push_back({static_cast<uint8_t*>(va), pb.at(slices.size())}); };
-    const auto kv_of = [&](void* k, void* v, void* ks, void* vs, void* keys, const model::Qwen4ExpDesc& x) {
-      add(k);
-      add(v);
-      if (kv_scale_row_bytes(x) != 0) {
-        add(ks);
-        add(vs);
-      }
-      add(keys);
-    };
-    for (uint32_t l = 0; l < p.layers; ++l)
-      if (d.is_qsa(l)) kv_of(k_layer(l), v_layer(l), k_scale_layer(l), v_scale_layer(l), idx_keys_layer(l), d);
-    if (hd) kv_of(mtp_k(), mtp_v(), mtp_k_scale(), mtp_v_scale(), mtp_idx_keys.ptr(), *hd);
-    if (d.pool_long) add(rope.ptr());
+    std::vector<mqb::mnemosyne::KvSlice> slices = lay.page(at());
+    if (d.pool_long) slices.push_back({rope.as<uint8_t>(), d.rope_table_bytes(mqb::mnemosyne::kKvPage)});
     vm = std::make_unique<l0::ZeVm>(ctx);
     elastic = std::make_unique<mqb::mnemosyne::ElasticKv>(*vm, std::move(slices), pool_pages(d, len), d.pool_seg, d.pool_borrow);
     for (const auto& [ptr, bytes] : elastic->runs(0, elastic->base())) imm.fill(ptr, 0u, bytes);
@@ -205,33 +166,15 @@ Qwen4ExpPool::TreeKeys::~TreeKeys() {
   vm.destroy(phys);
 }
 
-static uint32_t pool_index(const Qwen4ExpPool& p, uint32_t layer, const char* what) {
+static uint32_t pool_index(const Qwen4ExpPool& p, uint32_t layer) {
   if (layer >= p.placement.layers || !p.desc.is_qsa(layer))
-    throw std::logic_error(std::string("Qwen4ExpPool::") + what + ": layer " + std::to_string(layer) +
-                           " is not a QSA layer of device " + std::to_string(p.device));
+    throw std::logic_error("Qwen4ExpPool: layer " + std::to_string(layer) + " is not a QSA layer of device " + std::to_string(p.device));
   return p.desc.qsa_before(layer);
 }
-void* Qwen4ExpPool::k_layer(uint32_t layer) const {
-  return static_cast<uint8_t*>(kv.ptr()) + size_t(pool_index(*this, layer, "k_layer")) * 2 * kv_rows_bytes(desc, rows);
-}
-void* Qwen4ExpPool::v_layer(uint32_t layer) const {
-  return static_cast<uint8_t*>(k_layer(layer)) + kv_rows_bytes(desc, rows);
-}
-void* Qwen4ExpPool::k_scale_layer(uint32_t layer) const {
-  return static_cast<uint8_t*>(kv_scale.ptr()) +
-         size_t(pool_index(*this, layer, "k_scale_layer")) * 2 * rows * kv_scale_row_bytes(desc);
-}
-void* Qwen4ExpPool::v_scale_layer(uint32_t layer) const {
-  return static_cast<uint8_t*>(k_scale_layer(layer)) + size_t(rows) * kv_scale_row_bytes(desc);
-}
-void* Qwen4ExpPool::idx_keys_layer(uint32_t layer) const {
-  return static_cast<uint8_t*>(idx_keys.ptr()) +
-         size_t(pool_index(*this, layer, "idx_keys_layer")) * (rows / desc.idx_compress) * idx_key_slot_bytes(desc);
-}
+mqb::mnemosyne::PoolRows::Layer Qwen4ExpPool::layer(uint32_t layer) const { return lay.layer(at(), 0, pool_index(*this, layer)); }
 void* Qwen4ExpPool::tree_keys_layer(uint32_t layer) const {
   const size_t slot = idx_key_slot_bytes(desc);
-  return static_cast<uint8_t*>(idx_keys.ptr()) +
-         (size_t(desc.qsa_before(placement.layers)) * (rows / desc.idx_compress) + size_t(pool_index(*this, layer, "tree_keys_layer")) * kTreeKeys) * slot;
+  return static_cast<uint8_t*>(idx_keys.ptr()) + lay.bytes(2) + size_t(pool_index(*this, layer)) * kTreeKeys * slot;
 }
 size_t Qwen4ExpPool::bytes(mqb::blocks::gpu_state::Group g) const {
   size_t n = mqb::blocks::gpu_state::buffer_bytes<l0::Mem, PoolSizes>(*this, g);

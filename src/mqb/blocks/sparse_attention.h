@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 
 #include "mqb/blocks/args.h"
@@ -169,6 +170,42 @@ struct SparseAttention {
     if (q_scales) a.ptr(q_scales);
     if (more) more(SparsePart::Read, a);
     run_list(kernel, launch, read, a.all());
+  }
+};
+
+// Rows of a decode list that one launch takes: a request's, or every request's where a build has them. The launches, and what they
+// read and write; `rows`: what the products left for the index, `weights` and `rope` its norms and its table.
+struct SparseRows {
+  SparseAttention launches{};
+  const void *words = nullptr, *rows = nullptr, *weights = nullptr, *rope = nullptr;
+  SparseKeys keys{};
+  SparseRoom room{};
+  CacheRows cache{};
+  const void *q = nullptr, *gate = nullptr;
+  void *parts = nullptr, *out = nullptr;
+  SparseMore more{};
+
+  template <class Kernel, class Launch>
+  void index(Kernel&& kernel, Launch&& launch) const {
+    launches.prep(kernel, launch, words, rows, weights, rope, keys, room, more);
+  }
+  // The rows' lists, and the attention over them, of `runs` whose room lies apart: each launch side by side with the others'
+  // of its kind. `beside(fn)`: what `fn` launches depends on nothing else it launches.
+  template <class Kernel, class Launch, class Beside>
+  static void choose(Kernel&& kernel, Launch&& launch, Beside&& beside, std::span<const SparseRows> runs) {
+    each(beside, runs, [&](const SparseRows& r) { r.launches.score(kernel, launch, r.words, r.keys, r.room, r.more); });
+    each(beside, runs, [&](const SparseRows& r) { r.launches.candidates(kernel, launch, r.words, r.room, r.more); });
+    each(beside, runs, [&](const SparseRows& r) { r.launches.chosen(kernel, launch, r.words, r.room, r.more); });
+  }
+  template <class Kernel, class Launch, class Beside>
+  static void attend(Kernel&& kernel, Launch&& launch, Beside&& beside, std::span<const SparseRows> runs) {
+    each(beside, runs, [&](const SparseRows& r) { r.launches.sums(kernel, launch, r.words, r.q, r.cache, r.room.list, r.parts, r.more); });
+    each(beside, runs, [&](const SparseRows& r) { r.launches.folded(kernel, launch, r.words, r.gate, r.room.list, r.parts, r.out, r.more); });
+  }
+
+ private:
+  static void each(auto&& beside, std::span<const SparseRows> runs, auto&& fn) {
+    beside([&] { for (const SparseRows& r : runs) fn(r); });
   }
 };
 

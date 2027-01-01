@@ -18,7 +18,7 @@ uint32_t pixels(uint64_t asked) { return uint32_t(std::min<uint64_t>(asked, UINT
 class Pictures final : public img::PictureUnits {
  public:
   Pictures(const mqb::media_tower::Ask& ask, const mqb::media_tower::ImageTower& tower)
-      : dir_(ask.dir), cfg_(processor_config(dir_, pixels(ask.bounds.most), pixels(ask.bounds.least))),
+      : PictureUnits(tower), dir_(ask.dir), cfg_(processor_config(dir_, pixels(ask.bounds.most), pixels(ask.bounds.least))),
         desc_(tower_desc(dir_, tower)) {
     check_tower_processor_compatibility(desc_.tower.patch, desc_.tower.temporal, desc_.tower.merge, cfg_);
     check_mrope(std::string(ask.served.empty() ? ask.dir : ask.served));
@@ -26,11 +26,6 @@ class Pictures final : public img::PictureUnits {
              {.pad = mqb::media_tower::config_id("image_token_id", ask.served, dir_), .positions = mqb::media_tower::Positions::Grid},
              {.least = cfg_.min_pixels, .most = cfg_.max_pixels}, true, patches_most() / (cfg_.merge * cfg_.merge),
              patch_grid(1080, 1920, processor_config(dir_)).tokens(cfg_.merge));
-  }
-
-  mqb::media_tower::Tower::Memory memory() const override { return tower_memory(desc_, patches_most()); }
-  std::unique_ptr<mqb::media_tower::Tower> tower(l0::Context& card) const override {
-    return make_tower(card, dir_, desc_, patches_most());
   }
 
  protected:
@@ -46,6 +41,8 @@ class Pictures final : public img::PictureUnits {
   mqb::media_tower::Input patches(img::Picture picture) const override {
     return img::input_of(preprocess(img::on_white(std::move(picture)), cfg_), 1);
   }
+
+  img::TowerPlan plan() const override { return tower_plan(desc_, patches_most()); }
 
  private:
   uint32_t patches_most() const { return cfg_.max_pixels / (cfg_.patch * cfg_.patch); }

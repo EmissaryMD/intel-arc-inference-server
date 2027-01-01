@@ -14,6 +14,7 @@
 #include "kernels/kernels.h"
 #include "kernels/linear/kernels.h"
 #include "kernels/linear/int4_offset.h"
+#include "kernels/xe_cores.h"
 #include "mqb/blocks/args.h"
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/launch.h"
@@ -26,8 +27,9 @@ struct Matrix {
   // Int4: groups of 64 inputs with a scale each, in the kernels' layout 0 (scales apart), 1 (scales among the words) or
   // 4 (int8 values, scales apart). Int8: a scale an output. Bf16: tiles of 16 outputs. Packed4: 4-bit codes in groups
   // of 256 inputs with a scale and an offset each, a weight (code + offset) * scale: codes u32 [K / 8][of], scales and
-  // offsets f16 [K / 256][of]. Dense: bf16 [K][N]. Fp8: tiles of 16 outputs in E4M3, a power of two for 32 inputs.
-  enum class Form : uint8_t { Int4, Int8, Bf16, Packed4, Dense, Fp8 };
+  // offsets f16 [K / 256][of]. Dense: bf16 [K][of]. Fp8: tiles of 16 outputs in E4M3, a power of two for 32 inputs. Words: int8,
+  // four inputs a u32 word [K / 4][of], a scale an output, over whole blocks of turned inputs (`hadamard`).
+  enum class Form : uint8_t { Int4, Int8, Bf16, Packed4, Dense, Fp8, Words };
   Form form = Form::Int4;
   uint32_t K = 0, N = 0;
   const void* data = nullptr;
@@ -35,8 +37,11 @@ struct Matrix {
   uint32_t slices = 1;            // Int4: the partial sums an output its consumer in a step adds up
   uint32_t layout = 0;            // Int4
   const void* offsets = nullptr;  // Packed4
-  uint32_t first = 0, of = 0;     // Packed4: the N outputs lie at `first` of a weight of `of` outputs (0: they are all)
-  // The weight is stored for rows that are turned in blocks of so many inputs (HadamardRows); 0: for the rows as they are.
+  // Packed4: the N outputs lie at `first` of a weight of `of` outputs (0: they are all). Dense, Words: the columns of a row in memory
+  // (0: N).
+  uint32_t first = 0, of = 0;
+  // The weight is stored for rows that are turned in blocks of so many inputs (HadamardRows; Words: RotatedRows); 0: for the rows as
+  // they are.
   uint32_t hadamard = 0;
 };
 
@@ -433,9 +438,12 @@ struct PromptLinear {
   }
 };
 
-// The int4 weight's columns [n0, n0 + 1,024) as bf16 [K][1,024]. `block_store`: the same values by 2D block stores.
+// The int4 weight's columns [n0, n0 + n) as bf16 [K][n]. `block_store`: whole slabs of 1,024, the same values by 2D block stores.
 template <class Kernel, class Launch>
-void unpack_int4(Kernel&& kernel, Launch&& launch, const Matrix& w, void* to, uint32_t n0, bool block_store) {
+void unpack_int4(Kernel&& kernel, Launch&& launch, const Matrix& w, void* to, uint32_t n0, uint32_t n, bool block_store) {
+  if (kernels::linear::pf_int4_slab_tail(w.N))   // its last slab is narrower
+    return run(kernel, launch, Binding{kernels::linear::pf_int4_slab_variant(w.K, w.N, block_store, w.layout), "linear_unpack_int4", 0, n / 16, w.K / 64},
+               w.data, w.scales, to, n0, n);
   run(kernel, launch,
       Binding{kernels::linear::pf_dequant_slab_variant(w.K, w.N, w.layout, block_store), "linear_unpack_int4_1024", 16,
               kernels::linear::kPfSlabWidth / 16, w.K / 64},
@@ -491,11 +499,21 @@ inline constexpr uint32_t rotated(uint32_t K) { return round_up(K, kRotation); }
 
 // The rows' half: int8 [rows][rotated(K)] and a scale a row, of bf16 or `f32` rows.
 struct RotatedRows {
+  static constexpr uint32_t kShort = 256;   // the other block there are kernels for, whose rotation has its signs built in
   uint32_t K = 0;
   bool f32 = false;
+  uint32_t block = kRotation;
+  std::string binary{};         // blocks of 1,024: another build of the kernel (empty: the K's)
   template <class Kernel, class Launch>
   void record(Kernel&& kernel, Launch&& launch, uint32_t rows, const void* x, const void* signs, void* values,
               void* scales) const {
+    if (block == kShort)
+      return run(kernel, launch,
+                 Binding{"linear_prompt_int8_rot256_K" + std::to_string(K) + (f32 ? "_F32" : ""), "linear_prompt_int8_rot256_quant",
+                         16 * K / kShort, rows, 1},
+                 x, values, scales);
+    if (!binary.empty())
+      return run(kernel, launch, Binding{binary, "linear_prompt_int8_quant", rotated(K) / kRotation * 16, rows, 1}, x, signs, values, scales, K);
     run(kernel, launch,
         Binding{kernels::fp32_form(kernels::linear::pf_quant_had_variant(K), f32), "linear_prompt_int8_quant",
             rotated(K) / kRotation * 16,
@@ -525,7 +543,15 @@ struct Int8Product {
   Sums out = Sums::F32;
   std::optional<Gate> gate{};         // the product ends in this activation
   bool row_groups = false;            // work-groups of 128 rows, 8 of them before the next columns
+  void* split = nullptr;              // room for kSplitBytes: few outputs of many inputs are summed over slices of the inputs
 
+  static constexpr size_t kSplitBytes = size_t(kernels::kBuiltXeCores) * 128 * 256 * 4;   // a 128 x 256 tile a core, int32
+  // The slices of the inputs, one a core where the product alone leaves cores idle; 1: it is one launch.
+  uint32_t slices(uint32_t rows, uint32_t n) const {
+    const Binding b = bind(rows, n);
+    const uint32_t groups = b.x * b.y;
+    return split && !gate && tile(rows) == 128 && K >= 8192 && groups < kernels::kBuiltXeCores ? kernels::kBuiltXeCores / groups : 1;
+  }
   // The rows of a work-group.
   uint32_t tile(uint32_t rows) const { return row_groups ? 128 : kernels::linear::pf_gemm_i8_wg_m(K, N, round_up(rows, 256)); }
   // `rows`: those the output has room for; the kernel stores no others.
@@ -544,10 +570,17 @@ struct Int8Product {
   template <class Kernel, class Launch>
   void record(Kernel&& kernel, Launch&& launch, uint32_t rows, const void* values, const void* row_scales,
               const void* words, uint32_t words_pitch, const void* scales, uint32_t n, void* to, uint32_t pitch) const {
-    const Binding b = bind(rows, n);
+    Binding b = bind(rows, n);
     if (gate)
       return run(kernel, launch, b, values, row_scales, words, scales, to, rows, K, n, K / 2, words_pitch, pitch,
                  gate->table);
+    if (const uint32_t z = slices(rows, n); z > 1) {   // int32 sums are exact in any order: the same bytes
+      b.binary = "linear_prompt_int8_M128_SK", b.z = z;
+      run(kernel, launch, b, values, row_scales, words, scales, split, rows, K, n, K / 2, words_pitch, n);
+      return run(kernel, launch,
+                 Binding{out == Sums::Bf16 ? "linear_prompt_int8_skred_B16" : "linear_prompt_int8_skred", "linear_prompt_int8_skred", 256, n / 256, rows},
+                 split, row_scales, scales, to, rows, n, pitch, z);
+    }
     run(kernel, launch, b, values, row_scales, words, scales, to, rows, K, n, K / 2, words_pitch, pitch);
   }
 };

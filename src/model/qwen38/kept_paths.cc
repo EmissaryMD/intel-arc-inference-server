@@ -10,7 +10,7 @@
 namespace model::q38 {
 
 KeptPaths::Rows KeptPaths::rows_of(const model::ModelDesc& d, size_t pend_each, size_t ring_bytes,
-                                   const model::q38::KvLayout& kv) {
+                                   const model::q38::PoolRows& kv) {
   constexpr size_t kHead = model::Qwen35::kGdnHeadDim * 2;   // bf16
   return {.pend_layer = kernels::delta::gdn_pend_layer_bytes(d.gdn_k_heads, d.gdn_v_heads),
           .parity = kernels::delta::gdn_pend_parity_bytes(d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads),
@@ -20,8 +20,8 @@ KeptPaths::Rows KeptPaths::rows_of(const model::ModelDesc& d, size_t pend_each, 
           .s = size_t(d.gdn_v_heads) * 2 * 4,   // fp32
           .ring_row = size_t(d.gdn_conv_dim()) * 2,
           .ring_bytes = ring_bytes,
-          .kv_row = kv.row_bytes(),
-          .kv_scales = kv.scale_row_bytes()};
+          .kv_row = kv.row_bytes(0, RowOf::K),
+          .kv_scales = kv.row_bytes(0, RowOf::KScales)};
 }
 
 uint64_t KeptPaths::place(const Rows& r, Part part, uint32_t slot, uint32_t i, uint32_t pos, uint32_t parity,
@@ -60,10 +60,10 @@ KeptPaths::KeptPaths(l0::Context& ctx, const model::ModelDesc& d, const Buffers&
   if (b.rings) kind(kRings, layers(b.rings, ring_layer), rows_.ring_row, kStep);
   b.taps->moved_by(*moves_);
   std::vector<void*> rows, scales;
-  for (uint32_t l = 0; l < b.kv.layers; ++l) {
-    const model::q38::KvLayer x = b.kv.layer(b.kv_k, b.kv_v, l);
-    rows.insert(rows.end(), {x.k, x.v});
-    if (x.int8()) scales.insert(scales.end(), {x.ks, x.vs});
+  for (uint32_t l = 0; l < b.kv.layers(0).layers; ++l) {
+    const PoolRows::Layer x = b.kv.layer(b.kv_at, 0, l);
+    rows.insert(rows.end(), {x[RowOf::K], x[RowOf::V]});
+    if (rows_.kv_scales != 0) scales.insert(scales.end(), {x[RowOf::KScales], x[RowOf::VScales]});
   }
   kind(kKv, std::move(rows), rows_.kv_row, kStep);
   if (!scales.empty()) kind(kKvScales, std::move(scales), rows_.kv_scales, rows_.kv_scales);

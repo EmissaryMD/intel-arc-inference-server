@@ -3,6 +3,7 @@
 #include <string>
 
 #include "kernels/experts/kernels.h"
+#include "model/inkling2/share.h"
 
 namespace model::inkling2 {
 namespace {
@@ -22,11 +23,23 @@ FpExperts::Bytes FpExperts::bytes(const ExpertWidths& w) const {
   return {size_t(2 * w.inter / 16) * (w.hidden / 64) * tile, size_t(w.hidden / 16) * (w.inter / 64) * tile};
 }
 
+Binding FpExperts::route(const ExpertWidths&, uint32_t rows) const {
+  return {kernels::experts::fp4_route_select(), "experts_step_fp4_route", 128, 1, rows};
+}
+mqb::blocks::ExpertShape FpExperts::shape(const ExpertWidths& w) const {
+  return {.experts = w.experts, .per_row = w.chosen, .tile = kPromptExpertTile, .item = kernels::experts::kPromptFp4Rows};
+}
+mqb::blocks::ExpertSort FpExperts::sort(const ExpertWidths& w) const {
+  return {.binary = std::string(kernels::experts::kPromptSort), .lanes = w.experts, .block = kPromptExpertTile};
+}
+
 Binding FpExperts::bind(ExpertPart part, const ExpertStep& s) const {
   const ExpertWidths& w = s.widths;
   const uint32_t m = s.rows.rows;
+  if (part == ExpertPart::Route) return route(w, m);
   const std::string v = w.split ? kernels::experts::tp_fp4(m, fp_) : s.rows.several ? kernels::experts::fp4_rows(m, fp_) : kernels::experts::fp4(m, fp_);
   if (s.rows.order == ExpertRows::Order::Planned) switch (part) {
+      case ExpertPart::Route: break;
       case ExpertPart::Plan: return {v, "experts_step_fp4_union_plan", w.experts};
       case ExpertPart::Up: return {v, "experts_step_fp4_union_gate_up", 256, w.inter / 32, m * w.chosen};
       case ExpertPart::Down: return {v, "experts_step_fp4_union_down", 64, w.hidden / 64, m * w.chosen};

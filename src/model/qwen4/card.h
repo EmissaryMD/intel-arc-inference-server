@@ -78,8 +78,10 @@ class Card final : public FamilyCard {
   PageTable page_table() override;
 
   uint32_t set_step(const ListKey& key, std::span<const StepRun> runs) override;
+  mqb::experts::Host* host_side(const ListKey& key) override;
   StepRows step_rows(const ListKey& key, uint32_t run) override;
   void fed(const ListKey& key, std::span<const StepRun> runs) override;
+  void comes(std::span<const NextIds> next) override;
   void stepped(const ListKey& key, bool ended) override;
 
   void keep(std::span<const Kept> kept, std::vector<ListKey>& run) override;
@@ -154,6 +156,9 @@ class Card final : public FamilyCard {
   void claim(uint32_t request);
   SnapBase tensors(uint32_t request) const;
   const CardSeat::Landing& landing(uint32_t i) const { return landings_.at(i); }
+  // Where a list over `n` requests works and leaves its logits: one request's launches take its own buffers as arguments,
+  // those over several run on the stage of `rows` rows and find each request's through a table.
+  Qwen4ExpBuffers& buffers(uint32_t first, size_t n, uint32_t rows) { return n == 1 ? request(first).buffers : stage(rows); }
   // The rows of a step over several requests; the 16 are those a drafting layer over several runs on too.
   Qwen4ExpBuffers& stage(uint32_t rows) { return stage_of(rows).buffers; }
   Words& stage_control(uint32_t rows) { return stage_of(rows).control; }
@@ -185,7 +190,7 @@ class Card final : public FamilyCard {
   void bind_paths(uint32_t request);
   void set_shared(const ListKey& key, std::span<const StepRun> runs, Out& out);
   void set_head(Request& q, uint32_t pos, uint32_t rows);
-  void check(const ListKey& key, std::span<const StepRun> runs) const;
+  void check(std::span<const StepRun> runs) const;
   uint32_t* best_rows(const ListKey& key);
 
   l0::Context& ctx_;
@@ -209,7 +214,7 @@ class Card final : public FamilyCard {
   // host: the candidates of a Best list, u32 [rows][C] ids, then their logits, by its rows and where its step's logits
   // lie (a request's own buffers; kMostRequests: a row stage)
   std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<l0::Mem>> best_rows_;
-  mqb::blocks::KernelSet kernels_{ctx_, false};
+  mqb::blocks::KernelSet kernels_{ctx_, 1};
   std::unique_ptr<Units> units_;
   std::unique_ptr<Tapped> tapped_;
 };

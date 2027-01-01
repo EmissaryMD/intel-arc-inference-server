@@ -1,7 +1,7 @@
-// Every model's table of decode lists (model/model_family.h, ListRow) for what a start can ask of it: each number of cards
-// and requests, both K/V forms, chains and draft trees, each kind of drafter, with every kernel built and with none of the
+// Every model's table of decode lists (model/model_family.h, ListRow) for what a start can ask of it: one to four cards, each
+// number of requests, both K/V forms, chains and draft trees, each kind of drafter, with every kernel built and with none of the
 // optional ones.
-//   list_tables_test [--print]
+//   list_tables_test [--print | --whole]
 // Holds, for every table: the first list is the plain step; none is for more requests than the copy holds; a step of one
 // request finds a list, and of every number up to the copy's where a drafter or the kernels do not forbid it; and every list
 // has a form it is recorded in, and stands in every form of its head where the copy holds a shorter one (one_head.h). Where a drafter's drafts may branch, a step of any number of the copy's requests finds a list
@@ -9,10 +9,12 @@
 // --print: each different table once, a list a line, and for every copy the number of its table. Two builds that record the
 // same lists in the same forms print the same text: the steps stand in the table's order, by which a round takes the first of
 // two that cost the same, the others sorted; and what a list says beyond what a step can bring it is left out (told()).
+// --whole: the same, each table as it is, every list and word of it in its order.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <span>
 #include <string>
@@ -21,18 +23,21 @@
 #include "check.h"
 #include "model/model_family.h"
 #include "model/inkling2/lists.h"
+#include "model/inkling2/share.h"
 #include "model/muse15/lists.h"
 #include "model/one_head.h"
 #include "model/qwen38/desc.h"
 #include "model/qwen38/lists.h"
 #include "model/qwen4/lists.h"
 #include "model/qwen4/qwen4exp.h"
+#include "model/settings.h"
+#include "mqb/andermatt/lists.h"
 #include "mqb/blocks/row_lists.h"
 
 namespace {
 using namespace model;
 
-bool printing = false;
+bool printing = false, whole = false;
 std::map<std::string, size_t> tables;   // a table's text, its number
 size_t copies = 0;
 
@@ -99,10 +104,10 @@ void hold(const std::string& copy, uint32_t requests, bool deterministic, std::s
            return r.role == ListRole::Step && r.rows >= n && (n == 1 && r.most == 0 ? true : r.least <= n && n <= r.most);
          }), "a number of requests without a list");
   std::vector<std::string> steps, others;
-  const std::vector<ListRow> as = told(requests, rows);
+  const std::vector<ListRow> as = whole ? std::vector<ListRow>(rows.begin(), rows.end()) : told(requests, rows);
   for (size_t i = 0; i < rows.size(); ++i) {
     if (as[i].rows == 0 && as[i].role != ListRole::Settle) continue;
-    const bool step = (as[i].role == ListRole::Step || as[i].role == ListRole::Tree) && as[i].logits;
+    const bool step = whole || ((as[i].role == ListRole::Step || as[i].role == ListRole::Tree) && as[i].logits);
     (step ? steps : others).push_back("  " + line_of(as[i]) + form(i) + "\n");
   }
   std::ranges::sort(others);
@@ -141,21 +146,33 @@ std::string copy_name(const std::string& model, uint32_t cards, uint32_t request
 }
 constexpr uint32_t kACard = 8;   // requests
 
+// The ask of a start of so many cards and requests, whose build holds the kernels `built` says.
+using mqb::andermatt::Drafter;
+using mqb::andermatt::ListsAsk;
+ListsAsk ask_of(const Settings& settings, uint32_t cards, uint32_t requests, std::function<bool(const std::string&)> built) {
+  ListsAsk ask = mqb::andermatt::lists_ask({.requests = requests, .deterministic = false}, settings, cards);
+  ask.built = std::move(built);
+  return ask;
+}
+std::function<bool(const std::string&)> all_or_none(bool all) { return [all](const std::string&) { return all; }; }
+bool any_rows(uint32_t) { return true; }
+constexpr uint32_t most_requests(uint32_t cards) { return std::min(kACard * cards, 2 * kACard); }
+
 void of_qwen4() {
   using namespace model::qwen4;
   for (const Qwen4ExpDesc* d : {&qwen4_moe(), &qwen4exp()})
-    for (const uint32_t cards : {1u, 2u})
-      for (uint32_t n = 1; n <= kACard * cards; ++n)
+    for (const uint32_t cards : {1u, 2u, 3u, 4u})
+      for (uint32_t n = 1; n <= most_requests(cards); ++n)
         for (const uint32_t drafts : {0u, 3u, 7u, 15u})
           for (uint32_t bits = 0; bits < 64; ++bits) {
             const auto bit = [&](uint32_t i) { return (bits >> i & 1) != 0; };
             const bool own = bit(0), trees = bit(1), host = bit(2), deterministic = bit(3), built = bit(4), best = bit(5);
             if (drafts == 0 && (own || trees)) continue;
             if (own && trees) continue;   // the head drafts chains
-            ListsAsk ask{.cards = cards, .requests = n, .head = own, .draft_most = drafts, .trees = trees, .host_experts = host,
-                         .deterministic = deterministic, .built = [built](const std::string&) { return built; }};
-            if (best) ask.best = [](uint32_t) { return true; };
-            const Lists t = lists_of(*d, ask);
+            ListsAsk ask = ask_of(q4_settings(*d), cards, n, all_or_none(built));
+            ask.drafter = own ? Drafter::Head : drafts != 0 ? Drafter::Block : Drafter::None;
+            ask.draft_most = drafts, ask.trees = trees, ask.host_experts = host, ask.deterministic = deterministic;
+            const Lists t = best ? lists_of(*d, ask, any_rows) : lists_of(*d, ask);
             hold(copy_name(d->name, cards, n) + ", " + std::to_string(drafts) + " drafts" + also(own, "own head") + also(trees, "trees") +
                       also(host, "host experts") + also(deterministic, "deterministic") + also(!built, "nothing optional built") +
                       also(best, "best ids"),
@@ -166,7 +183,7 @@ void of_qwen4() {
                   });
             if (trees && built && drafts == 7 && !host && !deterministic)
               trees_are(copy_name(d->name, cards, n), n, t.rows, [&](uint32_t k) {
-                return k == 1 ? (cards == 2 && d == &qwen4_moe() ? 8u : 16u) : k <= 4 ? 16u : k <= 8 ? 32u : 64u;
+                return k == 1 ? (cards > 1 && d == &qwen4_moe() ? 8u : 16u) : k <= 4 ? 16u : k <= 8 ? 32u : 64u;
               });
           }
 }
@@ -174,30 +191,26 @@ void of_qwen4() {
 void of_qwen38() {
   using namespace model::q38;
   const ModelDesc one = model::qwen38(), half = tp_card_desc(one);
-  for (const uint32_t cards : {1u, 2u})
-    for (uint32_t n = 1; n <= kACard * cards; ++n)
+  for (const uint32_t cards : {1u, 2u, 3u, 4u})
+    for (uint32_t n = 1; n <= most_requests(cards); ++n)
       for (const uint32_t drafts : {0u, 3u, 7u, 15u, 63u})
         for (uint32_t bits = 0; bits < 256; ++bits) {
           const auto bit = [&](uint32_t i) { return (bits >> i & 1) != 0; };
           const bool own = bit(0), taps = bit(1), trees = bit(2), kv8 = bit(3), one_form = bit(4), coarse = bit(5), built = bit(6),
                      best = bit(7);
           if ((own && taps) || (drafts != 0) != (own || taps) || (trees && !taps) || (coarse && cards > 1) || (cards > 1 && !one_form)) continue;
-          ListsAsk ask;
-          ask.card = cards == 1 ? &one : &half;
-          ask.cards = cards, ask.requests = n, ask.pages = pages_of(n);
-          ask.kv = kv8 ? mqb::mnemosyne::KvCache::Int8 : mqb::mnemosyne::KvCache::Bf16;
-          ask.step_head = own, ask.taps = taps, ask.draft_most = drafts, ask.trees = trees, ask.one_form = one_form;
-          ask.coarse = coarse, ask.mover = built;
-          ask.built = [built](const std::string&) { return built; };
-          if (best) ask.best = [](uint32_t) { return true; };
-          const Lists t = lists_of(ask);
+          ListsAsk ask = ask_of(kQwen38, cards, n, all_or_none(built));
+          ask.drafter = own ? Drafter::Head : taps ? Drafter::Block : Drafter::None;
+          ask.draft_most = drafts, ask.trees = trees;
+          const auto kv = kv8 ? mqb::mnemosyne::KvCache::Int8 : mqb::mnemosyne::KvCache::Bf16;
+          const Lists t = lists_of(cards == 1 ? one : half, kv, coarse, ask, best ? any_rows : nullptr);
           hold(copy_name(one.name, cards, n) + ", " + std::to_string(drafts) + " drafts" + also(own, "own head") + also(taps, "block drafter") +
                     also(trees, "trees") + also(kv8, "int8 K/V") + also(one_form, "one form") + also(coarse, "coarse head") +
                     also(!built, "nothing optional built") + also(best, "best ids"),
-                n, false, t.rows, t.forms.size(), own || taps || n <= 8, [&](size_t i) {
-                  const ListForm& f = t.forms[i];
-                  return " | form " + std::to_string(int(f.form)) + (f.coarse ? " coarse" : "") +
-                         (i == 0 ? " | scratch " + std::to_string(t.scratch_rows) : "");
+                n, false, t.rows, t.made.size(), own || taps || n <= 8, [&](size_t i) {
+                  const ListRow& r = t.rows[i];
+                  return " | form " + std::to_string(t.made[i].form) + (!r.logits || r.both ? " coarse" : "") +
+                         (i == 0 ? " | scratch " + std::to_string(scratch_rows(t, cards)) : "");
                 });
           if (trees && built && drafts == 7)
             trees_are(copy_name(one.name, cards, n), n, t.rows, [&](uint32_t k) { return k == 1 ? 16u : 32u; });
@@ -206,19 +219,19 @@ void of_qwen38() {
 
 void of_inkling() {
   using namespace model::inkling2;
-  for (const uint32_t cards : {1u, 2u})
-    for (uint32_t n = 1; n <= kACard * cards; ++n)
+  for (const uint32_t cards : {1u, 2u, 3u, 4u})
+    for (uint32_t n = 1; n <= most_requests(cards); ++n)
       for (uint32_t bits = 0; bits < 4; ++bits) {
         const bool trees = bits & 1, deterministic = bits & 2;
-        CopyAsk ask;
-        ask.requests = n, ask.deterministic = deterministic, ask.draft_trees = trees;
-        const Lists t(ask, cards, trees);
-        const std::vector<ListRow>& rows = t.table.rows;
+        ListsAsk ask = ask_of(kInkling2, cards, n, all_or_none(true));
+        ask.deterministic = deterministic, ask.trees = trees;
+        const Lists t = lists_of(false, ask);
+        const std::vector<ListRow>& rows = t.rows;
         hold(copy_name("Inkling 2 Mini", cards, n) + also(trees, "trees") + also(deterministic, "deterministic"),
-              n, deterministic, rows, t.table.made.size(), true, [&](size_t i) {
+              n, deterministic, rows, t.made.size(), true, [&](size_t i) {
                 const bool step = rows[i].role == ListRole::Step || rows[i].role == ListRole::Tree;
-                return " | runs " + std::to_string(step ? std::min(t.runs(uint32_t(i)), rows[i].rows) : 0) + (rows[i].reads_far() ? " far" : "") +
-                       (rows[i].role == ListRole::Tree || i == t.keep_tree ? " tree" : "");
+                return " | runs " + std::to_string(step ? std::min(runs_of(rows[i]), rows[i].rows) : 0) + (rows[i].reads_far() ? " far" : "") +
+                       (rows[i].role == ListRole::Tree || i == t.find(Form::KeepTree) ? " tree" : "");
               });
         if (trees) trees_are(copy_name("Inkling 2 Mini", cards, n), n, rows, [](uint32_t) { return 16u; });
       }
@@ -228,16 +241,24 @@ void of_muse_and_mistral() {
   const auto none = [](size_t) { return std::string(); };
   for (uint32_t n = 1; n <= 2 * kACard; ++n) {
     for (uint32_t bits = 0; bits < 8; ++bits) {
-      const muse::Built built{.rows32 = (bits & 1) != 0, .tree8 = (bits & 2) != 0, .tree16 = (bits & 4) != 0};
-      const std::vector<ListRow> t = muse::lists(n, built);
-      hold("Muse Glimmer 1.5, " + std::to_string(n) + " requests" + also(!built.rows32, "no 32 rows") + also(built.tree8, "trees of 8") +
-                also(built.tree16, "trees of 16"),
+      const bool rows32 = bits & 1, tree8 = bits & 2, tree16 = bits & 4;
+      const muse::Dims share{.d = muse15(), .at = {0, 1}, .requests = n};
+      ListsAsk ask = ask_of(kMuse15, 1, n, [&](const std::string& b) {
+        if (b == kernels::linear::packed4_codes_variant(32)) return rows32;
+        return !b.ends_with(muse::kTreeForm) || (b.contains("_M8_") ? tree8 : tree16);
+      });
+      ask.trees = tree8 || tree16;
+      const std::vector<ListRow> t = muse::lists(share, ask);
+      hold("Muse Glimmer 1.5, " + std::to_string(n) + " requests" + also(!rows32, "no 32 rows") + also(tree8, "trees of 8") +
+                also(tree16, "trees of 16"),
             n, false, t, t.size(), true, none);
-      if (built.tree8 && built.tree16)
-        trees_are("Muse Glimmer 1.5", n, t, [&](uint32_t k) { return k == 1 || !built.rows32 ? 16u : 32u; });
+      if (tree8 && tree16)
+        trees_are("Muse Glimmer 1.5", n, t, [&](uint32_t k) { return k == 1 || !rows32 ? 16u : 32u; });
     }
     for (const bool trees : {false, true}) {
-      const std::vector<ListRow> t = mqb::blocks::row_lists(n, trees);
+      ListsAsk ask = ask_of(kMistral5, 1, n, all_or_none(true));
+      ask.trees = trees;
+      const std::vector<ListRow> t = mqb::blocks::row_lists(ask);
       hold("Mistral 5, " + std::to_string(n) + " requests" + also(trees, "trees"), n, false, t, t.size(), true, none);
       if (trees) trees_are("Mistral 5", n, t, [](uint32_t k) { return std::min(64u, 16 * k); });
     }
@@ -246,7 +267,8 @@ void of_muse_and_mistral() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  printing = argc == 2 && std::strcmp(argv[1], "--print") == 0;
+  whole = argc == 2 && std::strcmp(argv[1], "--whole") == 0;
+  printing = whole || (argc == 2 && std::strcmp(argv[1], "--print") == 0);
   CHECK(argc == 1 || printing);
   of_qwen4();
   of_qwen38();

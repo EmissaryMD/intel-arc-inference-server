@@ -29,6 +29,7 @@
 #include "l0/ze_null.h"
 #include "model/registry.h"
 #include "model/small_family/small_family.h"
+#include "mqb/experts/host.h"
 #include "mqb/fiber/ubers_meer_mailbox.h"
 #include "mqb/mnemosyne/mqb_copier.h"
 #include "mqb/speculation/chat_pieces.h"
@@ -116,11 +117,14 @@ class Copy {
       make(c, key, reach);
       ListKey k = key;
       k.variant = c.family->set_step(key, runs);
+      k.variant += mqb::experts::hands_off(c.family->host_side(key), uint32_t(keys.size()), c.family->lists()[key.list].rows,
+                                           c.family->lists()[key.list].variants);
       make(c, k, reach);
       keys.push_back(k);
     }
     for (uint32_t r = 0; r < cards(); ++r) CHECK(keys[r] == keys[0]);
     ride();
+    for (Card& c : cards_) c.family->fed(keys[0], runs);
     run(keys[0]);
     for (Card& c : cards_) c.family->stepped(key, true);
     const ListRow& row = card(0).lists()[key.list];
@@ -224,7 +228,7 @@ class Copy {
         const std::vector<model::ListWords> words = head.words(list);
         lists.push_back(std::make_unique<l0::CmdList>(l0::CmdList::regular(*c.ctx)));
         for (const model::ListWords& w : words) lists.back()->copy(w.card, w.host, w.bytes);
-        holds.push_back(mqb::speculation::record_step(head, list, *lists.back()));
+        holds.push_back(mqb::speculation::record_step(head, list, uint32_t(cards_.size()), *lists.back()));
         for (const model::ListWords& w : words) lists.back()->copy(w.host, w.card, w.bytes);
         lists.back()->close();
         c.queue->execute(*lists.back(), c.fence.get());

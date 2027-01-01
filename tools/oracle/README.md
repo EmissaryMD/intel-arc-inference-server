@@ -300,6 +300,9 @@ On `rgb_77x45` rounding stays small to the last stage. `largest` has the most im
 card's projector takes in two chunks, 2,048 and 977. torch's attention goes through the queries a few hundred at a time,
 so no table of patches by patches (9.4 GB for `largest`) is held.
 
+`--digits 7882,5908p` adds codes as `tools/bench/vision_check.py` draws them (`p`: on a page), and `--sum32` prints beside the bf16
+run's distance to fp32 that of one whose running sum alone is fp32.
+
 `nemochonk_vision_fork_probe.py` holds the reference to the makers' own encoder classes: `pixtral.py` of their vLLM
 fork at a fixed commit, fetched when the probe runs, with plain stand-ins for the parts of vLLM it uses. Both sides run
 in fp64.

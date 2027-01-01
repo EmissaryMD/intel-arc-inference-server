@@ -10,7 +10,7 @@
 
 #include "kernels/media/kernels.h"
 #include "mqb/media_tower/image/desc.h"
-#include "mqb/media_tower/units.h"
+#include "mqb/media_tower/image/units.h"
 
 namespace model::qwen_vision {
 
@@ -29,8 +29,6 @@ bool has_tower(const std::string& dir);
 void check_mrope(const std::string& dir);
 
 // The card memory for pictures of up to `patches` patches (t * h * w), and the tower that makes them.
-mqb::media_tower::Tower::Memory tower_memory(const TowerDesc& d, uint32_t patches);
-std::unique_ptr<mqb::media_tower::Tower> make_tower(l0::Context& card, const std::string& dir, const TowerDesc& d,
-                                         uint32_t patches);
+mqb::media_tower::image::TowerPlan tower_plan(const TowerDesc& d, uint32_t patches);
 
 }  // namespace model::qwen_vision

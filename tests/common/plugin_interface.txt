@@ -6,9 +6,11 @@ PromptUnits::room            the rows, requests and snapshot images its prompt s
 PromptUnits::crossings       how many places its rows cross at, and how many kinds of rows
 PromptUnits::buffer          where a buffer of a lane that crosses lies on the card
 PromptUnits::begin           told of a call before its first walk: the host's ids, positions and pictures are staged
+PromptUnits::int8_kinds      told which kinds of products the next calls multiply in int8, of those it has both ways
 PromptUnits::host_rows       which rows of a prompt the host brings while the cards read it; none for most models
 PromptUnits::units           what is true of each unit of a chunk: work, bytes that cross, state, scratch, its layer of experts
 PromptUnits::copies_ahead    into how many places this card copies experts ahead of a walk's chunks: what its table of addresses says
+PromptUnits::together        told which chunks' rows the next unit's launches take: of a unit that states it may take several
 PromptUnits::unit            the launches of one unit of a chunk
 PromptUnits::tails           whether chunks have commands that read rows later chunks' units write over; orders nothing between chunks
 PromptUnits::tail            the launches of a chunk that stand behind every chunk's units; orders nothing between chunks
@@ -25,7 +27,9 @@ FamilyCard::words            the words a list reads and writes
 FamilyCard::record           the launches of a list
 FamilyCard::page_table       where the table of the requests' pages lies
 FamilyCard::set_step         told the runs of a step: writes the words its list reads
+FamilyCard::host_side        the CPU's side of the experts for a list, where it computes some
 FamilyCard::step_rows        where a list's answers lie
+FamilyCard::comes            told ids of requests' next steps as soon as they are known
 FamilyCard::fed              told that a step is submitted: rows a running list waits for are read from the drive
 FamilyCard::stepped          told that a step has ended or failed
 FamilyCard::shape_logits     what it does to a row of logits behind the head
@@ -53,7 +57,7 @@ FamilyCard::memory           the card memory it holds
 
 ModelFamily::info            its name, sizes, passes and settings
 ModelFamily::takes           whether a checkpoint is this model's
-ModelFamily::crossings       the landings and events its step lists cross between cards through
+ModelFamily::crosses         the landings and events its step lists cross between cards through
 ModelFamily::plan            the card memory a card's share needs
 ModelFamily::beside          the taps a share will have, for a drafter's memory plan
 ModelFamily::at_width        what a start holds at a width of the prompt scratch
@@ -96,7 +100,6 @@ Taps::landing                the landing between the cards for so many rows
 Taps::event                  an event between two cards' lists
 Taps::step_head              its own drafting layer
 Taps::block_head             its own block drafter
-Taps::drafted                told the ids a request's next step verifies first
 Taps::max_len                the positions a request may reach
 Taps::first_len              the positions the K/V pool holds from the start
 Taps::requests               the requests the copy holds

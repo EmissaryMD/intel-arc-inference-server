@@ -8,6 +8,7 @@
 
 #include "model/muse15/tensors.h"
 #include "mqb/loader/load.h"
+#include "mqb/serve/rooms.h"
 #include "mqb/speculation/kinds/dflash/dflash.h"
 
 namespace model::muse {
@@ -27,27 +28,16 @@ std::vector<CardRows> Weights::rings(const Dims& s) const {
   return r;
 }
 
-std::vector<CardRows> Weights::paged(const Dims& s) const {
-  std::vector<CardRows> r;
-  for (uint32_t l = 0; l < s.d.layers; ++l) {
-    if (s.d.is_sliding(l)) continue;
-    r.push_back({layers[l].k->as<uint8_t>(), s.codes_row()});
-    r.push_back({layers[l].v->as<uint8_t>(), s.codes_row()});
-    r.push_back({layers[l].kv_so->as<uint8_t>(), s.scales_row()});
-  }
-  return r;
-}
-
 Card::Card(l0::Context& ctx, const Dims& dims, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint,
-           uint32_t pool_pages, const Built& built, const CardSeat& seat, size_t spare)
-    : s_(dims), dev_(ctx, dims), table_(muse::lists(dims.requests, built)), stepped_(dims.requests) {
+           uint32_t pool_pages, std::vector<ListRow> table, const CardSeat& seat, size_t spare)
+    : s_(dims), dev_(ctx, dims), table_(std::move(table)), stepped_(dims.requests) {
   if (!seat.landings.empty()) land_ = seat.landings[0];
   const Muse15Desc& d = s_.d;
 
   to_load_.emplace(table_of(w_, s_, std::move(checkpoint)));
   mqb::loader::allocate(*to_load_, ctx);
   size_ = sizes(s_, to_load_->bytes(mqb::loader::Place::Card), most_rows(table_), has_trees(table_), pool_pages);
-  held_ = size_.memory();
+  held_ = size_.all;
   for (uint32_t l = 0; l < d.layers; ++l) {
     if (!d.is_sliding(l)) continue;
     Layer& ly = w_.layers[l];
@@ -62,12 +52,10 @@ Card::Card(l0::Context& ctx, const Dims& dims, std::shared_ptr<const mqb::loader
   for (uint32_t i = 0; i < table_.size(); ++i) {
     if (table_[i].role != ListRole::Keep) continue;
     Keeper k{.list = i, .rows = table_[i].rows, .mover = mqb::blocks::PathMover::make(ctx)};
-    std::vector<void*> rings, codes, scales;
+    std::vector<void*> rings;
     for (const CardRows& t : w_.rings(s_)) rings.push_back(t.base);
-    for (const CardRows& t : w_.paged(s_)) (t.row_bytes == s_.codes_row() ? codes : scales).push_back(t.base);
     k.mover->ring(std::move(rings), s_.ring_row(), kRing, kRing);
-    k.mover->pool(std::move(codes), s_.codes_row());
-    k.mover->pool(std::move(scales), s_.scales_row());
+    k.mover->pool(pool_->by_layer(0));
     taps_.moved_by(*k.mover);
     k.mover->tables();
     keepers_.push_back(std::move(k));
@@ -79,31 +67,25 @@ Card::Card(l0::Context& ctx, const Dims& dims, std::shared_ptr<const mqb::loader
 
 Card::~Card() = default;
 
-// The pool's tensors. Where the prompt pass can use bf16 copies of weights (`l0`) and the pool may grow, the memory
+// The pool's tensors. Where the prompt pass reads its weights unpacked and the pool may grow, the memory
 // left over is cut into the pool's next segments: they hold copies until requests need the pages. Pages that are no
 // whole segments (mqb::mnemosyne::ElasticKv takes no others) stay as many as were asked for, and the copies have the memory
 // left over to themselves.
 void Card::make_pool(uint32_t pages, size_t spare) {
   const uint32_t most = s_.requests * s_.table_pages();
   const size_t page_bytes = muse::page_bytes(s_.d, s_.at.cards), seg_bytes = kPoolSeg * page_bytes;
-  const uint32_t segments = s_.int8_pass || most <= pages || pages % kPoolSeg != 0
-                                ? 0
-                                : uint32_t(std::min<size_t>((most - pages) / kPoolSeg, spare / seg_bytes));
-  pool_.emplace(dev_.ctx, pages, kPoolSeg, segments);
-  for (uint32_t l = 0; l < s_.d.layers; ++l) {
-    if (s_.d.is_sliding(l)) continue;
-    w_.layers[l].k = pool_->tensor(s_.codes_row());
-    w_.layers[l].v = pool_->tensor(s_.codes_row());
-    w_.layers[l].kv_so = pool_->tensor(s_.scales_row());
-  }
-  pool_->start(w_.paged(s_), dev_.now);
+  const bool copies = s_.forms.unpacks(ProductKind::Linears);
+  const uint32_t segments = copies ? mqb::serve::segments_of(pages, most, kPoolSeg, seg_bytes, spare) : 0;
+  pool_.emplace(dev_.ctx, pages, kPoolSeg, segments, muse::pool_layers(s_.d, s_.at.cards), dev_.now);
+  for (uint32_t l = 0; l < s_.d.layers; ++l)
+    if (!s_.d.is_sliding(l)) w_.layers[l].pool = mqb::blocks::cache_rows(pool_->layer(0, s_.d.global_before(l)));
   held_.kv = pool_->bytes() + size_.page_table;
   if (segments != 0) held_.weights += segments * pool_->elastic()->segment_bytes();
 
   pages_ = dev_.make(size_.page_table);
   mqb::blocks::zero(dev_.now, pages_);
   pages_host_ = dev_.host(size_.page_table);
-  if (!s_.int8_pass) place_copies(spare - segments * seg_bytes);
+  if (copies) place_copies(spare - segments * seg_bytes);
 }
 
 // Where each linear's bf16 copy goes: into `own` bytes of its own memory, the rest into the pool's segments.
@@ -117,14 +99,14 @@ void Card::place_copies(size_t own) {
     if (runs.size() != 1 || runs[0].first != lent + j * seg)
       throw std::logic_error("muse: the KV pool's segments are not one range");
   }
-  const std::vector<CopyPlace> places =
-      copy_places(s_.d, own, elastic ? elastic->segments() * seg : 0, s_.at.cards);
+  using mqb::serve::Place;
+  const std::vector<Place> places = mqb::serve::places(copies_of(s_.d, s_.at.cards), own, elastic ? elastic->segments() * seg : 0);
   size_t i = 0;
   for (Layer& ly : w_.layers)
     for (WeightCopy& w : ly.copies) {
-      const CopyPlace& c = places.at(i++);
-      if (c.in == CopyPlace::In::Own) w.own = dev_.make(c.bytes), held_.weights += c.bytes;
-      if (c.in != CopyPlace::In::Segments) continue;
+      const Place& c = places.at(i++);
+      if (c.in == Place::In::Own) w.own = dev_.make(c.bytes), held_.weights += c.bytes;
+      if (c.in != Place::In::Segments) continue;
       w.lent = lent + c.at;
       w.lent_last = uint32_t((c.at + c.bytes - 1) / seg);
     }
@@ -163,10 +145,8 @@ Sizes sizes(const Dims& s, size_t loaded, uint32_t rows, bool trees, uint32_t pa
   using mqb::blocks::Rows;
   const Muse15Desc& d = s.d;
   const size_t R = rows, H = d.hidden, C = kPrefillChunk, I = s.inter(), Q = s.q_n(), keys = std::max(kSlidingTgt, kFullTgt);
-  Sizes z{.loaded = loaded, .pool = pages * page_bytes(d, s.at.cards),
-          .page_table = size_t(s.requests) * s.table_pages() * sizeof(uint32_t),
-          .ring = size_t(s.requests) * kRing * s.ring_row(), .rings = 2 * d.sliding_before(d.layers),
-          .lanes = mqb::prefill::lanes_of(kMuse15, s.at.cards), .int8_pass = s.int8_pass};
+  Sizes z{.page_table = size_t(s.requests) * s.table_pages() * sizeof(uint32_t), .ring = size_t(s.requests) * kRing * s.ring_row(),
+          .lanes = mqb::prefill::lanes_of(kMuse15, s.at.cards)};
   z.step = {.h = R * H * 2,
             .x_data = Rows::data_bytes(kRowsForm, rows, s.inter()),   // as wide as the widest linear's, down's
             .x_scales = Rows::scales_bytes(kRowsForm),
@@ -187,7 +167,10 @@ Sizes sizes(const Dims& s, size_t loaded, uint32_t rows, bool trees, uint32_t pa
             .post_mn = R * (H / 256) * 4,
             .ctrl = 2 * sizeof(Control),
             .tree = trees ? kMostRows * sizeof(mqb::draft_tree::TreeRow) : 0};
-  const bool wire = tp_sums_int8(s.at.cards, s.int8_pass);
+  const bool wire = tp_sums_int8(s.at.cards, s.forms.int8_pass());
+  using mqb::blocks::Operand;
+  const auto packed = mqb::blocks::Matrix::Form::Packed4;
+  const Operand::Bytes codes = Operand::bytes(s.forms.rows_of(ProductKind::Linears, packed), C, I);
   z.lane = {.ctrl = s.requests * sizeof(Control),
             .ids = C * 4,
             .h = C * H * 2,
@@ -196,28 +179,29 @@ Sizes sizes(const Dims& s, size_t loaded, uint32_t rows, bool trees, uint32_t pa
             .q = C * Q * 2,
             .g = C * Q * 2,
             .attn = C * Q * 2,
-            .xq_i8 = s.int8_pass ? C * I : 0,
-            .xs = s.int8_pass ? C * 4 : 0,
-            .xsum = s.int8_pass ? C * (I / 256) * 4 : 0,
+            .xq_i8 = codes.values,
+            .xs = codes.scales,
+            .xsum = codes.sums,
             .peer = 2 * size_t(s.at.cards - 1) * C * H * 2,
             .wire = wire ? C * mqb::fiber::UbersMeerFiber::int8_row_bytes(d.hidden) : 0};
   z.prompt = {.wide_k = size_t(s.max_len) * s.kv_n() * 2,
               .wide_v = size_t(s.max_len) * s.kv_n() * 2,
               .silu = 65536 * 4,
               .sigmoid = 65536 * 2,
-              .unpacked = s.int8_pass ? 0 : max_linear_kn(d, s.at.cards) * 2,
+              .unpacked = s.forms.unpacks(ProductKind::Linears) ? max_linear_kn(d, s.at.cards) * 2 : 0,
               .last_rows = s.requests * H * 2};
-  z.taps = mqb::speculation::TappedSteps::bytes({.rows = tap_rows_of(s), .most = s.taps ? rows : 0}) +
-           mqb::speculation::TappedPrompts::bytes(Prompt::taps_of(s));
+  using Group = mqb::serve::Rooms::Group;
+  z.all = mqb::serve::Rooms(kMuse15, s.at.cards, s.requests, s.max_len, pages)
+              .weights(loaded)
+              .pool(pool_layers(d, s.at.cards))
+              .once(Group::State, 2 * d.sliding_before(d.layers) * z.ring)
+              .once(Group::Scratch, z.step)
+              .each_lane(Group::Scratch, z.lane)
+              .once(Group::Scratch, z.prompt)
+              .taps({.rows = tap_rows_of(s), .most = s.taps ? rows : 0}, Prompt::taps_of(s))
+              .memory();
+  z.all.int8 = s.forms.kinds;
   return z;
-}
-
-FamilyCard::Memory Sizes::memory() const {
-  using mqb::blocks::gpu_state::bytes;
-  FamilyCard::Memory m{.weights = loaded, .kv = pool + page_table, .state = rings * ring,
-                       .scratch = bytes(step) + lanes * bytes(lane) + bytes(prompt) + taps};
-  if (int8_pass) m.int8.push_back(Dims::kInt8Linears);
-  return m;
 }
 
 void Card::make_scratch() {
@@ -262,10 +246,7 @@ PageTable Card::page_table() { return {pages_->ptr(), pages_host_->as<uint32_t>(
 
 uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
   const ListRow& l = table_.at(key.list);
-  const Fill f = fill(l, runs, s_.kv_stride(), s_.requests, s_.max_len);
-  for (const StepRun& r : runs)
-    if (r.pos + r.ids.size() > uint64_t(r.pages.size()) * kKvPage)
-      throw std::out_of_range("muse: a step of request " + std::to_string(r.request) + " past its pages");
+  const Fill f = fill(l, runs, s_.kv_stride());
   std::memcpy(ctrl_host_->ptr(), f.ctrl.data(), f.halves * sizeof(Control));
   if (l.role == ListRole::Tree) std::memcpy(tree_host_->ptr(), f.tree.data(), l.rows * sizeof(mqb::draft_tree::TreeRow));
   ++steps_;
@@ -279,7 +260,6 @@ uint32_t Card::set_step(const ListKey& key, std::span<const StepRun> runs) {
 
 StepRows Card::step_rows(const ListKey& key, uint32_t) {
   const ListRow& l = table_.at(key.list);
-  const bool share = s_.at.cards > 1;
   if (l.role == ListRole::Best) {
     auto* const ids = best_host_->as<uint32_t>();
     return {.rows = l.rows, .width = kBest, .ids = ids, .values = ids + size_t(l.rows) * kBest, .real = s_.d.vocab,
@@ -291,7 +271,7 @@ StepRows Card::step_rows(const ListKey& key, uint32_t) {
     Control& c = ctrl_host_->as<Control>()[h];
     const bool wide = rows > 8;
     return StepRows{.rows = rows, .ids = wide ? c.wide_out : c.out_token,
-                    .values = !share ? nullptr : wide ? c.deep_out : c.out_value,
+                    .values = wide ? c.deep_out : c.out_value,
                     .logits = static_cast<uint8_t*>(b_.logits) + size_t(h) * kHalf * row, .logits_row = row,
                     .logits_first = s_.at.rank * s_.vocab()};
   };
@@ -341,7 +321,7 @@ void Card::state_pieces(uint32_t request, uint32_t pos, bool load, bool, std::ve
 size_t Card::state_bytes() const {
   return size_t(s_.d.sliding_before(s_.d.layers)) * kRingKeep * s_.d.sliding_kv_bytes();
 }
-std::vector<CardRows> Card::kv_tensors() const { return w_.paged(s_); }
+std::vector<CardRows> Card::kv_tensors() const { return {pool_->tensors().begin(), pool_->tensors().end()}; }
 // "MUSE15", and the form of the image: whole rows of the K/V heads whatever the number of cards.
 uint64_t Card::kv_key() const { return 0x4D555345'31350001ull; }
 

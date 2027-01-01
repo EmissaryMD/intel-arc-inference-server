@@ -125,6 +125,8 @@ class Card {
   // Host work only: the model's words for the keeps, the positions and pending ids. What it must run rides in front
   // of the card's next submission.
   void keep(std::span<const Keep> keeps);
+  // Ids of requests' next steps are known (model::FamilyCard::comes): told to the model where the copy reads ahead of them.
+  void comes(std::span<const model::FamilyCard::NextIds> next);
   // What waits in front of the next submission, for a call that has no list of its own (before a state is read):
   // the Keep lists that may ride, the drafters' lists, and `request`'s Settle list where its state is not settled.
   // Empty: nothing to run.

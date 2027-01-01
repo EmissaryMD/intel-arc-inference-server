@@ -5,7 +5,8 @@
 //
 // Cards that share a copy cut the visits' q, gate, k, v and relative projections by rows (the card's heads), o_proj by
 // inputs (those heads' outputs) and every expert by its width; the drafter's layers the same way. Everything else is
-// whole on every card, and the lists offset their pointers into the per-head tensors by the card's first head.
+// whole on every card, and the lists offset their pointers into the per-head tensors by the card's first head. Which cards
+// have a layer's experts the caller says (mqb/experts/facts.h, residence()).
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -36,7 +37,7 @@ inline constexpr size_t kFoldScales = size_t(Inkling2Desc::head_rows) * Inkling2
 inline constexpr size_t kFoldBias = kFoldScales + size_t(Inkling2Desc::head_rows) * 4;
 
 // Card `at`'s lines over `w`, which stays where it is until they are loaded.
-mqb::loader::Table table_of(Weights& w, const Inkling2Desc& d, bool drafter, mqb::loader::Share at,
+mqb::loader::Table table_of(Weights& w, const Inkling2Desc& d, bool drafter, const mqb::loader::Residence& experts, mqb::loader::Share at,
                             std::shared_ptr<const mqb::loader::Checkpoint> checkpoint);
 
 }  // namespace model::inkling2

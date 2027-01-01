@@ -58,6 +58,7 @@ class PromptCopy final : public mqb::prefill::Copy {
   void image_free(uint32_t card, void* base, size_t bytes) override;
   void storing(uint32_t request, bool image) override { c_.snapshot_in_place(request, !image); }
   void stored_wait(uint32_t request) override { c_.copier().state_wait(request); }
+  void crossed(const char* what) override { c_.crossed(what); }
   void lose(uint32_t request) override { c_.lose(request); }
   uint64_t timeout_ns() const override { return shape_.bound_ns; }
   [[noreturn]] void fail(const std::string& what) override { c_.fail(what); }

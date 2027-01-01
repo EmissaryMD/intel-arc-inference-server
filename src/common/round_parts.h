@@ -2,7 +2,7 @@
 // Where a round's wall time goes (B70_STEP_LOG): one clock that always runs on exactly one part, so the parts add up to
 // the round whatever happens in between.
 //
-// The round (mqb/berghain/round.cc) names its parts; the l0 waits say when the host waits for a card in one of them, and
+// The round (mqb/andermatt/round.cc) names its parts; the l0 waits say when the host waits for a card in one of them, and
 // the layers below count what they did. All of it goes through `round_parts`, a pointer of the calling thread: null (the
 // default) is one test and no clock read.
 #include <array>

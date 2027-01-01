@@ -15,6 +15,7 @@
 #include "mqb/experts/start.h"
 #include "mqb/experts/tier.h"
 #include "mqb/loader/checkpoint.h"
+#include "mqb/serve/left_over.h"
 
 namespace model::mistral5 {
 
@@ -25,12 +26,15 @@ struct Model {
   uint32_t cards = 1, pool_pages = 0;
   mqb::experts::HostMode host_experts = mqb::experts::HostMode::Auto;
   std::string weights_cache;
+  size_t host_free = 0;        // CopyAsk's
+  bool host_tables = false;    // ... another copy holds the embedding in host memory
   Dims of(uint32_t rank) const {
     Dims s = dims;
     s.at.rank = rank;
     return s;
   }
-  uint32_t step_rows() const { return model::most_rows(mqb::blocks::row_lists(dims.requests, dims.trees, dims.step_rows)); }
+  std::vector<ListRow> lists;   // its decode lists, the same on every card
+  uint32_t step_rows() const { return most_rows(lists); }
 };
 // `checkpoint` null: the sizes alone, of a copy whose weights are never read.
 Model model_of(std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const Mistral5Desc& d, const CopyAsk& ask, uint32_t cards);
@@ -40,13 +44,10 @@ FamilyCard::Memory least(const Model& m, uint32_t rank);
 // A loan of the pool's (mqb/experts/pool_loans.h): its pages, its bytes on each card.
 mqb::experts::Segment segment(const Model& m);
 
-// What the shares do with `bytes` a card.
-struct Settled {
-  std::vector<mqb::experts::Tier> tier;   // each card's resident experts
-  mqb::experts::Start::Growth pool;       // the K/V pool's growth into the experts' memory
-};
-Settled settle(const Model& m, std::span<const size_t> bytes, size_t host_free);
-// What a start holds with the prompt scratch of the model's ask (ModelFamily::at_width), `bytes` a card.
-AtWidth at_width(const Model& m, std::span<const size_t> bytes, size_t host_free);
+// What the shares do with `spare` bytes a card beside the least.
+using Settled = mqb::serve::LeftOver::Settled;
+Settled settle(const Model& m, std::span<const size_t> spare, size_t host_free);
+// What a start holds with the prompt scratch of the model's ask (ModelFamily::at_width), `spare` bytes a card beside the least.
+AtWidth at_width(const Model& m, std::span<const size_t> spare, size_t host_free);
 
 }  // namespace model::mistral5

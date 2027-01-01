@@ -15,9 +15,9 @@ namespace mqb::prefill {
 // shares the prefix restores it and recomputes at most 63 + kGridMargin positions, and its output is a cold run's.
 // The dense hybrid's prompt passes cut at the grid point where prefill::prefill_grid holds - `--prefill-backend l0` always,
 // `l0-int8` under `--deterministic` - and the adapters restore on it; elsewhere (`grid` false) they cut nowhere off
-// the blocks. Their attention folds a row's keys in fixed absolute spans whatever the chunk (prefill::flash_split_span,
+// the blocks. Their attention folds a row's keys in fixed absolute spans whatever the chunk (model::q38::kFoldSpan,
 // the span-fold builds), so a short chunk at the grid point rounds its rows as the same rows inside a longer chunk;
-// l0-int8's short chunks run their MLP in bf16 by default (prefill/step.h dense_mlp_backend), so there a cut would make
+// l0-int8's short chunks run their MLP in bf16 by default (the settings' prompt.int8_bf16_rows), so there a cut would make
 // a cached server's cold run part from an uncached one's.
 inline constexpr uint32_t kRestoreGrid = 64;
 // A chat prompt ends in its format's generation prompt, which the next turn's prompt does not repeat: it shares the

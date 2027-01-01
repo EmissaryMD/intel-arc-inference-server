@@ -122,7 +122,7 @@ int main() {
   const double enc = double(encoder.scratch);   // at the 600 s a clip holds
   for (bool w8a8 : {false, true})
     for (uint32_t rows : {1u, 4096u, model::d1::kRunRows}) {
-      const model::FamilyCard::Memory m = model::d1::Card::plan(d, w8a8, rows);
+      const model::FamilyCard::Memory m = model::d1::Card::plan(d, w8a8 ? mqb::prefill::Pass::L0Int8 : mqb::prefill::Pass::L0, rows);
       std::printf("   %s %5u rows: weights %.2f GB + scratch %.2f GB + encoder %.2f GB + its scratch %.3f GB\n",
                   w8a8 ? "W8A8" : "bf16", rows, double(m.weights) / 1e9, double(m.scratch) / 1e9, enc_weights / 1e9, enc / 1e9);
       CHECK(double(m.weights) + double(m.scratch) + enc_weights + enc < card);

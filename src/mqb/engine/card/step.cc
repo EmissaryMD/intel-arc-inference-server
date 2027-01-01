@@ -4,6 +4,7 @@
 #include <string>
 
 #include "mqb/engine/card/card.h"
+#include "mqb/experts/host.h"
 #include "mqb/speculation/speculation_engine.h"
 
 namespace mqb::engine::card {
@@ -60,6 +61,13 @@ Work Card::begin(const Step& step) {
       throw std::runtime_error("mqb card: request " + std::to_string(r.request) + " at " + std::to_string(q.pos) +
                                " has no room for " + std::to_string(share) + " rows in " +
                                std::to_string(ask_.max_len));
+    if (ask_.vocab != 0)
+      for (const uint32_t id : r.ids)
+        if (id >= ask_.vocab)
+          throw std::invalid_argument("mqb card: id " + std::to_string(id) + " of request " + std::to_string(r.request) +
+                                      " is outside the vocabulary of " + std::to_string(ask_.vocab));
+    if (q.pos == 0 && row.from != 0)
+      throw std::logic_error("mqb card: a request's first position has a list of its own");
     if (q.pos < row.far && (q.pos + share > row.far || (i != 0 && runs.back().pos >= row.far)))
       throw std::logic_error("mqb card: the run of request " + std::to_string(r.request) + " crosses position " +
                              std::to_string(row.far) + ", or stands behind one past it");
@@ -76,6 +84,7 @@ Work Card::begin(const Step& step) {
     for (model::StepRun& r : runs) r.pages = pool_->pages_of(r.request);
   }
   key.variant = share_.set_step(key, runs);
+  key.variant += mqb::experts::hands_off(share_.host_side(key), seat_.rank, row.rows, row.variants);
   Recorded& list = take(key, reach);
   tables_to_card();
 
@@ -219,6 +228,8 @@ void Card::end(bool ended) {
   if (!began_.on) return;
   began_.on = false;
   share_.stepped(began_.key, ended);
+  if (!ended && seat_.rank == 0)
+    if (mqb::experts::Host* const host = share_.host_side(began_.key)) host->reset();
   if (!ended) return;   // the conductor names the requests that lost their state (forget)
   if (!held_paths_.empty()) share_.no_path(began_.key, began_.runs);   // until keep() says which rows move
   ++steps_;

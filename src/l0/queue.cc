@@ -43,4 +43,12 @@ void Queue::synchronize() {
   made_->waited(n);
   if (common::round_parts) common::round_parts->waited();
 }
+bool Queue::wait_for(uint64_t timeout_ns) {
+  const uint64_t n = made_->made;
+  const ze_result_t r = wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeCommandQueueSynchronize(q_, t); });
+  if (r == ZE_RESULT_NOT_READY) return false;
+  check(r, "zeCommandQueueSynchronize");
+  made_->waited(n);
+  return true;
+}
 }  // namespace l0

@@ -54,7 +54,6 @@ class Card final : public FamilyCard {
   mqb::loader::Table& to_load() { return *to_load_; }
   // Its weights lie where they stay. `embed`: the embedding in host memory, card 0's.
   void loaded(const void* embed);
-  const mqb::experts::Part& experts() const { return part_; }
   // The CPU's side of the experts is there (Common::host): the lists it takes a part in have a second form.
   void with_host();
 
@@ -63,8 +62,8 @@ class Card final : public FamilyCard {
   uint32_t record(const ListKey& key, uint32_t reach, l0::CmdList& into) override;
   PageTable page_table() override;
   uint32_t set_step(const ListKey& key, std::span<const StepRun> runs) override;
+  mqb::experts::Host* host_side(const ListKey& key) override;
   StepRows step_rows(const ListKey& key, uint32_t run) override;
-  void stepped(const ListKey& key, bool ended) override;
   void keep(std::span<const Kept> kept, std::vector<ListKey>& run) override;
 
   void state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot, std::vector<mqb::mnemosyne::CopyPiece>& out) override;
@@ -119,9 +118,7 @@ class Card final : public FamilyCard {
   std::optional<Staged> behind_;
   std::unique_ptr<mqb::blocks::TopLogits> top_;   // a row's best ids on this card's columns, for a sampler
   l0::Mem top_host_;
-  std::unique_ptr<l0::Mem> expert_table_;
-  mqb::experts::Part part_;
-  std::unique_ptr<mqb::experts::Experts> experts_;
+  std::unique_ptr<mqb::experts::Experts> experts_;   // those in host memory (Share::experts)
   std::unique_ptr<mqb::blocks::PathMover> paths_;   // of the tapped rows, with draft trees
   uint64_t steps_ = 0, kept_of_ = 0;   // the steps so far; the one the keep's words are of
   std::vector<Stepped> stepped_;

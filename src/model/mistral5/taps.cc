@@ -41,7 +41,6 @@ std::shared_ptr<void> DraftHead::head(const mqb::speculation::StepList& list, l0
 }
 DraftHead::Handed DraftHead::handed(const mqb::speculation::StepList& list) const {
   const Share& c = card_.share();
-  if (c.s.at.cards == 1) return {};
   const CardSeat::Landing& l = c.landings.at(Crossings::kDraft);
   return {.rows = at(c.step.mixer_in), .bytes = size_t(list.rows) * c.s.d.hidden * kBf16, .out = l.out, .in = l.in.back(),
           .event = card_.event(0)};
@@ -64,7 +63,7 @@ void DraftHead::set(const mqb::speculation::StepList& list, std::span<const Row>
 
 mqb::engine::Candidates DraftHead::found(const mqb::speculation::StepList& list) {
   auto* const ids = best_.host.as<uint32_t>();
-  return {.rows = list.rows, .ids = ids, .values = card_.share().s.at.cards > 1 ? ids + list.rows : nullptr};
+  return {.rows = list.rows, .ids = ids, .values = ids + list.rows};
 }
 
 const float* DraftHead::stat(const mqb::speculation::StepList& list) const { return best_.host.as<float>() + 2 * size_t(list.rows); }

@@ -6,6 +6,8 @@
 //     (UbersMeerFiber::mailbox_bytes): one allocation a card
 //   - the failure words: a list reports them to host memory, failed() reads the first failure, zero() clears them and
 //     fills the card's memory (the stand-in keeps what a small copy or fill leaves in card memory)
+//   - words that lie in a box whose words are their own flags are counted, in every landing, and those of a box whose
+//     rows stay are not; zero() leaves none. The failure words are read without a report in the lists
 //   - one card: no memory, no landing, nothing crosses, nothing is reported
 //   - the rounds of a wait are the kernels' table, or a test's limit
 #include <algorithm>
@@ -34,7 +36,7 @@ void test(std::span<l0::Context* const> ctxs) {
   const uint32_t n = uint32_t(ctxs.size());
   const std::array<UbersMeerFiber::Box, 2> boxes{
       UbersMeerFiber::Box{"resid", 8, 10000, 640, 4096},   // a landing of three pages, counters, an own part
-      UbersMeerFiber::Box{"word", 8, 256, 0, 0},           // a landing alone
+      UbersMeerFiber::Box{"word", 8, 256, 0, 0, true},           // a landing alone
   };
   ze_null::clear();
   Mailbox mail(ctxs, boxes);
@@ -120,6 +122,21 @@ void test(std::span<l0::Context* const> ctxs) {
   for (uint32_t r = 0; r < n; ++r) CHECK(has(ze_null::stream(r), "fill c" + std::to_string(r) + ".dev"));
   mail.report(list, n - 1);
   for (uint32_t r = 0; r < n; ++r) CHECK(!mail.failed(r));
+  // ... or are read without a list's report
+  list.copy(mail.at(n - 1, 0).state, words.data(), sizeof words);
+  mail.read_failures();
+  CHECK(mail.failed(n - 1) && !mail.failed(0));
+  mail.zero();
+
+  // words left in a box: the last of a landing's, and one that lies in the box whose rows stay
+  CHECK(mail.words() && mail.left() == 0);
+  const uint32_t word = 7;
+  list.copy(static_cast<uint8_t*>(mail.at(n - 1, 1).in.back()) + 252, &word, 4);
+  list.copy(mail.at(0, 1).in[0], &word, 4);
+  list.copy(mail.at(0, 0).in[0], &word, 4);
+  CHECK_EQ(mail.left(), uint64_t(2));
+  mail.zero();
+  CHECK_EQ(mail.left(), uint64_t(0));
 
   CHECK_EQ(mail.at(0, 0).rounds(mqb::fiber::tp::Wait::Word), mqb::fiber::tp::spin_rounds(mqb::fiber::tp::Wait::Word));
   mail.set_rounds(77);

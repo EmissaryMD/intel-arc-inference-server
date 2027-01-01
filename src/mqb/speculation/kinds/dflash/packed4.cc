@@ -370,7 +370,7 @@ class Packed4Form final : public Form {
       p.ranking = packed4_ranking(std::move(head));
       p.gives_rows = s.walks();
       p.projects_first = true;
-      p.of_several = s.cards > 1;
+      p.cards = s.cards;
       p.bytes = memory.bytes;
       out.push_back(make_block(*ctx[r], *cards[r], std::move(p)));
     }

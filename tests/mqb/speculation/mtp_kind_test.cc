@@ -172,8 +172,8 @@ struct World {
     CHECK(family != nullptr);
     const model::CopyAsk ask{.max_len = 80, .requests = kRequests, .pool_pages = 40, .kv = model::KvForm::Bf16};
     mqb::engine::Copy::Prompt prompt;
-    prompt.cut.rows = {{0, small::kPromptRows}};
-    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3, prompt.cut.even = 8;
+    prompt.cut.rows = {{0, small::kPromptRows, 8}};
+    prompt.cut.lanes = 2, prompt.cut.multiple = 8, prompt.cut.runs = 3;
     prompt.cut.block = small::kBlock, prompt.cut.grid = 8, prompt.cut.stride = small::kBlock;
     prompt.split = [n = uint32_t(cards.size())](uint32_t rows, uint32_t) {
       return mqb::fiber::UbersMeerFiber::whole(n, rows);
@@ -199,16 +199,16 @@ struct World {
     const std::vector<uint32_t> ahead = model.write(c.text, rows);
     std::vector<uint32_t> ids(ahead.begin() + c.pos(), ahead.begin() + c.pos() + rows);
     if (right + 1 < rows) ids[right + 1] = (ids[right + 1] + 1) % small::kVocab;
-    const std::vector<mqb::berghain::ListFacts>& lists = copy->batch().facts().lists;
-    const auto l = std::ranges::find_if(lists, [&](const mqb::berghain::ListFacts& x) {
+    const std::vector<mqb::andermatt::ListFacts>& lists = copy->batch().facts().lists;
+    const auto l = std::ranges::find_if(lists, [&](const mqb::andermatt::ListFacts& x) {
       return x.rows == rows && !x.trees && x.least <= 1 && c.pos() >= x.from && c.pos() < x.until;
     });
     CHECK(l != lists.end());
-    const mqb::berghain::Run run{c.request, ids, {}};
+    const mqb::andermatt::Run run{c.request, ids, {}};
     const std::span<const uint32_t> best = copy->batch().verify(uint32_t(l - lists.begin()), {&run, 1}, {});
     const uint32_t kept = std::min(right + 1, rows);
     CHECK_EQ(best[kept - 1], ahead[c.pos() + kept]);
-    const mqb::berghain::Keep keep{c.request, kept - 1, best[kept - 1], {}};
+    const mqb::andermatt::Keep keep{c.request, kept - 1, best[kept - 1], {}};
     copy->batch().commit({&keep, 1});
     c.text.insert(c.text.end(), ids.begin() + 1, ids.begin() + kept);
     c.text.push_back(best[kept - 1]);
@@ -251,26 +251,29 @@ struct World {
     CHECK_EQ(all.size(), size_t(small::kVocab));
     return all;
   }
-  // The first draft of four requests against their rows: the id and its share of the softmax.
+  // The first draft of four requests against their rows: the id and its share of the softmax. Of several seeds' draws at a
+  // temperature some are not the best id.
   void rows(std::span<const Chat* const> chats, float T) {
-    std::vector<Ask> v;
-    for (const Chat* c : chats) v.push_back(ask(*c, 1, T, 0xABCDEF0123ull + c->request));
-    spec().draft(source, v);
     bool drew = false;
-    for (uint32_t i = 0; i < chats.size(); ++i) {
-      const uint32_t row = kind.binds ? chats[i]->request : i;   // a bound list has them in rising order
-      std::vector<float> l = logits(4, row);
-      const uint32_t best = uint32_t(std::ranges::max_element(l) - l.begin());
-      for (uint32_t id = 0; id < l.size() && T > 0; ++id)
-        l[id] = l[id] / T - std::log(-std::log1p(-common::murmur3_uniform(v[i].seed, v[i].pos + (1u << 30), id)));
-      const uint32_t want = uint32_t(std::ranges::max_element(l) - l.begin());
-      double sum = 0;
-      for (float x : l) sum += std::exp(double(x) - l[want]);
-      const mqb::draft_tree::DraftTree o = spec().offer(source, chats[i]->request, 0);
-      CHECK_EQ(o.ids.size(), size_t(1));
-      CHECK_EQ(o.ids[0], want);
-      CHECK_NEAR(kind.made->stepped(chats[i]->request).p, 1 / sum, 1e-4);
-      drew = drew || want != best;
+    for (uint32_t turn = 0; turn < (T > 0 ? 4u : 1u); ++turn) {
+      std::vector<Ask> v;
+      for (const Chat* c : chats) v.push_back(ask(*c, 1, T, 0xABCDEF0123ull + 100 * turn + c->request));
+      spec().draft(source, v);
+      for (uint32_t i = 0; i < chats.size(); ++i) {
+        const uint32_t row = kind.binds ? chats[i]->request : i;   // a bound list has them in rising order
+        std::vector<float> l = logits(4, row);
+        const uint32_t best = uint32_t(std::ranges::max_element(l) - l.begin());
+        for (uint32_t id = 0; id < l.size() && T > 0; ++id)
+          l[id] = l[id] / T - std::log(-std::log1p(-common::murmur3_uniform(v[i].seed, v[i].pos + (1u << 30), id)));
+        const uint32_t want = uint32_t(std::ranges::max_element(l) - l.begin());
+        double sum = 0;
+        for (float x : l) sum += std::exp(double(x) - l[want]);
+        const mqb::draft_tree::DraftTree o = spec().offer(source, chats[i]->request, 0);
+        CHECK_EQ(o.ids.size(), size_t(1));
+        CHECK_EQ(o.ids[0], want);
+        CHECK_NEAR(kind.made->stepped(chats[i]->request).p, 1 / sum, 1e-4);
+        drew = drew || want != best;
+      }
     }
     CHECK_EQ(drew, T > 0);
   }

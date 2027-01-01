@@ -164,7 +164,7 @@ std::unique_ptr<Ranking> int8_ranking(Int8Head head) { return std::make_unique<I
 std::unique_ptr<Ranking> packed4_ranking(Packed4Head head) { return std::make_unique<Packed4Ranking>(std::move(head)); }
 model::LandingAsk ids_landing(uint32_t draft_rows) {
   const uint32_t rows = blocks::round_up(draft_rows, kBoxRows);
-  return {.rows = rows, .turns = 2, .row_bytes = kBoxRow, .counter_bytes = size_t(rows) * 4};
+  return {.rows = rows, .turns = 2, .row_bytes = kBoxRow, .counter_bytes = size_t(rows) * 4, .words = true};
 }
 uint32_t packed4_top_chunks(uint32_t vocab) { return (vocab + kChunk - 1) / kChunk; }
 

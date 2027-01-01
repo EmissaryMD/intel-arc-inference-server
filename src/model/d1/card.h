@@ -13,7 +13,7 @@
 // A file's rows (d1-Omni-2B's audio, Placed::files) are written over the embedding right after the gather; every later
 // launch reads them as it reads any row, under both passes.
 //
-// The int8 pass: every layer linear int8 x int8 from our AutoRound export of the model (int8_export.h:
+// The int8 pass (mqb/blocks/prompt_product.h says which rows a product reads): every layer linear int8 x int8 from our AutoRound export of the model (int8_export.h:
 // urakozz/d1-Omni-2B-W8A8-AutoRound or urakozz/d1-2B-W8A8-AutoRound, d1-w8a8.safetensors: the int8 of W R_K per
 // output channel, VNNI-4, one slab over all its padded columns), the linear's bf16 input rotated by R_K and quantised
 // a row (linear_prompt_int8_quant), y = acc x row scale x column scale (linear_prompt_int8); the norm before in_proj, q||k||v||gate and
@@ -33,6 +33,7 @@
 #include "model/d1/weights.h"
 #include "model/reader_card.h"
 #include "mqb/blocks/buffers.h"
+#include "mqb/blocks/prompt_product.h"
 #include "mqb/media_tower/media.h"
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/kernels.h"
@@ -51,28 +52,27 @@ struct RowsOf {
   T ids{}, resid{}, x{}, part{}, y{}, h{}, aq{}, k{}, v{}, gate{}, span{};
   T seg{};                    // the row table of several runs
   T sumsq{};
-  T xq{}, xs{}, sk{};         // the int8 pass: a linear's rotated rows, their scales, the split-K slices
+  T xq{}, xs{}, sk{};         // where linears read int8 rows: the rotated rows, their scales, the sums over slices of the inputs
   T head_idx{};               // a batch's head rows, then the ids it asks, each once
   T head_x{}, head_w{};       // the hidden rows of the first, the embedding rows of the others
   T logits{};
 };
-RowsOf<size_t> rows_of(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows);
+RowsOf<size_t> rows_of(const model::Lfm3Desc& d, const mqb::blocks::PromptForms& forms, uint32_t rows);
 
 class Card final : public ReaderCard, private mqb::prefill::PromptUnits {
  public:
   // `rows`: a run's and a chunk's most; the scratch is made for them.
-  Card(l0::Context& ctx, const std::string& snapshot, bool int8_pass, uint32_t rows);
+  Card(l0::Context& ctx, const std::string& snapshot, mqb::prefill::Pass pass, uint32_t rows);
   ~Card() override;
   // What it takes, before anything is loaded: memory()'s sums, byte for byte.
-  static Memory plan(const model::Lfm3Desc& d, bool int8_pass, uint32_t rows);
-  static constexpr std::string_view kInt8Linears = "linears";   // FamilyInfo::int8_products
+  static Memory plan(const model::Lfm3Desc& d, mqb::prefill::Pass pass, uint32_t rows);
 
   mqb::prefill::PromptUnits& prompt_units(const PromptLists& prompt) override;
   Memory memory() const override;
 
  private:
-  struct Lin;
   struct Layer;
+  using Product = mqb::blocks::PromptProduct;
   struct Head;
   mqb::prefill::Room room(mqb::prefill::Pass pass) const override;
   void begin(const mqb::prefill::Plan& plan, std::span<const mqb::prefill::Run> runs) override;
@@ -82,14 +82,16 @@ class Card final : public ReaderCard, private mqb::prefill::PromptUnits {
   void dropped() override;
   void head(uint32_t request) override;
 
-  void linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool gated, bool b16 = false);
-  const void* signs(uint32_t Kq) const;
+  // The product with `w` over a chunk of C rows, which a step in front leaves in `x` where they are bf16.
+  Product product(const mqb::blocks::Matrix& w, uint32_t C, const l0::Mem& x) const;
+  // Its rows into `out`; `gated`: gate || up, behind its SiLU.
+  void linear(Product p, uint32_t C, l0::Mem& out, bool gated = false);
   template <class T>
   T* stage(size_t n);   // host memory until the call has ended
 
   l0::Context& ctx_;
   model::Lfm3Desc d_;
-  const bool w8a8_;
+  const mqb::blocks::PromptForms forms_;
   const uint32_t rows_;
   std::optional<mqb::prefill::Context> cx_;   // over the card's prompt list
   mqb::prefill::KernelCache kc_;

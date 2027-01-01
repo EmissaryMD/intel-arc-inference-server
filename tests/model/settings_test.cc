@@ -44,6 +44,18 @@ consteval bool plain_shares(double share) {
   return true;
 }
 static_assert(plain_shares(0.65));
+// the share of the best speed no prompt call beside answers falls below: a value for every number of cards
+consteval bool prompt_shares() {
+  for (const Settings* s : model::kAllSettings)
+    for (const uint32_t split : model::kSplits) {
+      const model::PromptShare* const p = s->choices.prompt_share.find(split);
+      if ((s->splits.find(split) != nullptr) != (p != nullptr)) return false;
+      const bool longer = s == &model::kMuse15 || s == &model::kQwen4 || s == &model::kMistral5;
+      if (p && p->share != (longer ? 0.8 : 0.6)) return false;
+    }
+  return true;
+}
+static_assert(prompt_shares());
 constexpr bool share_read(std::string_view text) { return common::jsonc::read<model::PlainShare>("share", text).ok; }
 static_assert(share_read(R"({"share": 0, "source": {"basis": "estimate"}})") &&
               share_read(R"({"share": 1, "source": {"basis": "estimate"}})") &&
@@ -128,12 +140,12 @@ consteval bool qwen4_family(const Settings& s) {
   const model::Selection& sel = s.prompt.selection->at(2);
   const model::ShortCalls& calls = s.prompt.short_calls->at(2);
   return !s.prompt.selection->find(1) && sel.min_rows == 64 && sel.from == 32768 && !s.prompt.short_calls->find(1) &&
-         calls.rows == 1024 && calls.from == 16384 && s.experts->copy_from_rows == 1280 && s.experts->copy_piece_mb == 24 &&
+         s.prompt.choice_slices->at(1).rows == 64 && s.prompt.choice_slices->at(2).rows == 64 && calls.rows == 1024 && calls.from == 16384 && s.experts->copy_from_rows == 1280 && s.experts->copy_piece_mb == 24 &&
          s.experts->copy_from_chunks == 2 && s.experts->pieces_from_rows == 8192 &&
          s.ngram->reader_threads == 128 && s.ngram->cache_rows == 1048576 && s.ngram->ahead_drafter_cards == 1;
 }
 consteval bool none_of_them(const Settings& s) {
-  return !s.prompt.selection && !s.prompt.short_calls && !s.experts && !s.ngram;
+  return !s.prompt.selection && !s.prompt.choice_slices && !s.prompt.short_calls && !s.experts && !s.ngram;
 }
 static_assert(qwen4_family(model::kQwen4) && qwen4_family(model::kFlashNext));
 static_assert(none_of_them(model::kQwen38) && none_of_them(model::kMuse15) && none_of_them(model::kInkling2) &&
@@ -142,6 +154,35 @@ static_assert(none_of_them(model::kQwen38) && none_of_them(model::kMuse15) && no
 static_assert(model::kQwen38.prompt.int8_bf16_rows->at(1).rows == 320 && !model::kQwen4.prompt.int8_bf16_rows &&
               !model::kFlashNext.prompt.int8_bf16_rows && !model::kMuse15.prompt.int8_bf16_rows &&
               !model::kInkling2.prompt.int8_bf16_rows && !model::kD1.prompt.int8_bf16_rows);
+// The kinds the int8 pass multiplies in int8 on one card and on two; the bf16 pass none.
+using model::ProductKind;
+using Kinds = model::Forms<ProductKind>;
+consteval bool int8_kinds(const Settings& s, Kinds one, Kinds two) {
+  return s.prompt.int8_kinds(true, 1) == one && s.prompt.int8_kinds(true, 2) == two && s.prompt.int8_kinds(false, 1) == Kinds() &&
+         s.prompt.int8_kinds(false, 2) == Kinds();
+}
+constexpr Kinds kLinears(ProductKind::Linears), kScored(ProductKind::Linears, ProductKind::Scores), kThree(ProductKind::Mixers, ProductKind::Residuals, ProductKind::Experts);
+static_assert(int8_kinds(model::kQwen38, kScored, kScored) && int8_kinds(model::kMuse15, kLinears, kLinears) &&
+              int8_kinds(model::kD1, kLinears, {}) && int8_kinds(model::kQwen4, kThree, kThree) && int8_kinds(model::kFlashNext, kThree, kThree) &&
+              int8_kinds(model::kInkling2, Kinds(ProductKind::Attention, ProductKind::Scores),
+                         Kinds(ProductKind::Attention, ProductKind::Experts, ProductKind::Scores)) &&
+              int8_kinds(model::kMistral5, {}, {}));
+// Scores are taken in int8 over int8 K/V rows alone.
+consteval bool scores_need_the_cache(Settings s) {
+  const bool whole = s.prompt.refusal().empty();
+  s.prompt.int8->cache.reset();
+  return whole && s.prompt.refusal().contains("scores");
+}
+static_assert(scores_need_the_cache(model::kQwen38) && scores_need_the_cache(model::kInkling2));
+// A measured kind says how far it lies from fp32 and what it takes, in int8 and in bf16; what decides is no kind.
+constexpr bool kind_read(std::string_view text) { return common::jsonc::read<model::Int8Kind>("kind", text).ok; }
+static_assert(kind_read(R"({"kind": "mixers", "int8": true, "source": {"basis": "estimate"}})") &&
+              kind_read(R"({"kind": "mixers", "int8": false, "ulp": {"int8": {"worst": 9.5, "median": 0.4}, "bf16": {"worst": 7, "median": 0.3}},
+                            "ms": {"ids": 4096, "int8": 35, "bf16": 61.5},
+                            "source": {"basis": "measured", "driver": "d", "card": "B70", "date": "2027-01-01"}})") &&
+              !kind_read(R"({"kind": "mixers", "int8": true, "ms": {"ids": 4096, "int8": 35, "bf16": 61.5},
+                             "source": {"basis": "measured", "driver": "d", "card": "B70", "date": "2027-01-01"}})") &&
+              !kind_read(R"({"kind": "router", "int8": true, "source": {"basis": "estimate"}})"));
 // How the feed-forward's first product ends, in the activation or in its sums: Muse's bf16 pass on one card and Mistral 5 Nano's on
 // two end in it where the build can, Inkling 2 Mini has a launch behind it, the others one product.
 constexpr bool ends(const Settings& s, bool l0, bool l0_int8) {
@@ -155,6 +196,14 @@ static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) {
   return s == &model::kMistral5 ? s->prompt.sum_in_product->at(2).on(false) && s->prompt.laid_rows->at(2).rows == 1024
                                 : !s->prompt.sum_in_product && !s->prompt.laid_rows;
 }));
+// Muse Glimmer 1.5 and Qwen3.8-27B read a short chunk's keys in spans and a long one's walk in launches of their own, Muse and Inkling 2
+// Mini start other numbers of work-groups for a step of few rows.
+static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) {
+  const bool chunks = s == &model::kMuse15 || s == &model::kQwen38, steps = s == &model::kMuse15 || s == &model::kInkling2;
+  return s->prompt.key_spans.has_value() == chunks && s->prompt.read_launches.has_value() == chunks && s->read_groups.has_value() == steps;
+}));
+static_assert(model::kMuse15.read_groups->at(1).at(1) == 4 && model::kMuse15.read_groups->at(2).at(2) == 8 && model::kMuse15.read_groups->at(2).at(4) == 1 &&
+              model::kInkling2.read_groups->at(1).at(3) == 1 && model::kInkling2.read_groups->at(1).at(4) == 2 && model::kInkling2.read_groups->at(2).at(2) == 2);
 static_assert(std::ranges::all_of(model::kAllSettings, [](const Settings* s) { return s->requests_a_card == 8; }));
 
 // a pairs_from stands under "2" alone, and a model names a split
@@ -210,6 +259,8 @@ void sources(const T& t, const std::string& path, const F& f) {
     f(path, t);
   } else if constexpr (common::jsonc::is_optional<T>) {
     if (t) sources(*t, path, f);
+  } else if constexpr (common::jsonc::is_list<T>) {
+    for (size_t i = 0; i < t.size(); ++i) sources(t[i], path + "[" + std::to_string(i) + "]", f);
   } else if constexpr (common::jsonc::Keyed<T>) {
     for (size_t i = 0; i < T::kKeys.size(); ++i)
       if (t.v[i]) sources(*t.v[i], path + "." + std::to_string(T::kKeys[i]), f);
@@ -273,11 +324,15 @@ int main(int argc, char** argv) {
   // their prompt calls' (ten);
   // and d1 on its one card and Mistral 5 Nano on its two: compression, exchange, cut, the choice of the drafts and prices; and the prompt pass's
   // numbers: six for each model of the Qwen4 family, two for Muse Glimmer 1.5, six for Qwen3.8-27B; and the share of the
-  // plain speed on each number of cards a model runs on (eleven); and Inkling 2 Mini's far steps and how the feed-forward's
+  // plain speed and the one of the prompt speed on each number of cards a model runs on (twenty-two); and Inkling 2 Mini's far steps and how the feed-forward's
   // first product of each model ends (eleven); and the rows whose positions Mistral 5 Nano chooses at
   // once and those it multiplies with int4 weights as they lie, on its two; from where it chooses by the largest of eight,
-  // from where it lays the experts' rows, and its product that ends in a sum
-  CHECK_EQ(values, 123u);
+  // from where it lays the experts' rows, and its product that ends in a sum; and Qwen3.8-27B's rows
+  // up to a position on one card; and the kinds of products of the int8 pass on each number of cards (twenty-five);
+  // and how Muse and Qwen3.8 read a chunk's keys, and Muse and Inkling 2 Mini those of a step of few rows (twelve);
+  // and the rows whose blocks the Qwen4 family chooses in two launches (four); and how many images of a state wait, for the five
+  // models that write over it, and the rows up to which Inkling 2 Mini unpacks all of a weight's columns (six)
+  CHECK_EQ(values, 182u);
   CHECK(measured > 0 && measured < values);
   // at run time a split without a value throws with the split in the text
   bool threw = false;

@@ -10,12 +10,15 @@
 
 #include "mqb/blocks/args.h"
 #include "mqb/blocks/launch.h"
+#include "mqb/blocks/prompt_product.h"
+#include "mqb/mnemosyne/pool_rows.h"
 
 namespace mqb::blocks {
 
 struct AttentionHeads {
   static constexpr uint32_t kWidth = 256;
   uint32_t q = 24, kv = 4;
+  uint32_t width = kWidth;   // a head's; the walks and spans whose rows lie [q heads][rows] are built for kWidth
 };
 
 // A layer's rows of the cache as a launch binds them: bf16 [positions][kv heads][256], or int8 rows of that shape with
@@ -25,6 +28,10 @@ struct CacheRows {
   const void *k_scales = nullptr, *v_scales = nullptr;   // no v_scales beside k_scales: both lie in one buffer
   bool scaled() const { return k_scales != nullptr; }
 };
+inline CacheRows cache_rows(const mnemosyne::PoolRows::Layer& l) {
+  using mnemosyne::RowOf;
+  return {l[RowOf::K], l[RowOf::V], l[RowOf::KScales], l[RowOf::VScales]};
+}
 
 // --- the writer ----------------------------------------------------------------------------------------------------
 
@@ -133,6 +140,9 @@ struct FlashSpans {
   uint32_t span = 0, count = 0;
   bool int8_scores = false;
   void *parts = nullptr, *sums = nullptr;
+  // Rows as FlashWalk::by_rows has them, two a work-group: the output lies [rows][q heads][width], and the merge stands in the
+  // spans' own binary.
+  bool by_rows = false;
 };
 
 struct PromptFlash {
@@ -188,6 +198,11 @@ struct PromptFlash {
              const CacheRows& cache, const void* pages, const void* o, uint32_t pos, uint32_t n, uint32_t rows) const {
     ArgList a;
     front(a, q, s.int8_scores ? q_scales : nullptr, cache);
+    if (s.by_rows) {
+      a.ptr(s.parts).ptr(s.sums).num(pos).num(n).num(s.span);
+      run_list(kernel, launch, {s.binary, "attention_prompt_fp32", 64, (n + 1) / 2, heads.kv, s.count}, a.all());
+      return run(kernel, launch, Binding{s.merge, "attention_prompt_fp32_merge", heads.width, heads.q, n}, s.parts, s.sums, o, pos, n, s.count, s.span);
+    }
     a.ptr(s.parts).num(pos).num(n).num(rows).ptr(s.sums).num(s.span);
     if (pages) a.ptr(pages);
     run_list(kernel, launch, {s.binary, entry(cache), 0, (n + 7u) / 8u, heads.kv, s.count}, a.all());
@@ -217,20 +232,18 @@ struct AttentionGate {
   uint32_t q_heads = 24;
   bool int8_cache = false;
 
-  // bf16 [n][q heads x 256] into `to`. `rows`: the rows a head's slot of `o` holds.
+  // The rows [n][q heads x 256] as the output's product reads them, into `to`: bf16, or turned and rounded to int8 by the build
+  // `quantiser`. `rows`: the rows a head's slot of `o` holds.
   template <class Kernel, class Launch>
-  void record(Kernel&& kernel, Launch&& launch, const void* o, const void* products, void* to, uint32_t n,
-              uint32_t rows) const {
-    run(kernel, launch, Binding{binary, int8_cache ? "attention_prompt_gate_kv8" : "attention_prompt_gate", 0, q_heads, n}, o, products,
-        to, rows * AttentionHeads::kWidth);
-  }
-  // The int8 pass: the rows rotated and quantised as the output's product reads them, int8 [n][q heads x 256] and a
-  // scale a row. `binary` here is the build that holds this entry.
-  template <class Kernel, class Launch>
-  void values(Kernel&& kernel, Launch&& launch, const void* o, const void* products, const void* signs, void* values,
-              void* scales, uint32_t n, uint32_t rows) const {
-    run(kernel, launch, Binding{binary, int8_cache ? "attention_prompt_gate_kv8_quant" : "attention_prompt_gate_quant", 0, 1, n}, o, products,
-        signs, values, scales, rows * AttentionHeads::kWidth);
+  void record(Kernel&& kernel, Launch&& launch, const void* o, const void* products, const Operand& to, const std::string& quantiser,
+              uint32_t n, uint32_t rows) const {
+    const Endings step{{binary, int8_cache ? "attention_prompt_gate_kv8" : "attention_prompt_gate", q_heads},
+                       {quantiser, int8_cache ? "attention_prompt_gate_kv8_quant" : "attention_prompt_gate_quant"}};
+    ArgList a = args(o, products);
+    to.out(a, n);
+    a.num(rows * AttentionHeads::kWidth);
+    const Ending& e = to.of(step);
+    run_list(kernel, launch, {e.binary, e.entry, 0, e.groups, n}, a.all());
   }
 };
 

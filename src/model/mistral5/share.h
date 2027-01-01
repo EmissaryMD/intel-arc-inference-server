@@ -20,9 +20,11 @@
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/latent_experts.h"
 #include "mqb/blocks/row_lists.h"
+#include "mqb/blocks/prompt_product.h"
 #include "mqb/blocks/streams.h"
 #include "mqb/blocks/token_attention.h"
 #include "mqb/engine/seat.h"
+#include "mqb/experts/routed.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/mnemosyne/mqb_mnemosyne.h"
 #include "mqb/speculation/chat_pieces.h"
@@ -54,7 +56,6 @@ struct Dims {
   uint32_t prompt_rows = 0;   // the prompt scratch's: a chunk's most
   bool draft = false;         // the model's own drafting layer drafts
   bool trees = false;         // drafts may branch
-  uint32_t step_rows = UINT32_MAX;   // CopyAsk's
   uint32_t hadamard = 0;      // the gated delta's weights are stored for turned rows (mqb::blocks::HadamardRows)
   // What a block drafter reads: the rows behind which blocks, in slot order (empty: none does), how far back from the newest
   // position, and the bytes a position it keeps on the pool's pages, this card's share.
@@ -62,19 +63,13 @@ struct Dims {
   uint32_t tap_window = 0;
   size_t tap_kept = 0;
   mqb::prefill::Cut cut{};     // of a prompt, on these cards
+  mqb::blocks::PromptForms forms{};   // what the prompt pass multiplies in which form
+  mqb::experts::Facts routed{};       // the experts, a layer a block that has some
 
   mqb::blocks::DeltaProduct delta() const {
     return {.heads = d.delta.heads / at.cards, .keys = d.delta.qk_dim, .values = d.delta.v_dim, .updates = d.delta.updates};
   }
   mqb::blocks::Streams streams() const { return {.hidden = d.hidden}; }
-  // The routed experts of a block, a card's part of each; the drafting layer's are whole.
-  mqb::blocks::ExpertWidths experts() const {
-    return {.experts = d.experts.count, .chosen = d.experts.top, .hidden = d.experts.hidden, .inter = d.experts.inter / at.cards,
-            .split = at.cards > 1};
-  }
-  mqb::blocks::ExpertWidths draft_experts() const {
-    return {.experts = d.experts.count, .chosen = d.experts.top, .hidden = d.experts.hidden, .inter = d.experts.inter};
-  }
   uint32_t vocab() const { return d.vocab / at.cards; }
   uint32_t dense_inter() const { return d.dense_inter / at.cards; }
   uint32_t shared_inter() const { return d.experts.shared_inter / at.cards; }
@@ -86,9 +81,19 @@ struct Dims {
   }
   uint32_t table_pages() const { return mqb::mnemosyne::kv_pages(max_len); }   // a request's part of the page table
   static constexpr TokenAttention kLayer{.bf16 = false}, kDraftLayer{.bf16 = true};
-  // A position's bytes on the pool's pages, this card's.
-  size_t kv_row(const TokenAttention& a) const { return a.kv_row() + a.scales_row() + d.index.dim + 1; }
-  size_t kv_row_bytes() const { return sparse_layers() * kv_row(kLayer) + (draft_here() ? kv_row(kDraftLayer) : 0) + tap_kept; }
+  // What a position leaves on the pool's pages: a sparse attention after the other, then the drafting layer's, which reads a
+  // position's hidden row with the next id. Each lies on one card.
+  std::vector<mqb::mnemosyne::PoolLayers> pool_layers() const {
+    std::vector<mqb::mnemosyne::PoolLayers> out;
+    for (const Block& b : d.blocks)
+      if (b.mixer == Mixer::Sparse) out.push_back({.layers = 1, .tensors = kLayer.pool_tensors(), .here = sparse_here(b)});
+    if (draft) out.push_back({.layers = 1, .tensors = kDraftLayer.pool_tensors(), .here = draft_here(), .behind = true});
+    return out;
+  }
+  // ... its bytes on this card.
+  size_t kv_row_bytes() const {
+    return mqb::mnemosyne::PoolRows(mqb::mnemosyne::kKvPage, pool_layers()).bytes() / mqb::mnemosyne::kKvPage + tap_kept;
+  }
   // The rows it reads: a tap behind a block is what the next one's mixer reads, behind the last block the final norm's rows.
   mqb::speculation::TapRows tap_rows() const {
     return {.layers = tap_layers, .slots = uint32_t(tap_layers.size()), .hidden = d.hidden};
@@ -100,6 +105,9 @@ struct Dims {
     return l == 0 || at == tap_layers.end() ? UINT32_MAX : uint32_t(at - tap_layers.begin());
   }
 };
+
+// What the model says of its experts on so many cards; `draft`: the drafting layer's are loaded too.
+mqb::experts::Facts routed_of(const Mistral5Desc& d, uint32_t cards, bool draft);
 
 // The positions the rows' scores have room for where a step reaches `reach`: whole steps, so that a list is recorded again
 // seldom as a chat grows.
@@ -146,15 +154,6 @@ static_assert(gs::sizes_problem<StepSizes, NoTensor>().empty(), gs::sizes_proble
 static_assert(gs::buffers_problem<l0::Mem, StateBuffers, StateSizes>().empty(), gs::buffers_problem<l0::Mem, StateBuffers, StateSizes>());
 static_assert(gs::buffers_problem<l0::Mem, StepBuffers, StepSizes>().empty(), gs::buffers_problem<l0::Mem, StepBuffers, StepSizes>());
 
-// The pool's tensors of a sparse attention, this card's. Null: it lies on another one.
-struct PoolRows {
-  std::unique_ptr<l0::Mem> kv, kv_scales, keys, key_scales;
-  TokenAttention::Cache cache() const {
-    const auto p = [](const std::unique_ptr<l0::Mem>& m) { return m ? m->ptr() : nullptr; };
-    return {p(kv), p(kv_scales), p(keys), p(key_scales)};
-  }
-};
-
 // Card r's memory and kernels.
 struct Share {
   Share(l0::Context& ctx, const Dims& dims, uint32_t rows);
@@ -165,11 +164,12 @@ struct Share {
   mqb::blocks::KernelSet kernels;
   l0::CmdList now;               // synchronous: fills
   Weights w;
+  mqb::experts::Routed experts;   // once the card's weights are loaded (Card::loaded)
   const void* embed = nullptr;   // the embedding in host memory, which card 0 loaded
   StateBuffers state;
   StepBuffers step;
   mqb::speculation::TappedSteps taps;   // the rows a block drafter reads of a step
-  std::vector<PoolRows> pool;    // [sparse layers of the model], then the drafting layer's
+  std::vector<TokenAttention::Cache> pool;    // [sparse layers of the model], then the drafting layer's; null: on another card
   std::unique_ptr<l0::Mem> pages;
   std::vector<CardSeat::Landing> landings;
 
@@ -184,7 +184,6 @@ struct Share {
   size_t state_piece(const mqb::speculation::CardRows& t, uint32_t request, size_t at, std::vector<mqb::mnemosyne::CopyPiece>& out) const;
   size_t state_bytes() const;   // of an image
   // Every tensor on the pool's pages, in the order of a chat's image.
-  std::vector<mqb::speculation::CardRows> paged() const;
 };
 
 inline void* at(const std::unique_ptr<l0::Mem>& m, size_t offset = 0) { return m ? m->as<std::byte>() + offset : nullptr; }
@@ -193,7 +192,7 @@ inline void* at(const std::unique_ptr<l0::Mem>& m, size_t offset = 0) { return m
 // row, for the cards that hold another share of the head.
 struct Crossings {
   static constexpr uint32_t kUpdates = 0, kExperts = 1, kDraft = 2;
-  static CrossingAsk ask(const Mistral5Desc& d, uint32_t rows, uint32_t requests, bool draft, uint32_t cards);
+  static CrossingAsk ask(const Mistral5Desc& d, uint32_t rows, uint32_t requests, bool draft);
 };
 
 }  // namespace model::mistral5

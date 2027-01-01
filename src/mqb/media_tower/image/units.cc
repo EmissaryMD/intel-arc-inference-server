@@ -25,6 +25,7 @@ media_tower::Input PictureUnits::prepare(const media_tower::File& file) const {
 
 void PictureUnits::describe(std::string_view dir, uint32_t width, const media_tower::Layout& layout,
                             const media_tower::Bounds& bounds, bool scales, uint32_t most_rows, uint32_t usual) {
+  dir_ = dir;
   info_ = {.name = "image tower", .kind = media_tower::Kind::Image, .width = width, .layout = layout, .bounds = bounds,
            .scales = scales, .most_rows = most_rows, .run_files = 1, .usual_rows = std::min(usual, most_rows),
            .request_most = kRequestPixels,

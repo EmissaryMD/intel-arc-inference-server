@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/expert_fp.h"
+#include "model/mistral5/share.h"
 #include "model/mistral5/tensors.h"
 
 namespace mistral5_files {
@@ -30,7 +31,7 @@ inline Tensors tensors(const model::mistral5::Mistral5Desc& d, bool int4) {
   for (const uint32_t rank : {0u, 1u}) {
     model::mistral5::Weights w;
     const mqb::loader::Table table =
-        model::mistral5::table_of(w, d, true, mqb::experts::whole(d.expert_blocks(), d.experts.count), {rank, 2}, nullptr);
+        model::mistral5::table_of(w, d, true, mqb::experts::residence(model::mistral5::routed_of(d, 2, true), rank, 2), {rank, 2}, nullptr);
     for (const mqb::loader::Fill& f : table.fills()) {
       if (!f.packer) continue;   // computed: below
       const size_t from = f.name.rfind('.', f.name.find('|')) + 1;

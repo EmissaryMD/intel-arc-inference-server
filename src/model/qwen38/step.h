@@ -14,16 +14,12 @@
 #include "model/qwen_vision/chunk_rows.h"
 #include "mqb/prefill/context.h"
 #include "mqb/prefill/cut.h"
+#include "mqb/prefill/int4_products.h"
 #include "mqb/prefill/kernels.h"
 #include "mqb/fiber/ubers_meer_fiber.h"
 #include "mqb/prefill/pass.h"
 
-namespace mqb::prefill {
-class Int8State;
-}  // namespace mqb::prefill
 namespace model::q38 {
-
-   // mqb/prefill/int8.h, h8 path
 
 // **A request's images.** The prompt pass copies the rows of files a chunk holds (Chunk::files) over the embedding's before
 // the first layer. The rotary positions of a run lie on the card (PassRun::pos3, qwen_vision::RowStage): with them the
@@ -34,8 +30,8 @@ namespace model::q38 {
 // Every walk appends to the L0 list alone: the chunk's ids lie in host memory (Chunk::ids) and the caller has set each run's
 // `Control::{pos, n_active}` (after a `wait()`, because the list is asynchronous).
 //
-// `q` is the int8 path's state and must be non-null iff `backend` is L0Int8. Every int4 linear's column scales must
-// already be in it: `Int8State::scales` on a new weight waits on the host, which a recorded chunk must never contain.
+// `products` says which form each product with an int4 weight takes. In the int8 pass every such weight's column scales must
+// already be in its state: `Int8State::scales` on a new weight waits on the host, which a recorded chunk must never contain.
 //
 // `kv` is kv_k_mem / kv_v_mem's layout (PersistentBuffers::kv_lay): at int8 the
 // FA layers write the int8 rows and scales through attention_step_prep_kv8, then widen the raw
@@ -55,7 +51,7 @@ struct PrefillTaps {
 //
 // `slot`: the request the run belongs to - its GDN state and conv ring
 // (one whole-model state / ring each, in place of gdn_state_mem / conv_ring_mem, which then only size-check the
-// layout) and its KV range from `kv_base` (every layer's rows and scales moved there, KvLayout::at_base: the
+// layout) and its KV range from `kv_base` (every layer's rows and scales moved there, PoolRows::layer: the
 // attention writes and reads the request's positions only). Null: the buffers' own. `pages` set (the request's KV page
 // table, its first entry), the KV range is
 // paged - the attention's paged twins (model/qwen38/attn.h) over each layer's whole cache; kv_base moves no
@@ -116,8 +112,7 @@ inline const char* pass_error(std::span<const PassRun> runs, uint32_t max_len, u
 }
 void step_pass(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const model::q38::Weights& m, uint32_t max_len,
                const mqb::prefill::Chunk& chunk, std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
-               l0::Mem& kv_v_mem, const model::q38::KvLayout& kv, mqb::prefill::Pass backend, mqb::prefill::Int8State* q)
-  pre((q != nullptr) == (backend == mqb::prefill::Pass::L0Int8))
+               l0::Mem& kv_v_mem, const model::q38::PoolRows& kv, const mqb::prefill::Int4Products& products)
   pre(!runs.empty() && runs.front().row0 == 0)
   pre(size_t(runs.back().row0) + runs.back().rows <= s.chunk_cap());
 // A chunk between cards (`--parallel tp`): one card's
@@ -179,19 +174,17 @@ enum class TpPart { Whole, First, Rest };
 struct TpNormed {
   bool bf16 = false, int8 = false;
 };
-// `every_chunk`: PrefillScratch::int8_every_chunk.
-TpNormed tp_normed(const model::ModelDesc& d, uint32_t unit, uint32_t C, mqb::prefill::Pass backend, bool every_chunk);
+TpNormed tp_normed(const model::ModelDesc& d, uint32_t unit, uint32_t C, const mqb::blocks::PromptForms& forms);
 // The start of unit `unit` > 0 over the rows [row0, row0 + rows) of a chunk of C rows alone: the fold of the previous
 // unit's halves into io.resid's rows and the unit's norm into those rows of io.normed / io.normed_q, io.normed_s (as
 // tp_normed says). The kernels and each row's bits are step_tp_unit's; the rest of the unit is its First and Rest
 // parts, which read io.normed*.
 void step_tp_glue(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const model::q38::Weights& m, uint32_t C,
-                  uint32_t unit, uint32_t row0, uint32_t rows, const TpUnitIo& io,
-                  mqb::prefill::Pass backend = mqb::prefill::Pass::L0, mqb::prefill::Int8State* q = nullptr);
+                  uint32_t unit, uint32_t row0, uint32_t rows, const TpUnitIo& io, const mqb::prefill::Int4Products& products);
 void step_tp_unit(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const model::q38::Weights& m, uint32_t max_len,
                   std::span<const PassRun> runs, uint32_t unit, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem,
-                  l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const model::q38::KvLayout& kv, const TpUnitIo& io,
-                  mqb::prefill::Pass backend = mqb::prefill::Pass::L0, mqb::prefill::Int8State* q = nullptr, TpPart part = TpPart::Whole);
+                  l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const model::q38::PoolRows& kv, const TpUnitIo& io,
+                  const mqb::prefill::Int4Products& products, TpPart part = TpPart::Whole);
 // After the last unit of the prompt's last chunk: the last row's fold (halves / resid_row at that row), the final
 // norm, the card's int8 vocabulary half of lm_head (the tensor-parallel linear_step_int8 binary) and cards/step.cl's argmax over it, whose ids
 // start at `id_base` with `vocab_used` real rows - the winner's id and value into ctrl (out_token / out_value,
@@ -220,7 +213,7 @@ void step_tp_final(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, mod
 inline uint32_t tp_mtp_kv_pass(const model::q38::PrefillScratch& s) { return s.chunk_cap() / 2; }
 void step_tp_mtp_kv(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const model::q38::Weights& m,
                     const model::ModelDesc& head, void* const* hctl, l0::Mem& slab, const uint32_t* ids, uint32_t pos,
-                    uint32_t C, uint16_t* hid, const model::q38::KvLayer& kv, const void* pages = nullptr);
+                    uint32_t C, uint16_t* hid, const mqb::blocks::CacheRows& kv, const void* pages = nullptr);
 
 // The tail only the LAST chunk runs: the final norm on the last row, `lm_head`
 // at M = 1 through the EXISTING decode binary, and the two argmax stages --
@@ -250,25 +243,12 @@ void step_head(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::
 // pass writes the scratch.
 void step_mtp_kv(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s,
                  const model::q38::Weights& m,
-                 void* hctl, uint32_t pos, uint32_t C, uint16_t* hid, const model::q38::KvLayer& kv,
+                 void* hctl, uint32_t pos, uint32_t C, uint16_t* hid, const mqb::blocks::CacheRows& kv,
                  const void* pages, const uint32_t* ids, bool normed = false);
 // step_mtp_kv's step 1 alone: the final norm of the pass's rows [row0, row0 + C) into hid rows 1..C.
 void step_mtp_norm(mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, model::q38::PrefillScratch& s, const model::q38::Weights& m, uint32_t row0,
                    uint32_t C, uint16_t* hid);
 // Rows step_mtp_kv runs the head over.
 inline uint32_t mtp_kv_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 : C; }
-
-// on a dense model's one-card walk (and a tp card's unit) l0-int8's linears (the
-// MLP's, and the mixer's: walk_layers, step_tp_unit) take the bf16 l0 walk on a chunk of at most the settings' prompt.int8_bf16_rows rows
-// - linear_prompt_int4, or the slab walk with linear_prompt_bf16_short - instead of the h8 walk, whose per-chunk rotated int8
-// rebuild of every weight costs a full chunk's time whatever the rows (tools/probe/probe_int8_short.cc). Not
-// bitwise: those rows' MLP is bf16 math. The chunk is then l0's launch for launch. With `every_chunk`
-// (PrefillScratch::int8_every_chunk, `--deterministic`) every chunk keeps the h8 walk: a request's rows fall in chunks of other sizes alone, beside other
-// requests in one pass and on a prefix cache hit, and the bf16 rule would give the same rows bf16 math in one and int8
-// in another.
-inline constexpr std::string_view kInt8Linears = "linears";   // FamilyInfo::int8_products: every int4 linear of a layer
-inline mqb::prefill::Pass dense_mlp_backend(mqb::prefill::Pass b, uint32_t C, uint32_t cards, bool every_chunk) {
-  return b == mqb::prefill::Pass::L0Int8 && C <= model::kQwen38.prompt.int8_bf16_rows->at(cards).rows && !every_chunk ? mqb::prefill::Pass::L0 : b;
-}
 
 }  // namespace model::q38

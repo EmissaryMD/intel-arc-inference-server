@@ -12,7 +12,6 @@
 namespace mqb::blocks {
 namespace {
 constexpr uint32_t kBuffers = 16, kGroup = 256;   // drafter_tree_move_rows's buffers a launch and its work-group
-constexpr const char* kKernel = "drafter_tree_move_rows";
 }  // namespace
 
 bool RowMover::built() {

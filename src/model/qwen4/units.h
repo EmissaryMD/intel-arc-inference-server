@@ -27,9 +27,7 @@
 
 namespace model::qwen4 {
 
-using mqb::prefill::kImages, mqb::prefill::state_images;   // of a call's snapshot points (Copy::images)
-// The most parts of a chunk: a request's rows, and one more behind each snapshot point.
-constexpr uint32_t parts_of(uint32_t requests) { return requests + kImages; }
+using mqb::prefill::state_images;   // of a call's snapshot points (Copy::images)
 mqb::prefill::Room room_of(const Model& m, uint32_t prompt_rows);
 // The staging of a drafter's rows, on every card: under the row split each taps its own and sends them to the first.
 mqb::speculation::TappedPrompts::Facts prompt_taps(const Model& m, uint32_t prompt_rows);
@@ -49,6 +47,7 @@ class Units final : public mqb::prefill::PromptUnits {
   mqb::prefill::HostSource* host_rows() override;
   std::vector<mqb::prefill::Unit> units(const mqb::prefill::Chunk& chunk) const override;
   uint32_t copies_ahead(const mqb::prefill::Plan& plan, uint32_t walk) const override;
+  void together(std::span<const mqb::prefill::Chunk> chunks) override { together_ = chunks; }
   bool unit(const mqb::prefill::Chunk& chunk, uint32_t unit, At& at) override;
   bool tails(const mqb::prefill::Plan& plan, uint32_t walk) const override;
   void tail(const mqb::prefill::Chunk& chunk, At& at) override;
@@ -117,6 +116,7 @@ class Units final : public mqb::prefill::PromptUnits {
   const mqb::prefill::Plan* plan_ = nullptr;
   std::span<const mqb::prefill::Run> runs_;
   Q4PromptCard walks_;   // what every walk of the call is recorded with
+  std::optional<std::span<const mqb::prefill::Chunk>> together_{};   // together()'s, for the unit recorded next
   mqb::prefill::HostStage words_;            // each chunk's Controls
   std::vector<std::unique_ptr<qwen_vision::RowStage>> pictures_;   // [2 x lanes] a chunk's rotary positions
   mqb::prefill::StateImages images_;

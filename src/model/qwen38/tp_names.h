@@ -16,12 +16,10 @@ namespace model::q38 {
 // The most sequences a tensor-parallel row draft list drafts for at once: every request of a pair's eight (the MTP
 // head's row binaries at M = 2..8).
 inline constexpr uint32_t kTpDraftRows = 8;
-// The row lists' attention: the key blocks a run, the pool's one form's as on one card.
-inline constexpr uint32_t kTpRowsAttnBlocks = kPoolAttnBlocks;
 
 // The union over every list recorded on either card: the decode list (both crossings), the MTP verify lists
 // at M = 1..MtpDims::kVerifyRows, the draft lists (with and without the draft probability) and the tap verify lists at
-// M = 1..TapVerifyDims::kRows, bf16 and int8 KV, each verify width's attention as v2 and as DPAS where it is built;
+// M = 1..TapVerifyDims::kRows, bf16 and int8 KV;
 // and with sequence slots every slot's own lists over its KV pages, the row lists at M = 2..DecodeScratchDims::kM, 16
 // and 32 with the head's KV fill (and the flush of a sequence's pending delta-net rows), and the row draft lists at
 // M = 2..kTpDraftRows. `mrope`: a vision tower is loaded (model::q38::Weights::mrope), so the target's KV writers are

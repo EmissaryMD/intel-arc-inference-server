@@ -4,7 +4,7 @@
 // cases B (every place), E and F, where an id may differ from the text's only within kNear of it.
 //   family_copy_test <snapshot> <ids of a prompt> <ids of another> [--expect F] [--by-chunk] [--kept] and family_run.h's options
 // --kept: the cases A and K alone, for the lists of one request that a copy has beside a drafter.
-// --lists: the cases A, E, F and G alone, for the lists that a copy has beside a drafter, those of draft trees with --trees.
+// --lists: the cases A, E, L, F and G alone, for the lists that a copy has beside a drafter, those of draft trees with --trees.
 // --tied-drafts: with G, a drafter whose lists over several requests round otherwise than a request's own (Muse Glimmer 1.5's
 // on two cards: its widest linear in 4 slices there, in 3 alone). A draft among others may then be another id than alone,
 // where the drafter's own odds hold the two for equal within kTied.
@@ -35,6 +35,7 @@
 //      reads them are the whole row's, best first, with its logits
 //   K  behind each list of one request's own rows that kept any number of them, the next rows have the same logits whatever
 //      ids the others held
+//   L  what a server's bad start asks of its lists (mqb/serve/list_check.h) finds them alike
 //   F  the card memory the copy took is what its plan names
 //   G  with a drafter (--draft): the texts of A again in rounds of a draft, its verify and what stands of it: one request
 //      at every depth, the two prompts together, all requests at once. A chat restored from host memory drafts what the
@@ -61,6 +62,7 @@
 
 #include "check.h"
 #include "golden/family_run.h"
+#include "mqb/serve/list_check.h"
 
 namespace {
 using namespace family;
@@ -78,7 +80,7 @@ constexpr uint32_t kNarrow = 2048;   // the rows of a narrow chunk
 
 // Whether `best` holds the best ids of the whole row `row`, best first, and their logits where the cards hand them over.
 // Equal logits may stand in any order: a model's cap on them can make two equal that the card told apart.
-bool best_of(const mqb::berghain::Row& best, const std::vector<float>& row) {
+bool best_of(const mqb::andermatt::Row& best, const std::vector<float>& row) {
   if (best.ids.empty() || (!best.logits.empty() && best.logits.size() != best.ids.size())) return false;
   std::vector<bool> among(row.size());
   float last = INFINITY;
@@ -98,7 +100,7 @@ bool best_of(const mqb::berghain::Row& best, const std::vector<float>& row) {
 uint32_t plain(Run& t, const Ids& text, const Run::Chat& chat, bool free) {
   const uint32_t R = t.requests(), len = t.ask().max_len;
   std::vector<uint32_t> stands{1, len - 1};   // where the lists change; a step is behind a prompt
-  for (const mqb::berghain::ListFacts& l : t.cards().facts().lists)
+  for (const mqb::andermatt::ListFacts& l : t.cards().facts().lists)
     for (const uint32_t pos : {l.from, l.until})
       if (pos != 0 && pos < len) stands.push_back(pos);
   std::vector<uint32_t> at(R, 0);
@@ -116,12 +118,12 @@ uint32_t plain(Run& t, const Ids& text, const Run::Chat& chat, bool free) {
     if (list < 0) continue;
     std::vector<Ids> ids;
     std::vector<uint32_t> who;
-    std::vector<mqb::berghain::Run> runs;
+    std::vector<mqb::andermatt::Run> runs;
     for (uint32_t q = 0; q < n; ++q) ids.push_back({text[at[q]]}), who.push_back(q);
     for (uint32_t q = 0; q < n; ++q) runs.push_back({q, ids[q], {}});
     const std::span<const uint32_t> got = t.cards().verify(uint32_t(list), runs, who);
     const Ids next(got.begin(), got.begin() + n);
-    std::vector<mqb::berghain::Keep> keeps;
+    std::vector<mqb::andermatt::Keep> keeps;
     for (uint32_t q = 0; q < n; ++q) {
       const uint32_t due = text[at[q] + 1];
       t.cards().read_row(q, row);
@@ -155,7 +157,7 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
   uint32_t bad = 0, first = 0;
   const auto& all = t.cards().facts().lists;
   for (uint32_t l = 0; l < all.size(); ++l) {
-    const mqb::berghain::ListFacts& f = all[l];
+    const mqb::andermatt::ListFacts& f = all[l];
     const std::string name = std::format("E: {} rows{}{}, {}..{} requests", f.rows, f.trees ? " as trees" : "",
                                          f.deal.empty() ? "" : " dealt", f.least, f.most);
     if (chat.pos + kText / 2 < f.from || chat.pos + 4 >= f.until) {
@@ -178,7 +180,7 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
         const uint32_t readers = pass == 0 ? m : pass == 1 ? 0 : m / 2;
         std::vector<Ids> ids(m);
         std::vector<std::vector<uint8_t>> parent(m);
-        std::vector<mqb::berghain::Run> runs;
+        std::vector<mqb::andermatt::Run> runs;
         std::vector<uint32_t> asked;
         for (uint32_t i = 0; i < m; ++i) {
           const uint32_t q = first + i;
@@ -201,7 +203,7 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
         const std::span<const uint32_t> got =
             t.cards().verify(l, runs, std::span<const uint32_t>(asked).first(readers));
         const Ids next(got.begin(), got.end());
-        std::vector<mqb::berghain::Keep> keeps;
+        std::vector<mqb::andermatt::Keep> keeps;
         std::vector<std::array<uint8_t, 1>> path(m);
         for (uint32_t i = 0, index = 0; i < m; ++i) {
           const uint32_t q = first + i, n = uint32_t(ids[i].size());
@@ -211,7 +213,7 @@ void lists(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows,
             const uint32_t depth = at[q] + k - (wide && k > 1 ? 1 : 0);
             bool same = next[index] == text[depth + 1];
             if (i < readers && depth < rows.size()) {
-              const mqb::berghain::Row best = t.cards().row(index);
+              const mqb::andermatt::Row best = t.cards().row(index);
               const Ids top(best.ids.begin(), best.ids.end());
               const std::vector<float> at_top(best.logits.begin(), best.logits.end());
               t.cards().read_row(index, row);
@@ -259,7 +261,7 @@ void kept(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows, 
   const auto& all = t.cards().facts().lists;
   uint32_t bad = 0;
   for (uint32_t l = 0; l < all.size(); ++l) {
-    const mqb::berghain::ListFacts& f = all[l];
+    const mqb::andermatt::ListFacts& f = all[l];
     if (f.most > 1 || f.trees || f.rows < 2 || chat.pos + 1 < f.from || chat.pos + 2 * f.rows + 8 >= f.until) continue;
     uint32_t seen = 0, bits = 0, wrong = 0;
     for (uint32_t k = 0; k < f.rows; ++k) {
@@ -269,10 +271,10 @@ void kept(Run& t, const Ids& text, const std::vector<std::vector<float>>& rows, 
         t.one(0, text[0]);
         Ids ids;   // the pending id, k that are kept, and the ones that are not
         while (ids.size() < f.rows) ids.push_back(text[1 + ids.size()] ^ (ids.size() > k ? other : 0));
-        const std::array<mqb::berghain::Run, 1> run{mqb::berghain::Run{0, ids, {}}};
+        const std::array<mqb::andermatt::Run, 1> run{mqb::andermatt::Run{0, ids, {}}};
         const std::array<uint32_t, 1> who{0};
         t.cards().verify(l, run, who);
-        const std::array<mqb::berghain::Keep, 1> keep{mqb::berghain::Keep{0, k, text[k + 2], {}}};
+        const std::array<mqb::andermatt::Keep, 1> keep{mqb::andermatt::Keep{0, k, text[k + 2], {}}};
         t.keep(keep);
         for (uint32_t i = k + 2; i < k + 2 + kBehind; ++i)
           t.one(0, text[i], &next[other].emplace_back(rows[i].size()), &text[i + 1]);
@@ -384,10 +386,10 @@ void drafts(Run& t, const std::array<Ids, 2>& prompt, const std::array<Ids, 2>& 
         else
           same(std::format("G: request {}'s {} drafts at position {}, alone", a.request, depth, a.pos).c_str(), ids.back(), first_time->second);
       }
-      std::vector<mqb::berghain::Run> runs;
+      std::vector<mqb::andermatt::Run> runs;
       for (uint32_t i = 0; i < m; ++i) runs.push_back({asks[i].request, ids[i], {}});
       const Ids next = t.step(runs);
-      std::vector<mqb::berghain::Keep> keeps;
+      std::vector<mqb::andermatt::Keep> keeps;
       for (uint32_t i = 0, row = 0; i < m; row += uint32_t(ids[i].size()), ++i) {
         const uint32_t q = asks[i].request;
         uint32_t k = 0;
@@ -781,6 +783,8 @@ int main(int argc, char** argv) {
     if (!only_lists) kept(t, text[0], rows, chat, args.free);
     if (only_kept) return void(std::printf("family_copy_test ok\n"));
     lists(t, text[0], rows, chat, args.free);
+    if (const auto why = mqb::serve::lists_differ(t.copy(), t.family().info().vocab_used)) std::printf("L: %s\n", why->c_str()), std::exit(1);
+    std::printf("L: every list has the plain step's rows\n");
     memory(t);
     if (t.drafts() && !args.free) drafts(t, prompt, text, chat, tied_drafts);
     CHECK_EQ(bad, 0u);
@@ -804,14 +808,14 @@ int main(int argc, char** argv) {
   const auto shared = [&](uint32_t right0, uint32_t right1, bool wrong) {
     const std::array<uint32_t, 2> right{right0, right1};
     std::array<Ids, 2> ids;
-    std::vector<mqb::berghain::Run> runs;
+    std::vector<mqb::andermatt::Run> runs;
     for (uint32_t q = 0; q < 2; ++q) {   // the pending id, `right` ids of the text, a wrong one
       ids[q] = Ids(text[q].begin() + at[q], text[q].begin() + at[q] + 1 + right[q]);
       if (wrong) ids[q].push_back(text[q][at[q] + 1 + right[q]] ^ 1);
       runs.push_back({q, ids[q], {}});
     }
     const Ids next = t.step(runs);
-    std::vector<mqb::berghain::Keep> keeps;
+    std::vector<mqb::andermatt::Keep> keeps;
     for (uint32_t q = 0, row = 0; q < 2; row += uint32_t(ids[q].size()), ++q) {
       const Ids seen(next.begin() + row, next.begin() + row + right[q] + 1);
       if (!std::ranges::equal(seen, std::span(text[q]).subspan(at[q] + 1, right[q] + 1)))

@@ -28,7 +28,9 @@ add_ocloc_kernel(media_flash_attn_hd96 SOURCE ${B70_KERNEL_SRC_DIR}/media/flash_
 add_ocloc_kernel(media_rms_norm_2048 SOURCE ${B70_KERNEL_SRC_DIR}/media/layer_norm.cl DEFINES HIDDEN=2048 EPS=1e-5f RMS=1)
 add_ocloc_kernel(media_qkv_rows_first SOURCE ${B70_KERNEL_SRC_DIR}/media/qkv.cl DEFINES HIDDEN=2048 HD=128 PAIRWISE=1 ROWS_FIRST=1)
 add_ocloc_kernel(media_flash_attn_hd128 SOURCE ${B70_KERNEL_SRC_DIR}/media/flash_attn.cl DEFINES HD=128 RB=1 KT=64 OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(media_epilogue_gated_silu SOURCE ${B70_KERNEL_SRC_DIR}/media/epilogue.cl DEFINES EPI=6)
+add_ocloc_kernel(media_epilogue_gated_silu SOURCE ${B70_KERNEL_SRC_DIR}/media/epilogue.cl DEFINES EPI=7)
+add_ocloc_kernel(media_layer_norm_1536_fp32 SOURCE ${B70_KERNEL_SRC_DIR}/media/layer_norm.cl DEFINES HIDDEN=1536 EPS=1e-5f FP32_IN=1)
+add_ocloc_kernel(media_epilogue_resid_fp32 SOURCE ${B70_KERNEL_SRC_DIR}/media/epilogue.cl DEFINES EPI=6)
 add_ocloc_kernel(media_tower_int4_int8 SOURCE ${B70_KERNEL_SRC_DIR}/media/tower_int4_int8.cl)
 set_property(GLOBAL APPEND PROPERTY B70_VISION_KERNELS kernel_media_layer_norm kernel_media_embed kernel_media_qkv
                                                        kernel_media_attn kernel_media_flash_attn
@@ -39,6 +41,7 @@ set_property(GLOBAL APPEND PROPERTY B70_VISION_KERNELS kernel_media_layer_norm k
                                                        kernel_media_flash_attn_hd64 kernel_media_epilogue_resid_scaled
                                                        kernel_media_epilogue_bias_silu kernel_media_layer_norm_1536
                                                        kernel_media_flash_attn_hd96 kernel_media_tower_int4_int8
+                                                       kernel_media_layer_norm_1536_fp32 kernel_media_epilogue_resid_fp32
                                                        kernel_media_rms_norm_2048 kernel_media_qkv_rows_first
                                                        kernel_media_flash_attn_hd128 kernel_media_epilogue_gated_silu)
 b70_variant(media SET lfm3 ROLE audio_conv 0 NAME media_audio_conv_in_C256 BUILD_IF B70_LFM3

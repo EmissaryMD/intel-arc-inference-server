@@ -29,6 +29,7 @@
 #include "mqb/fiber/ubers_meer_sums.h"
 #include "mqb/prefill/call_memory.h"
 #include "mqb/prefill/context.h"
+#include "mqb/prefill/int4_products.h"
 #include "mqb/prefill/int8.h"
 #include "mqb/prefill/kernels.h"
 #include "mqb/prefill/prefill_chunks.h"
@@ -65,7 +66,7 @@ class Prompt final : public mqb::prefill::PromptUnits {
   uint8_t* snapshot(uint32_t request, uint32_t pos) const { return images_.of(request, pos); }
   size_t bytes() const;   // card memory
   size_t image_bytes() const { return images_.most(); }   // host memory: the images of every point a walk holds
-  bool int8_linears() const { return int8_ != nullptr; }   // the int8 pass's state of the linears is here
+  Forms<ProductKind> int8() const { return products_->forms().kinds; }   // the kinds of products it has in int8
   // The same before it is made, without the weights' second form in the memory left over.
   static size_t bytes_of(const Shape& shape);
   // The staging of a drafter's rows.
@@ -123,6 +124,7 @@ class Prompt final : public mqb::prefill::PromptUnits {
   mqb::prefill::KernelCache kc_;
   model::q38::PrefillScratch s_;
   std::unique_ptr<mqb::prefill::Int8State> int8_;
+  std::optional<mqb::prefill::Int4Products> products_;   // over the layers' int4 linears
   bool sums_int8_ = false;                     // the halves cross as int8 rows
   mqb::fiber::UbersMeerSums sums_;                // how a half lies as it crosses
   q38::tp_cross::Crossings named_;

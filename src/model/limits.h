@@ -21,16 +21,6 @@
 
 namespace model {
 
-// A set of an enum's values.
-template <class E>
-struct Forms {
-  uint32_t bits = 0;
-  constexpr Forms() = default;
-  template <class... Es>
-  constexpr explicit Forms(E first, Es... more) : bits(((1u << uint32_t(first)) | ... | (1u << uint32_t(more)))) {}
-  constexpr bool has(E e) const { return bits >> uint32_t(e) & 1u; }
-};
-
 // On one number of cards: limits_on.
 struct SplitLimits {
   uint32_t rows_l0 = 0, rows_l0_int8 = 0;         // the widest prompt chunk its scratch can be planned for, by pass
@@ -46,6 +36,10 @@ struct SplitLimits {
   bool trees = false;                             // it records lists that verify draft trees
   Forms<mqb::blocks::LinearInputs> linear_inputs{};   // the quantised activations its steps can hand the linears
   Forms<Ending> activation{}, sum{};              // the ends its lists have for InProduct's two products
+  Forms<ProductKind> int8{}, both_ways{};         // the kinds its int8 pass has int8 launches for; those of them it has in bf16 too
+  uint32_t span_rows = 0;                         // the widest chunk whose reads in spans have memory for their sums
+  uint32_t slice_rows = 0;                        // ... whose groups' best of each slice have
+  uint32_t read_groups = 1;                       // the most work-groups a block of keys its step's attention is built for
 };
 struct Limits {
   BySplit<SplitLimits> by;                // a number of cards without an entry: the plug-in does not run on it
@@ -73,6 +67,12 @@ struct Plug {
   bool trees = false;    // it records lists that verify draft trees
   Forms<mqb::blocks::LinearInputs> linear_inputs{};   // the quantised activations its steps can hand the linears
   Forms<Ending> activation{}, sum{};        // the ends its lists have for InProduct's two products
+  // The kinds of products its int8 pass has int8 launches for, on any number of cards and on several alone; and those of them it
+  // has bf16 launches for in that pass too: the settings choose, and a test changes the choice between two calls.
+  Forms<ProductKind> int8{}, int8_several{}, both_ways{};
+  uint32_t span_rows = 0;                   // the widest chunk whose reads in spans have memory for their sums
+  uint32_t slice_rows = 0;                  // ... whose groups' best of each slice have
+  uint32_t read_groups = 1;                 // the most work-groups a block of keys its step's attention is built for
   Forms<Read> reads{};                      // the optional settings it computes from
   Forms<SumForm> sums_l0{SumForm::Bf16}, sums_l0_int8{SumForm::Bf16};   // the forms its partial sums can cross in, by pass
   bool splits = false;                      // it has lists that split a chunk's rows between the cards
@@ -95,7 +95,10 @@ constexpr SplitLimits limits_on(const Plug& p, uint32_t cards) {
   l.trees = p.trees;
   l.linear_inputs = p.linear_inputs;
   l.activation = p.activation, l.sum = p.sum;
+  l.int8 = p.int8, l.both_ways = p.both_ways;
+  l.span_rows = p.span_rows, l.slice_rows = p.slice_rows, l.read_groups = p.read_groups;
   if (!several) return l;
+  l.int8.bits |= p.int8_several.bits;
   l.lanes = p.lanes;
   l.split_l0 = l.split_l0_int8 = p.splits;
   l.tile = p.tile, l.back = p.back, l.last = p.last;
@@ -186,9 +189,35 @@ struct Fitting {
       case Limit::LinearInputs: return form(s.linear_inputs);
       case Limit::Activation: return form(s.activation);
       case Limit::Sum: return form(s.sum);
+      case Limit::SpanRows: return number(x <= s.span_rows, s.span_rows);
+      case Limit::SliceRows: return number(x <= s.slice_rows, s.slice_rows);
+      case Limit::ReadGroups: return number(x <= s.read_groups, s.read_groups);
+      case Limit::Int8Kinds: return;   // a list of kinds: int8()
       case Limit::Drafters:
         return one_of(DrafterKind(x), [&](DrafterKind k) { return std::ranges::contains(plug.drafters, uint32_t(k)); });
     }
+  }
+  // A list of kinds against those of the plug-in on these cards: each once, in int8 only what it has in int8, in bf16 only what it
+  // has in bf16 there, and none of the plug-in's left out.
+  constexpr void int8(const Int8Kinds& kinds, const SplitLimits& s) {
+    const auto refuse = [&](ProductKind kind, std::string_view what) {
+      if (!out.ok) return;
+      out.ok = false;
+      for (const std::string_view t : {file, std::string_view(": "), path.view(), std::string_view(": '"),
+                                       std::string_view(common::enum_name(kind)), std::string_view("' "), what, std::string_view(" (")})
+        out.error.add(t);
+      say_cards(cards);
+      out.error.add(")");
+    };
+    Forms<ProductKind> named;
+    for (const Int8Kind& k : kinds) {
+      if (named.has(k.kind)) refuse(k.kind, "stands twice");
+      if (k.int8 && !s.int8.has(k.kind)) refuse(k.kind, "is asked for in int8, the plug-in has it in bf16 alone");
+      if (!k.int8 && s.int8.has(k.kind) && !s.both_ways.has(k.kind)) refuse(k.kind, "is asked for in bf16, the plug-in has it in int8 alone");
+      named.add(k.kind);
+    }
+    template for (constexpr std::meta::info m : common::enumerators<ProductKind>())
+      if (s.int8.has([:m:]) && !named.has([:m:])) refuse([:m:], "is left out, the plug-in has it in int8");
   }
   // A field outside every BySplit is held to each number of cards the settings cut a prompt for.
   constexpr void take(Limit limit, uint64_t x) {
@@ -203,6 +232,7 @@ struct Fitting {
     if constexpr (common::jsonc::is_optional<T>) {
       if (x) walk(*x, takes);
     } else if constexpr (common::jsonc::is_list<T>) {
+      if constexpr (std::is_same_v<T, Int8Kinds>) int8(x, *plug.by.find(cards));
       for (size_t i = 0; i < x.size() && out.ok; ++i) {
         const size_t before = path.n;
         path.add("[");
@@ -255,6 +285,13 @@ struct Fitting {
 consteval Check fits(const Settings& settings, std::string_view file, const Limits& plug) {
   Fitting f{.file = file, .settings = settings, .plug = plug};
   f.walk(settings, std::nullopt);
+  for (const uint32_t n : kSplits)
+    if (const SplitLimits* const s = plug.by.find(n);
+        f.out.ok && s && s->int8.bits != 0 && settings.prompt.cut.find(n) && !(settings.prompt.int8_products && settings.prompt.int8_products->find(n))) {
+      f.enter("prompt.int8_products");
+      f.fail(" says nothing of the plug-in's int8 pass on ");
+      f.say_cards(n);
+    }
   if (const std::string_view field = mqb::media_tower::not_built(settings.media, plug.towers); f.out.ok && !field.empty()) {
     f.enter("media");
     f.enter(field);

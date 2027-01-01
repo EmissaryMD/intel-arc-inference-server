@@ -7,6 +7,7 @@
 #include <cstring>
 #include <format>
 #include <numeric>
+#include <optional>
 #include <print>
 #include <stdexcept>
 #include <string>
@@ -17,6 +18,7 @@
 #include "mqb/engine/sides/prices.h"
 #include "mqb/mnemosyne/kv_form.h"
 #include "mqb/serve/family_drafter.h"
+#include "mqb/serve/list_check.h"
 
 namespace mqb::serve {
 
@@ -35,7 +37,7 @@ MqbServed::MqbServed(std::span<l0::Context* const> ctx, const model::ModelFamily
                                                spare);
   conductor().copier().save_beside(true);
   prompts_ = std::make_unique<mqb::engine::BatchPrompts>(
-      *copy_, mqb::engine::call_ms(*prices_, ask.pass), [this](berghain::Request r, uint32_t at) {
+      *copy_, mqb::engine::call_ms(*prices_, ask.pass), [this](andermatt::Request r, uint32_t at) {
         if (stored_) stored_(r, at);
       });
   lends_ = copy_->share(0).lends();
@@ -72,18 +74,19 @@ void MqbServed::draft_with(std::span<const Drafter> drafters, bool copies) {
   }
   copy_->batch().lists();
   drafters_ = std::make_unique<mqb::engine::BatchDrafters>(engine, prices_, behind_);
-  rounds_ = std::make_unique<berghain::Round>(
+  rounds_ = std::make_unique<andermatt::Round>(
       copy_->batch(), *drafters_, *prompts_, clock_,
-      berghain::Round::Rules{.copies = copies, .plain_share = settings_.choices.plain_share.at(copy_->cards()).share});
+      andermatt::Round::Rules{.copies = copies, .plain_share = settings_.choices.plain_share.at(copy_->cards()).share,
+                             .prompt_share = settings_.choices.prompt_share.at(copy_->cards()).share});
   step_rows_ = 1;
   if (copies || !drafters.empty())
-    for (const berghain::ListFacts& l : copy_->batch().facts().lists)
+    for (const andermatt::ListFacts& l : copy_->batch().facts().lists)
       step_rows_ = std::max(step_rows_, l.run != 0 ? l.run : l.rows);
 }
 
 bool MqbServed::trees_missing() {
   return std::ranges::any_of(loaded_, [&](const Loaded& l) { return copy_->drafters().facts(l.source).pairs; }) &&
-         std::ranges::none_of(copy_->batch().facts().lists, &berghain::ListFacts::trees);
+         std::ranges::none_of(copy_->batch().facts().lists, &andermatt::ListFacts::trees);
 }
 
 void MqbServed::warm() {
@@ -103,17 +106,35 @@ void MqbServed::warm() {
                ran, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+// A row that took long while the machine swapped may have left anything between the cards: they start from zero behind it,
+// and the row runs again, before a request is taken. What else such a start may have left wrong shows where two lists compute
+// one row.
 void MqbServed::settle_memory() {
+  bool check = false;
+  for (uint32_t n = 1;; ++n) {
+    const engine::Conductor::Late row = conductor().from_now();
+    copy_->prompt().warm(std::array{0u}, 1);
+    reset_to_load();
+    const bool again = conductor().suspect(row);
+    check = check || conductor().slow(row);
+    const uint64_t left = conductor().clear_words(), swapped = conductor().swapped(row);
+    std::print(stderr, "first row on the {:d} card{}: {:.0f} ms{}\n", copy_->cards(), copy_->cards() == 1 ? "" : "s",
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - row.since).count(),
+               swapped > common::kSwapSeen ? std::format(" - the machine swapped {:.1f} GB meanwhile: it is short of memory, and other programs "
+                                                 "or --prefix-cache-gb should take less{}", swapped / 1e9, again && n < 3 ? "; it is computed again" : "")
+                                   : "");
+    if (left != 0) std::print(stderr, "warning: {:d} words were left between the cards behind it, they are taken out\n", left);
+    if (!again) break;
+    if (n == 3) throw common::HostShort("the first row on the cards took too long three times while the machine swapped: " + common::host_memory_advice());
+  }
+  if (!check) return;
   const auto t0 = std::chrono::steady_clock::now();
-  const uint64_t moved = common::host_swap().moved;
-  copy_->prompt().warm(std::array{0u}, 1);
+  if (const std::optional<std::string> why = lists_differ(*copy_, vocab_used()))
+    throw common::HostShort("the machine swapped while the server started, and the cards compute wrong rows since (" + *why +
+                            "). Start it again with more host memory free: " + common::host_memory_advice());
   reset_to_load();
-  const uint64_t swapped = common::host_swap().moved - moved;
-  std::print(stderr, "first row on the {:d} card{}: {:.0f} ms{}\n", copy_->cards(), copy_->cards() == 1 ? "" : "s",
-             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-             swapped > common::kSwapSeen ? std::format(" - the machine swapped {:.1f} GB meanwhile: it is short of memory, and other programs "
-                                               "or --prefix-cache-gb should take less", swapped / 1e9)
-                                 : "");
+  std::print(stderr, "behind that first row the lists of steps were held against each other: they agree, {:.0f} ms\n",
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 void MqbServed::reset_to_load() {

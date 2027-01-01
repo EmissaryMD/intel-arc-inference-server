@@ -35,8 +35,8 @@ CopyAsk ask_of(uint32_t cards, uint32_t requests, bool drafter) {
 }
 uint32_t widest(const CopyAsk& ask, uint32_t cards) {
   const muse::Dims dims{.d = muse15(), .at = {0, cards}, .requests = ask.requests, .max_len = ask.max_len, .deterministic = false,
-                        .taps = !ask.taps.layers.empty(), .trees = ask.draft_trees, .step_rows = ask.step_rows};
-  const std::vector<ListRow> table = muse::lists(ask.requests, muse::built(dims));
+                        .taps = !ask.taps.layers.empty()};
+  const std::vector<ListRow> table = muse::lists(dims, mqb::andermatt::lists_ask(ask, kMuse15, cards));
   for (const ListRow& l : table)   // what is kept of a step and its rows' best ids are of lists that are there
     if (l.role != ListRole::Step && l.role != ListRole::Tree)
       CHECK(std::ranges::any_of(table, [&](const ListRow& s) {

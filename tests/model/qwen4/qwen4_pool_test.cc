@@ -14,6 +14,7 @@
 
 #include "check.h"
 #include "golden/family_run.h"
+#include "model/qwen4/expert_forms.h"
 #include "model/qwen4/tensors.h"
 #include "mqb/serve/host_table.h"
 #include "model/qwen4/plan.h"
@@ -71,13 +72,11 @@ int main(int argc, char** argv) {
           };
           const auto settle = [&](const model::CopyAsk& a, std::span<const size_t> spare) {
             const q4::Model m = q4::model_of(checkpoint.facts(), a, cards);
-            std::array<size_t, model::kQ4TpCards> room{};
-            for (uint32_t r = 0; r < cards; ++r) room[r] = mqb::serve::total(q4::least(m, r)) + spare[r];
-            Rest x{.s = q4::settle(m, dir, room, 0), .trees = m.trees};   // 0: host memory is no limit
-            const model::Qwen4ExpDesc one = cards > 1 ? model::q4_tp_card(m.desc, 0) : m.desc;
+            Rest x{.s = q4::settle(m, dir, spare, 0), .trees = m.trees};   // 0: host memory is no limit
+            const mqb::experts::Facts experts = q4::routed_of(m.desc, cards);
             const mqb::experts::Segment seg = model::qwen4::pool_seg(m.desc, cards > 1, m.head);
             for (uint32_t r = 0; r < cards; ++r) {
-              const double host = x.s.tier.empty() ? 0 : double(model::qwen4::host_bytes(x.s.tier[r], one)), lent = double(seg.bytes[r]) * x.s.pool.borrow;
+              const double host = x.s.tier.empty() ? 0 : double(mqb::experts::host_bytes(experts, r, cards, x.s.tier[r])), lent = double(seg.bytes[r]) * x.s.pool.borrow;
               x.off += std::max(0.0, host - lent) / 1e9;   // of them the read ahead's buffers hold some
             }
             return x;

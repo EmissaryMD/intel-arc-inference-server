@@ -22,6 +22,7 @@ struct ListRecorder final : Recorder {
   KernelSet& kernels;
   void run(const Binding& b, const ArgList& a) override { run_list(kernels, Launch{list}, b, a.all()); }
   void copy(void* dst, const void* src, size_t bytes) override { list.copy(dst, src, bytes); }
+  void fill(void* dst, uint32_t word, size_t bytes) override { list.fill(dst, word, bytes); }
   void signal(ze_event_handle_t e) override { list.barrier_signal(e); }
   void wait(ze_event_handle_t e) override { list.wait_event(e); }
 };

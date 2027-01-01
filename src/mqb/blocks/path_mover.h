@@ -13,6 +13,7 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "mqb/blocks/row_moves.h"
+#include "mqb/speculation/chat_pieces.h"
 
 namespace mqb::blocks {
 
@@ -28,6 +29,9 @@ class PathMover {
   void ring(std::vector<void*> buffers, size_t row_bytes, uint32_t rows, uint32_t stride);
   // The row of position p lies in the page the request holds for it.
   void pool(std::vector<void*> buffers, size_t row_bytes);
+  // ... of layers' rows (mnemosyne::PoolRows::by_layer), those of one size together. Rows that stand for several positions are
+  // blocks().
+  void pool(std::span<const speculation::CardRows> tensors);
   // The rows of a step by their list row.
   void step(std::vector<void*> buffers, size_t row_bytes);
   // The rows of a request's run by their place in it, in buffers of its own. `half`: they are one of two halves that a

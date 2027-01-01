@@ -49,7 +49,7 @@ struct Card {
   const model::ModelDesc& d;
   Baked k;
   uint32_t seqs, cap;
-  model::q38::KvLayout kv;
+  mqb::mnemosyne::PoolRows kv;
   mqb::mnemosyne::KvPool pool;
   mqb::blocks::BatchLayout lay;
   std::vector<uint32_t> table;   // the device's: every request's region of kv_pages(cap) entries
@@ -57,7 +57,7 @@ struct Card {
   KeptPaths::Rows rows;
   mqb::speculation::TapRows tapped;
   Card(const model::ModelDesc& desc, Baked b, uint32_t n, uint32_t len, uint32_t pages, mqb::mnemosyne::KvCache form)
-      : d(desc), k(b), seqs(n), cap(len), kv(model::q38::kv_layout(pages * kKvPage, desc, desc.fa_layers, form)),
+      : d(desc), k(b), seqs(n), cap(len), kv(model::q38::kv_rows(pages * kKvPage, {model::q38::kv_layers(desc, desc.fa_layers, form)})),
         pool(pages, n, mqb::mnemosyne::kv_pages(len)) {
     lay.slots.assign(n, {len, false});
     const size_t ring = model::q38::PersistentDims::sizes(0, d).conv_ring;
@@ -145,9 +145,9 @@ size_t check_list(Card& c, const std::vector<Run>& runs, std::mt19937& rng) {
       // its K and V (attention_step_prep: kv_base + position), and the keys it reads: before the anchor its request's own, then its path's
       const uint64_t own = c.cache_row(b.kv_base + b.pos);
       for (const auto p : {KeptPaths::kKv, KeptPaths::kKvScales}) {
-        const size_t bytes = p == KeptPaths::kKv ? c.kv.row_bytes() : c.kv.scale_row_bytes();
+        const size_t bytes = c.kv.row_bytes(0, p == KeptPaths::kKv ? mqb::mnemosyne::RowOf::K : mqb::mnemosyne::RowOf::KScales);
         if (bytes == 0) continue;
-        part(p, i, own * bytes, bytes, 0, 1, 0, size_t(c.kv.max_len) * bytes);
+        part(p, i, own * bytes, bytes, 0, 1, 0, size_t(c.kv.positions()) * bytes);
       }
       uint32_t a = i;
       for (uint32_t e = x.depth + 1; e-- > 0; a = r.parent[a]) CHECK(x.path[e] == a);

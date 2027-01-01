@@ -24,11 +24,12 @@ class Card final : public FamilyCard {
   Card(l0::Context& ctx, const D& desc, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const CopyAsk& ask,
        const CardSeat& seat);
   ~Card() override;
-  // The weights are loaded by share().to_load(), then loaded().
+  // The weights are filled over to_load(), then loaded().
   Share& share() { return share_; }
+  mqb::loader::Table& to_load() { return share_.to_load(); }
   void loaded() { share_.loaded(); }
 
-  std::span<const ListRow> lists() const override { return lists_.table.rows; }
+  std::span<const ListRow> lists() const override { return lists_.rows; }
   std::vector<ListWords> words(const ListKey& key) override;
   uint32_t record(const ListKey& key, uint32_t reach, l0::CmdList& into) override;
   PageTable page_table() override;
@@ -47,10 +48,10 @@ class Card final : public FamilyCard {
   void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override;
   mqb::prefill::PromptUnits& prompt_units(const PromptLists& prompt) override;
   mqb::speculation::Taps& taps() override { return taps_; }
-  Memory memory() const override { return share_.size.memory(); }
+  Memory memory() const override { return share_.size.all; }
 
  private:
-  const ListRow& row(const ListKey& key) const { return lists_.table.rows.at(key.list); }
+  const ListRow& row(const ListKey& key) const { return lists_.rows.at(key.list); }
   void write_rows(mqb::blocks::BatchRow* to, const StepRun& run, uint32_t far) const;
 
   Share share_;

@@ -58,6 +58,7 @@ enum class Wait : uint32_t {
   Pair,             // every lane two words (experts_step_table_finish_mail)
   Rotation,         // an int3 layer's rotation (experts_rotate_int3_h), two words twice, a step's rows or a prompt chunk's
 };
+constexpr uint32_t words_a_lane(Wait kind) { return kind == Wait::Pair || kind == Wait::Rotation ? 2 : 1; }   // of cards/mail.h's boxes
 constexpr Wait flag_wait(uint32_t rows) { return rows <= 3 ? Wait::FlagFew : Wait::FlagRows; }
 constexpr Wait tail_wait(uint32_t chunks) { return chunks <= 16 ? Wait::FlagTail : Wait::FlagTailWide; }
 // Microseconds a round: the slowest kernel and row count of the kind.

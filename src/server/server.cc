@@ -1202,6 +1202,26 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
   return std::make_unique<grammar::Constraint>(g, impl_->tokens);
 }
 
+namespace {
+// Whether the client's own text shows one of these markers: it then describes the tools and the calls' format itself and reads
+// the calls out of the content. An assistant's message does not count, structured calls or text: what a model once wrote by
+// mistake would allow it from there on.
+bool shows(const nlohmann::ordered_json& messages, std::span<const std::string> markers) {
+  const auto holds = [&](const nlohmann::ordered_json& text) {
+    return text.is_string() && std::ranges::any_of(markers, [&](const std::string& m) {
+      return text.get_ref<const std::string&>().contains(m);
+    });
+  };
+  return std::ranges::any_of(messages, [&](const nlohmann::ordered_json& m) {
+    if (!m.is_object() || !m.contains("content") || m.value("role", "") == "assistant") return false;
+    const nlohmann::ordered_json& content = m.at("content");
+    return holds(content) || (content.is_array() && std::ranges::any_of(content, [&](const nlohmann::ordered_json& part) {
+             return part.is_object() && part.contains("text") && holds(part.at("text"));
+           }));
+  });
+}
+}  // namespace
+
 void Server::tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s,
                                const SeenIds& seen) {
   using C = Request::ToolChoice;
@@ -1236,6 +1256,10 @@ void Server::tool_choice_setup(const Request& r, const std::string& prompt, Text
       text.ruled = true;
     }
   }
+  // Tools the request does not offer cannot be called: as none, for a format whose calls have markers, unless the client's
+  // text shows the format. Its history may hold calls.
+  const std::vector<std::string> markers = format.call_markers();
+  if (choice == C::Auto && !messages && !may_call(r) && !shows(r.messages, markers)) choice = C::None;
   if (choice == C::Auto) return;
   // none: no call at all. A call that closes the thinking it stands in is none either: the server then writes the required
   // one.
@@ -1243,13 +1267,13 @@ void Server::tool_choice_setup(const Request& r, const std::string& prompt, Text
   // Calls that are messages have no marker of one id: under none a message to a tool is read as content.
   if (choice == C::None && messages) text.parser->set_parse_calls(false);
   if (choice == C::None) {
-    for (const std::string& marker : format.call_markers())
+    for (const std::string& marker : markers)
       if (const std::vector<uint32_t> ids = deps_.tok.encode(marker); ids.size() == 1) text.banned.push_back(ids[0]);
   } else if (choice == C::Named || !messages) {
     text.opener = std::make_unique<ToolOpener>(format, prompt, name, budget != 0);
   }
-  if (choice != C::None && (!text.opener || text.opener->banned().empty())) return;
-  s.ban(text.banned);
+  if (choice == C::None ? text.banned.empty() : !text.opener || text.opener->banned().empty()) return;
+  s.ban(text.banned, /*asked=*/r.tool_choice != C::Auto);
 }
 
 std::vector<uint32_t> Server::tool_open_ids(TextRouter& text) {

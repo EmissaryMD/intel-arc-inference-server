@@ -25,8 +25,8 @@
 namespace model::qwen4 {
 
 struct Copy {
-  // A copy on `cards`. It shares the n-gram table in host memory, its reader and the embedding with a copy of the same
-  // checkpoint that lives in the process, and the experts that are not on a card where both leave the same ones there.
+  // A copy on `cards`. It shares the n-gram table in host memory and its reader with a copy of the same checkpoint that lives
+  // in the process.
   static std::shared_ptr<Copy> on(std::span<l0::Context* const> cards, const CheckpointFacts& checkpoint,
                                   const CopyAsk& ask, std::span<const CardSeat> seats);
   Copy(std::span<l0::Context* const> cards, const CheckpointFacts& checkpoint, const CopyAsk& ask,
@@ -48,8 +48,7 @@ struct Copy {
 
   Model model;
   std::string dir;
-  std::array<size_t, kQ4TpCards> room{};   // the bytes each card's share may take
-  Settled settled;                         // and what it does with them
+  Settled settled;                         // what it does with the bytes each card has beside the least of its share
   Q4LoadedModel loaded;
   std::vector<l0::Context*> ctx;
   std::vector<Rows> rows;   // [requests]; empty: the rows are pinned in host memory, or the model has none
@@ -63,8 +62,8 @@ struct Copy {
   std::vector<uint32_t*> rotation;
 
  private:
-  Q4LoadedModel load(std::span<l0::Context* const> cards, std::span<const CardSeat> seats,
-                             std::span<const std::shared_ptr<const Copy>> alive);
+  Q4LoadedModel load(std::span<l0::Context* const> cards, const CopyAsk& ask, std::span<const CardSeat> seats,
+                     std::span<const std::shared_ptr<const Copy>> alive);
 };
 
 }  // namespace model::qwen4

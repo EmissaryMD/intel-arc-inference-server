@@ -37,17 +37,6 @@ std::array<CardRows, 2> rings(const Share& s, uint32_t request, const Inkling2Vi
 }
 }  // namespace
 
-// The pool's rows of every full visit's keys, then values, then their scales.
-std::vector<CardRows> kv_tensors(const Share& s) {
-  const size_t row = s.part.kv_n() * (s.shape.kv8 ? 1 : kBf16), scale = s.shape.kv8 ? s.part.kv_heads() * kBf16 : 0;
-  const auto of = [&](const Buffer& mem, size_t row_bytes) -> std::vector<mqb::speculation::LayerRows> {
-    return {{.first = {.base = mem ? mem->as<uint8_t>() : nullptr, .row_bytes = row_bytes},
-             .layers = s.desc.full_visits, .apart = s.kv_rows() * row_bytes}};
-  };
-  return mqb::speculation::layer_tensors(
-      {of(s.kv.full_k, row), of(s.kv.full_v, row), of(s.kv.full_k_scale, scale), of(s.kv.full_v_scale, scale)});
-}
-
 void state_pieces(const Share& s, uint32_t request, uint32_t pos, bool load, const std::byte* image,
                   std::vector<CopyPiece>& out) {
   const L host(s.desc, s.part, s.part.cards), own(s.desc, s.part, 1);

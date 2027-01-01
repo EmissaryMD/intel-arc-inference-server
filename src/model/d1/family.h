@@ -13,7 +13,7 @@ class Family final : public ModelFamily {
  public:
   const FamilyInfo& info() const override;
   bool takes(const CheckpointFacts& checkpoint) const override;
-  CrossingAsk crossings(const CopyAsk&, uint32_t) const override { return {}; }
+  CrossingAsk crosses(const CopyAsk&, uint32_t) const override { return {}; }
   FamilyCard::Memory plan(const CheckpointFacts& checkpoint, const CopyAsk& ask, uint32_t rank,
                           uint32_t cards) const override;
   std::vector<std::unique_ptr<FamilyCard>> cards(std::span<l0::Context* const> ctx, const CheckpointFacts& checkpoint,

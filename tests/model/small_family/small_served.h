@@ -55,10 +55,13 @@ struct Server {
     bool warm = true;                       // MqbServed::warm, as the programs do
     uint32_t queue = 64;                    // requests that may wait, a copy
     uint32_t far = 0;                       // where the family's rows change their form (Options::far)
+    bool whole_experts = false, host_experts = false;   // Options'
+    bool word_boxes = false;                // the family's crossing (Options::word_boxes)
+    bool projects = false;                  // the drafter's (SmallDrafter::Options)
     bool recompute = false;                 // no answer's rows are taken up again (--deterministic)
   };
   Server(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests, Form f)
-      : form(f), family({.defers = f.defers, .far = f.far, .tree_kernels = f.tree_kernels}), model(f.kv), kind({.kv = f.kv, .window = 512}) {
+      : form(f), family({.defers = f.defers, .whole_experts = f.whole_experts, .host_experts = f.host_experts, .far = f.far, .word_boxes = f.word_boxes, .tree_kernels = f.tree_kernels}), model(f.kv), kind({.kv = f.kv, .window = 512, .projects = f.projects}) {
     const model::CopyAsk ask = model::settled(family.info(), {.max_len = f.length, .requests = requests,
                                               .pool_pages = f.pages != 0 ? f.pages : 2 * requests + 2, .kv = f.kv,
                                               .draft_trees = f.trees, .deterministic = false, .media = true}, cards);

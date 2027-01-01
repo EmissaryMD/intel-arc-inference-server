@@ -1,10 +1,11 @@
-// flash_split_rule_test - the prompt pass's split rule on the host (model/qwen38/attn.h): the span count, the span
-// the rule takes at Qwen3.8's heads and a tp card's, the int8 forms it picks, and where the passes cut at the grid.
+// flash_split_rule_test - how Qwen3.8's prompt pass reads the keys (mqb/blocks/attention_reads.h, model/qwen38/attn.h) on the host: the
+// span count, which chunks read in spans on one card and on a card of two, the int8 forms they pick, and a longer chunk's launches; and
+// the spans a chunk is cut into where they follow its rows and depth.
 //
 // A split chunk of C rows at `pos` runs one work-group a span of kFoldSpan keys over [0, pos + C), its partials in
 // their own scratch (PrefillScratch::pf_split_buffer), planned for every span of the deepest chunk of kSplitMaxRows
 // rows: PrefillScratchDims::sizes' pf_split holds them at the default and the trained context, one card and a tp card.
-// The rule splits every chunk of at most kSplitMaxRows rows from kSplitMinPos at those heads, and never at any other.
+// Every chunk of at most 128 rows from position 1,024 on reads in spans (the settings' prompt.key_spans).
 // Also what step_pass takes (step.h, pass_error): two parts of one request with the copy of its state between them, and
 // not without it, past the end of its context, or with a gap in its positions.
 #include <array>
@@ -21,8 +22,9 @@
 #include "model/qwen38/step.h"
 #include "model/qwen38/buffer_sizes.h"
 #include "mqb/mnemosyne/kv_form.h"
-using model::q38::FlashSplit;
 using model::q38::kFoldSpan;
+using mqb::blocks::PromptReads;
+using mqb::blocks::SpanCut;
 
 namespace {
 void check_parts() {
@@ -51,11 +53,21 @@ int main() {
   check_parts();
   setenv("B70_EXTRA_KERNELS", "0", 1);   // the launches of every variant's own binary, whatever the build holds beside it
   static_assert(kFoldSpan > 0 && kFoldSpan % 64 == 0);
-  CHECK_EQ(model::q38::flash_split_count(0, 1, kFoldSpan), 1u);
-  CHECK_EQ(model::q38::flash_split_count(kFoldSpan - 16, 16, kFoldSpan), 1u);   // the last key is span 0's last
-  CHECK_EQ(model::q38::flash_split_count(kFoldSpan - 16, 17, kFoldSpan), 2u);
-  CHECK_EQ(model::q38::flash_split_count(32768, 16, 2048), 17u);
-  CHECK_EQ(model::q38::flash_split_count(32768, 16, 0), 1u);
+  CHECK_EQ(SpanCut::count(1, kFoldSpan), 1u);
+  CHECK_EQ(SpanCut::count(kFoldSpan, kFoldSpan), 1u);   // the last key is span 0's last
+  CHECK_EQ(SpanCut::count(kFoldSpan + 1, kFoldSpan), 2u);
+  CHECK_EQ(SpanCut::count(32768 + 16, 2048), 17u);
+  // Spans cut from the chunk: as many as fill the card's groups, at least two and at most 16, of whole tiles of 64 keys.
+  const PromptReads own = PromptReads::of(model::kMuse15, 2, {});
+  CHECK_EQ(own.span(4096, 1, 1, true), 320u);        // 4,097 keys in 16
+  CHECK_EQ(own.span(32768, 128, 1, true), 8256u);    // 32,896 keys in 4
+  CHECK_EQ(own.span(32768, 384, 1, true), 16576u);   // 33,152 keys in 2
+  CHECK_EQ(own.span(32768, 385, 1, true), 0u);
+  CHECK_EQ(own.span(4095, 1, 1, true), 256u);        // the chunk's own row reaches position 4,096
+  CHECK_EQ(own.span(4094, 1, 1, true), 0u);
+  CHECK_EQ(own.span(32768, 128, 1, false), 0u);      // they would round by the chunk
+  CHECK_EQ(own.launch({.chunk = 4096}, 0, 4096).rows, 512u);
+  CHECK_EQ(own.launch({.chunk = 700}, 512, 188).rows, 188u);
 
   const model::ModelDesc& one = model::qwen38();
   const model::ModelDesc& tp = model::tp_card_desc(one);
@@ -64,6 +76,8 @@ int main() {
   other.fa_kv_heads = 2;
   CHECK(model::q38::flash_fold_heads(one) && model::q38::flash_fold_heads(tp) && !model::q38::flash_fold_heads(other));
 
+  // every chunk rounds alike
+  const auto alike = [](mqb::prefill::Pass pass) { return mqb::blocks::PromptForms::of(model::kQwen38, 1, pass, true); };
   // {pos, C, the span the rule takes}: every chunk of at most kSplitMaxRows rows from 1024 keys, at any depth.
   struct Case {
     uint32_t pos, C, span;
@@ -73,19 +87,18 @@ int main() {
                         {131072, 16, kFoldSpan}, {131072, 64, kFoldSpan}, {131072, 128, kFoldSpan},
                         {262016, 128, kFoldSpan},
                         {1023, 16, 0},           {1024, 16, kFoldSpan},   {32768, 129, 0}};
-  model::q38::set_flash_split_for_test(FlashSplit::Auto);
+  const auto span_of = [](const model::ModelDesc& d, uint32_t pos, uint32_t C) { return model::q38::prompt_reads(d).span(pos, C, d.fa_kv_heads, false); };
   for (const model::ModelDesc* d : {&one, &tp})
     for (const Case& c : cases) {
-      const uint32_t span = model::q38::flash_split_span(*d, c.pos, c.C);
+      const uint32_t span = span_of(*d, c.pos, c.C);
       std::printf("%u / %u heads, pos %6u, %3u rows: span %u (%u spans)\n", d->fa_q_heads, d->fa_kv_heads, c.pos, c.C,
-                  span, model::q38::flash_split_count(c.pos, c.C, span));
+                  span, span ? SpanCut::count(c.pos + c.C, span) : 0);
       CHECK_EQ(span, c.span);
       // int8 KV: up to 64 rows the split reads the int8 rows in place; l0-int8 scores by int8 split or whole
-      CHECK_EQ(model::q38::kv8_split_in_place(*d, c.pos, c.C), span != 0 && c.C <= 64);
-      CHECK(model::q38::kv8_int8_scores(*d, mqb::prefill::Pass::L0Int8, c.pos, c.C));
-      CHECK(!model::q38::kv8_int8_scores(*d, mqb::prefill::Pass::L0, c.pos, c.C));
-      CHECK_EQ(model::q38::flash_split_span(other, c.pos, c.C), 0u);
-      CHECK(!model::q38::kv8_int8_scores(other, mqb::prefill::Pass::L0Int8, c.pos, c.C));
+      CHECK_EQ(model::q38::prompt_reads(*d).as_they_lie(c.C), c.C <= 64);
+      CHECK(model::q38::kv8_int8_scores(*d, alike(mqb::prefill::Pass::L0Int8), c.C));
+      CHECK(!model::q38::kv8_int8_scores(*d, alike(mqb::prefill::Pass::L0), c.C));
+      CHECK(!model::q38::kv8_int8_scores(other, alike(mqb::prefill::Pass::L0Int8), c.C));
     }
   // The planned partials hold the deepest split chunk's spans: the unnormalised O, m and l of every span of
   // [0, len) at kSplitMaxRows rows (attn.cc spans_of), at 2048 and 4096-row caps, the default and trained context.
@@ -93,20 +106,11 @@ int main() {
     for (const uint32_t len : {32768u, 65536u, 262144u})
       for (const uint32_t cap : {2048u, 4096u}) {
         const uint32_t C = model::q38::kSplitMaxRows, pos = len - C;
-        const size_t n = model::q38::flash_split_count(pos, C, model::q38::flash_split_span(*d, pos, C));
+        const size_t n = SpanCut::count(len, span_of(*d, pos, C));
         CHECK_EQ(n, size_t(len / kFoldSpan));
         CHECK(model::q38::PrefillScratchDims::sizes(len, *d, cap).pf_split >= n * d->fa_q_heads * C * (256 + 2) * 4);
       }
   CHECK_EQ(model::q38::PrefillScratchDims::sizes(65536, other, 2048).pf_split, size_t(0));
-  // On: from pos 0 (one span), at most kSplitMaxRows rows; Off: never.
-  model::q38::set_flash_split_for_test(FlashSplit::On);
-  CHECK_EQ(model::q38::flash_split_span(one, 0, 16), kFoldSpan);
-  CHECK_EQ(model::q38::flash_split_span(one, 32768, 128), kFoldSpan);
-  CHECK_EQ(model::q38::flash_split_span(one, 32768, 129), 0u);
-  model::q38::set_flash_split_for_test(FlashSplit::Off);
-  CHECK_EQ(model::q38::flash_split_span(one, 32768, 16), 0u);
-  model::q38::set_flash_split_for_test(FlashSplit::Auto);
-
   // The launches of a whole chunk: {heads, pos, C, backend, cache, paged, launches}.
   struct Launches {
     const model::ModelDesc* d;
@@ -118,21 +122,20 @@ int main() {
   };
   using enum mqb::prefill::Pass;
   using enum mqb::mnemosyne::KvCache;
-  const uint32_t deep = model::q38::kDeepLaunchPos;
+  constexpr uint32_t deep = 36864;
   for (const Launches& c : {
            Launches{&one, 0, 4096, L0, Bf16, false, 1}, {&one, deep - 4096, 4096, L0, Bf16, false, 1},
            {&one, deep, 4096, L0, Bf16, false, 4}, {&one, deep, 4096, L0, Int8, false, 4},
            {&one, deep, 1100, L0, Bf16, false, 2},
            {&one, 0, 16384, L0Int8, Int8, false, 2}, {&one, 32768, 16384, L0Int8, Int8, false, 3},   // 8192, 2 x 4096
-           {&one, 65536, 16384, L0Int8, Int8, false, 4}, {&one, model::q38::kDeepInt8Pos, 8192, L0Int8, Int8, false, 8},
+           {&one, 65536, 16384, L0Int8, Int8, false, 4}, {&one, 90112, 8192, L0Int8, Int8, false, 8},
            {&one, 65536, 4096, L0, Bf16, true, 1}, {&one, 65536, 4096, L0, Int8, true, 1},   // paged: the 8-row walk
-           {&one, 131072, 4096, L0, Bf16, true, 1}, {&one, model::q38::kPagedInt8Pos, 4096, L0, Int8, true, 2},
+           {&one, 131072, 4096, L0, Bf16, true, 1}, {&one, 81920, 4096, L0, Int8, true, 2},
            {&tp, 131072, 4096, L0, Int8, true, 1},
-           {&one, 0, 4096, L0Int8, Int8, true, 2}, {&one, model::q38::kPagedPairPos, 4096, L0Int8, Int8, true, 4},
+           {&one, 0, 4096, L0Int8, Int8, true, 2}, {&one, 24576, 4096, L0Int8, Int8, true, 4},
            {&tp, 65536, 4096, L0, Bf16, false, 1}, {&tp, 65536, 4096, L0, Int8, true, 1},
-           {&tp, 0, 16384, L0Int8, Int8, false, 8}, {&tp, 0, 4096, L0Int8, Int8, true, 2},
-           {&other, 65536, 4096, L0, Bf16, false, 1}}) {
-    const size_t n = model::q38::attn_chunk_launches(*c.d, c.C, c.b, c.pos, c.kv, c.paged);
+           {&tp, 0, 16384, L0Int8, Int8, false, 8}, {&tp, 0, 4096, L0Int8, Int8, true, 2}}) {
+    const size_t n = model::q38::attn_chunk_launches(*c.d, c.C, c.b == mqb::prefill::Pass::L0Int8, c.pos, c.kv, c.paged);
     std::printf("%u / %u heads, pos %6u, %5u rows%s: %zu launches\n", c.d->fa_q_heads, c.d->fa_kv_heads, c.pos, c.C,
                 c.paged ? ", paged" : "", n);
     CHECK_EQ(n, c.n);
@@ -141,23 +144,26 @@ int main() {
   // Launches of one wave, in a build that holds the walk's second binary for them: from their position on, a chunk's
   // last launch its rest; none without it, and none on int8 scores.
   const auto wave_rows = [&](uint32_t pos, uint32_t left, uint32_t C, bool built, bool int8_scores) {
-    return model::q38::attn_launch_rows(one, pos, left, Bf16, int8_scores, true, model::q38::attn_wave_from(built, C));
+    return model::q38::prompt_reads(one).launch({.pages = true, .int8 = int8_scores, .int8_scores = int8_scores, .wave = built, .chunk = C}, pos, left).rows;
   };
-  CHECK_EQ(wave_rows(model::q38::kWavePos, 4096, 4096, true, false), model::q38::kWaveRows);
-  CHECK_EQ(wave_rows(model::q38::kWavePos + 3840, 256, 4096, true, false), 256u);
-  CHECK_EQ(wave_rows(model::q38::kWavePos - 4096, 4096, 4096, true, false), 4096u);
-  CHECK_EQ(wave_rows(model::q38::kWavePos, 2048, 2048, true, false), 2048u);
-  CHECK_EQ(wave_rows(model::q38::kPagedInt8Pos, 2048, 2048, true, false), model::q38::kWaveRows);
+  CHECK_EQ(wave_rows(32768, 4096, 4096, true, false), 320u);
+  CHECK_EQ(wave_rows(32768 + 3840, 256, 4096, true, false), 256u);
+  CHECK_EQ(wave_rows(32768 - 4096, 4096, 4096, true, false), 4096u);
+  CHECK_EQ(wave_rows(32768, 2048, 2048, true, false), 2048u);
+  CHECK_EQ(wave_rows(81920, 2048, 2048, true, false), 320u);
   CHECK_EQ(wave_rows(131072, 4096, 4096, false, false), 4096u);
   CHECK_EQ(wave_rows(131072, 4096, 4096, true, true), 1024u);
 
-  // l0-int8's short chunks take the bf16 linears, unless every chunk is to round alike.
-  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 384, 1, false) == mqb::prefill::Pass::L0Int8);
-  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 320, 1, false) == mqb::prefill::Pass::L0);
-  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 320, 2, false) == mqb::prefill::Pass::L0Int8);
-  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 256, 2, false) == mqb::prefill::Pass::L0);
-  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0Int8, 256, 2, true) == mqb::prefill::Pass::L0Int8);
-  CHECK(model::q38::dense_mlp_backend(mqb::prefill::Pass::L0, 320, 1, true) == mqb::prefill::Pass::L0);
+  // l0-int8's short chunks take the bf16 linears and scores, unless every chunk is to round alike.
+  using mqb::blocks::PromptForms;
+  for (const model::ProductKind kind : {model::ProductKind::Linears, model::ProductKind::Scores}) {
+    CHECK(PromptForms::of(model::kQwen38, 1, L0Int8).int8(kind, 384));
+    CHECK(!PromptForms::of(model::kQwen38, 1, L0Int8).int8(kind, 320));
+    CHECK(PromptForms::of(model::kQwen38, 2, L0Int8).int8(kind, 320));
+    CHECK(!PromptForms::of(model::kQwen38, 2, L0Int8).int8(kind, 256));
+    CHECK(PromptForms::of(model::kQwen38, 2, L0Int8, true).int8(kind, 256));
+    CHECK(!PromptForms::of(model::kQwen38, 1, L0, true).int8(kind, 320));
+  }
   std::puts("flash_split_rule_test OK");
   return 0;
 }

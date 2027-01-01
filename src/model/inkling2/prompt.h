@@ -67,6 +67,7 @@ class Units final : public mqb::prefill::PromptUnits {
     bool none = false;            // the unit is the first half of the attention or the experts
     const void* part = nullptr;   // fp32 [rows][hidden]
     void* sum = nullptr;
+    std::optional<uint32_t> only{};   // the one card that has a part; nothing: every card has one
     bool more = false;            // the rest of the part is recorded while the rows other cards add cross
     std::vector<cross::Range> ranges{};
     size_t late = 0;              // the ranges from here on are read by the k and v products alone (0: none)
@@ -101,7 +102,7 @@ class Units final : public mqb::prefill::PromptUnits {
   void arrive(const mqb::prefill::Chunk& chunk, Walk& w, uint32_t point, At& at);
   void send(const mqb::prefill::Chunk& chunk, Walk& w, uint32_t point, Crossing x, At& at);
   std::optional<Crossing> record(const mqb::prefill::Chunk& chunk, Walk& w);
-  Fiber::Crossing sum_of(const mqb::prefill::Chunk& chunk, const Walk& w, uint32_t point) const;
+  Fiber::Crossing sum_of(const mqb::prefill::Chunk& chunk, const Walk& w, uint32_t point, std::optional<uint32_t> only) const;
 
   Share& s_;
   l0::CmdList& list_;

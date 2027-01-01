@@ -1,5 +1,7 @@
 #include "mqb/engine/copy_seats.h"
 
+#include <algorithm>
+
 namespace mqb::engine {
 
 CopySeats::CopySeats(std::span<l0::Context* const> ctx) : ctx_(ctx.begin(), ctx.end()) {}
@@ -68,6 +70,22 @@ std::optional<std::string> CopySeats::failed(uint32_t card) const {
     if (p->mail)
       if (const auto f = p->mail->failed(card)) return f->what();
   return std::nullopt;
+}
+
+void CopySeats::read_failures() {
+  for (const auto& p : parts_)
+    if (p->mail) p->mail->read_failures();
+}
+
+bool CopySeats::words() const {
+  return std::ranges::any_of(parts_, [](const auto& p) { return p->mail && p->mail->words(); });
+}
+
+uint64_t CopySeats::left() {
+  uint64_t n = 0;
+  for (const auto& p : parts_)
+    if (p->mail) n += p->mail->left();
+  return n;
 }
 
 void CopySeats::zero() {

@@ -11,6 +11,7 @@
 //   Rest       the block behind it
 //   Whole      the residual and the block of a chunk whose rows are not split
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "model/qwen4/qwen4exp.h"
@@ -32,6 +33,9 @@ struct ChunkShape {
   uint32_t scratch = 0;   // the rows the call's scratch is laid out for
   // The card has a copy engine; an int3 layer's rotation has the kernels of its two parts.
   bool overlap = true, rotation = true;
+  // The experts' launches may take the rows of every chunk of the walk: their route rows lie side by side, and the experts are a
+  // unit of their own.
+  bool together = false;
 };
 std::vector<ChunkUnit> chunk_units(const Qwen4ExpDesc& one, const ChunkShape& chunk);
 // The facts of those units, one each.

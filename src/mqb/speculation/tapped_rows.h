@@ -86,6 +86,14 @@ class TappedPrompts {
   // null: the drafter reads none of them.
   uint32_t row(const prefill::Part& part) const { return mem_.empty() ? kNone : row_[index(part)]; }
   uint8_t* at(const prefill::Chunk& chunk, const prefill::Part& part) const;
+  // The chunk's rows that a drafter reads, a run of them a part: their numbers in the chunk, the first one's in the lane's memory,
+  // and that row.
+  struct Tap {
+    fiber::UbersMeerFiber::Rows rows{};
+    uint32_t at = 0;
+    uint8_t* to = nullptr;
+  };
+  std::vector<Tap> of(const prefill::Chunk& chunk) const;
   // They, for the drafter's launches (PromptUnits::staged), and `scratch` that the chunk needs no more.
   prefill::PromptUnits::Staged staged(const prefill::Chunk& chunk, const prefill::Part& part, void* scratch,
                                       size_t scratch_bytes) const;

@@ -22,23 +22,19 @@ static_assert(sizeof(Control::wide_cur) == kStepRows * kWord);
 Card::Card(l0::Context& ctx, const D& desc, std::shared_ptr<const mqb::loader::Checkpoint> checkpoint, const CopyAsk& ask,
            const CardSeat& seat)
     : share_(ctx, desc, std::move(checkpoint), shape_of(ask, seat.cards), {seat.rank, seat.cards}),
-      lists_(lists_of(ask, seat.cards)), decode_(share_, seat.landings), taps_(share_, decode_, lists_.table.rows),
+      lists_(lists_of(share_.shape.kv8, mqb::andermatt::lists_ask(ask, kInkling2, seat.cards))), decode_(share_, seat.landings),
+      taps_(share_, decode_, lists_.rows),
       best_host_(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kStepRows) * kBest * 8)) {
   if (!share_.shape.trees) return;
   pages_.resize(ask.requests);
-  std::vector<void*> rings, keys, scales;
-  const View first = share_.view(0);
-  for (const Inkling2Visit& v : desc.visits) {
-    const Share::Cache c = share_.cache(v, first);
-    std::vector<void*>& of = v.window ? rings : keys;
-    of.insert(of.end(), {c.k, c.v});
-    if (c.ks) scales.insert(scales.end(), {c.ks, c.vs});
-  }
+  std::vector<void*> rings;
   const size_t row = share_.part.kv_n() * kBf16;
+  for (const Inkling2Visit& v : desc.visits)
+    if (v.window)
+      for (const Buffer* const ring : {&share_.state.ring_k, &share_.state.ring_v}) rings.push_back(at(*ring, size_t(v.kv_slot) * kRing * row));
   mover_ = mqb::blocks::PathMover::make(ctx);
   mover_->ring(std::move(rings), row, kRing, uint32_t(share_.ring_stride() / row));
-  mover_->pool(std::move(keys), share_.shape.kv8 ? row / kBf16 : row);
-  if (!scales.empty()) mover_->pool(std::move(scales), share_.part.kv_heads() * kBf16);
+  mover_->pool(share_.full.by_layer(share_.full_at(), 0));
   share_.step_taps.moved_by(*mover_);
   (void)mover_->tables();
 }
@@ -54,7 +50,7 @@ std::vector<ListWords> Card::words(const ListKey& key) {
   if (r.role == ListRole::Keep) {
     if (r.most == 0) return {};
     std::vector<ListWords> w{{&c.keep, &h.keep, sizeof(KeepWords)}};
-    if (key.list == lists_.keep_tree) {
+    if (lists_.form<Form>(key) == Form::KeepTree) {
       w.push_back({c.keep_tree, h.keep_tree, sizeof(Words::keep_tree)});
       const mqb::blocks::RowMover::Tables t = mover_->tables();
       w.push_back({t.card, t.host, t.bytes});
@@ -83,7 +79,7 @@ uint32_t Card::record(const ListKey& key, uint32_t reach, l0::CmdList& into) {
   (void)reach;
   const ListRow& r = row(key);
   const Into to{into};
-  const bool tree = r.role == ListRole::Tree || key.list == lists_.keep_tree;
+  const bool tree = r.role == ListRole::Tree || lists_.form<Form>(key) == Form::KeepTree;
   const View view = share_.view(r.most == 0 ? key.requests[0] : 0);
   if (r.role == ListRole::Best) {
     decode_.best(to, r.rows);
@@ -94,7 +90,7 @@ uint32_t Card::record(const ListKey& key, uint32_t reach, l0::CmdList& into) {
   } else {
     View v = view;
     if (r.most != 0) v.ctl = &share_.card_words().step;
-    decode_.step(to, {.rows = r.rows, .runs = lists_.runs(key.list), .tree = tree, .candidates = !r.logits || r.both, .logits = r.logits, .far = r.reads_far(),
+    decode_.step(to, {.rows = r.rows, .runs = runs_of(r), .tree = tree, .candidates = !r.logits || r.both, .logits = r.logits, .far = r.reads_far(),
                       .own_rows = r.most == 0 && r.reads_far() ? share_.card_words().own_rows[key.requests[0]] : nullptr}, v);
     if (r.kept) decode_.keep(to, view, r.rows, r.kept);   // one row has one way to be kept
   }
@@ -205,13 +201,13 @@ void Card::keep(std::span<const Kept> kept, std::vector<ListKey>& run) {
       mover_->keep(rows_step_, {.request = k.request}, {});
     }
     if (tree) (void)mover_->stage();   // the list runs for the histories whether a row moves or not
-    const ListKey key{.list = tree ? lists_.keep_tree : lists_.keep_rows};
+    const ListKey key{.list = lists_.find(tree ? Form::KeepTree : Form::KeepRows)};
     if (!std::ranges::contains(run, key)) run.push_back(key);
   }
 }
 
 void Card::path_lists(const ListKey&, std::span<const StepRun>, std::vector<ListKey>& run) const {
-  run.push_back({.list = lists_.keep_tree});
+  run.push_back({.list = lists_.find(Form::KeepTree)});
 }
 
 void Card::no_path(const ListKey&, std::span<const StepRun>) {
@@ -227,7 +223,7 @@ void Card::state_pieces(uint32_t request, uint32_t pos, bool load, bool snapshot
   inkling2::state_pieces(share_, request, pos, load, image, out);
 }
 size_t Card::state_bytes() const { return inkling2::state_bytes(share_); }
-std::vector<mqb::speculation::CardRows> Card::kv_tensors() const { return inkling2::kv_tensors(share_); }
+std::vector<mqb::speculation::CardRows> Card::kv_tensors() const { return share_.full.tensors(share_.full_at()); }
 uint64_t Card::kv_key() const { return share_.shape.kv8 ? 8 : 16; }   // the bits of a cached value
 
 void Card::placed(uint32_t request, uint32_t pos, uint32_t pending) {

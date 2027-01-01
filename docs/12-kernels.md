@@ -379,8 +379,8 @@ layout).
   grid, to the patch embedding.
 - `media_layer_norm` is LayerNorm with weight and bias, eps 1e-6, computed in fp32 and rounded once.
 - `media_qkv` adds the bias, applies the two-axis RoPE to q and k, and stores `[q, k, v][head][patch][72]`.
-- `media_epilogue` is the end of a linear in seven builds: bias only, residual, tanh GELU, exact GELU, layer-scaled residual,
-  bias with SiLU, and the product of one half of the sums with the SiLU of the other.
+- `media_epilogue` is the end of a linear in eight builds: bias only, residual, residual into fp32 rows, tanh GELU, exact GELU,
+  layer-scaled residual, bias with SiLU, and the product of one half of the sums with the SiLU of the other.
 
 ### `media_attn`
 
@@ -538,4 +538,4 @@ source and compiled binaries are byte-identical. Its kernels:
 | `linear/rows_int8_int4_offset.cl` | Muse decode and verify linears, 1 to 16 rows: the int8 codes of her activations times the 4-bit codes as they lie (`i8 x s4 k32` DPAS), exact int32 sums a group of 256 inputs, two fused fp32 steps a group in four fixed parts, then the row's scale. A row's bits are the same in every list |
 | `embedding/int4_offset.cl` | DFlash 2 anchor raw `fractional_q4` embedding gather + mask row fill, target residual tap scatter (`[1, 13, 25, 37, 49]`), and fp32-to-bf16 / bf16-to-fp32 helpers (128 GRF, 0 spills) |
 | `drafter/select.cl` (`MAXR=15`) | Shared DFlash 2 selector kernel extended under `#if MAXR > 8 && !defined(DSPINE)` for 16-row blocks (0 spills; existing `MAXR <= 8` binaries unchanged) |
-| `media/tower_int4_int8.cl` | Muse Glimmer 1.5's vision tower, the kernels of its own: `int4_affine` and `int8_symmetric` gs=32 dequant, the patch embedding's interpolated position rows, the gather into window order and back, q, k and v with their biases and 2D RoPE, the 2x2 spatial merge and the weightless RMSNorm of the image tokens. Its LayerNorm (`media/layer_norm.cl`, `HIDDEN=1536`, eps 1e-5), GELU (`media/epilogue.cl`) and window or full attention (`media/flash_attn.cl`, 96 per head) are the towers' shared kernels |
+| `media/tower_int4_int8.cl` | Muse Glimmer 1.5's vision tower, the kernels of its own: `int4_affine` and `int8_symmetric` gs=32 dequant, the patch embedding's interpolated position rows, the gather into window order (into the bf16 or the fp32 rows of the running sum) and back, q, k and v with their biases and 2D RoPE, the 2x2 spatial merge and the weightless RMSNorm of the image tokens. It keeps the running sum of its 50 blocks in fp32, as one channel grows past 25,000, where a bf16 step is 128 and more. Its LayerNorm (`media/layer_norm.cl`, `HIDDEN=1536`, eps 1e-5, over those rows), GELU (`media/epilogue.cl`) and window or full attention (`media/flash_attn.cl`, 96 per head) are the towers' shared kernels |

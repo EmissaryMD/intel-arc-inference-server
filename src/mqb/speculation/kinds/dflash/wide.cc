@@ -124,7 +124,7 @@ class Packed4 final : public WideLinear {
 class Bf16Tiles final : public WideLinear {
  public:
   Bf16Tiles(l0::Context& ctx, const kernels::drafter::Shape& s, uint32_t widest)
-      : kernels_(ctx, false), H_(s.H), KV_(2 * s.NKV * s.HD), widest_(widest) {}
+      : kernels_(ctx, 1), H_(s.H), KV_(2 * s.NKV * s.HD), widest_(widest) {}
 
   Room room(const PromptBind& b) override {
     constexpr uint32_t kTile = blocks::DenseProduct::kTile;
